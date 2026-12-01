@@ -76,9 +76,11 @@ interface DebateVerdictCardProps {
   isStreaming: boolean;
   isCopied: boolean;
   isSpeakingThis: boolean;
+  isSpeechPaused?: boolean;
   activeSpeakingSpeakerId: CouncilMemberId | null;
   onCopy: () => void;
   onSpeakToggle: () => void;
+  onPauseResumeVoice?: () => void;
   onSpeakStep?: (step: ThinkingStep) => void;
   onDownloadPdf: () => void;
   onBranch?: () => void;
@@ -124,9 +126,11 @@ export const DebateVerdictCard: React.FC<DebateVerdictCardProps> = React.memo(
     isStreaming,
     isCopied,
     isSpeakingThis,
+    isSpeechPaused = false,
     activeSpeakingSpeakerId,
     onCopy,
     onSpeakToggle,
+    onPauseResumeVoice,
     onSpeakStep,
     onDownloadPdf,
     onBranch,
@@ -274,20 +278,20 @@ export const DebateVerdictCard: React.FC<DebateVerdictCardProps> = React.memo(
             memberId="judge"
             size="md"
             active={(isStreaming && !message.content) || judgeSpeaking}
-            showEqualizer={judgeSpeaking}
+            showEqualizer={judgeSpeaking && !isSpeechPaused}
           />
           <div className="min-w-0">
             <div className="flex items-center gap-2 flex-wrap">
-              <span className="text-[13px] font-bold tracking-tight" style={{ color: 'var(--text-primary)' }}>
+              <span className="text-[13.5px] font-bold tracking-tight" style={{ color: 'var(--text-primary)' }}>
                 Final Analyzer · Ultron Verdict
               </span>
               {judgeStep?.fallbackUsed && (
-                <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-400/25">
+                <span className="text-[10.5px] font-mono px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-400/25">
                   Auto-Fallback
                 </span>
               )}
             </div>
-            <div className="flex items-center gap-2 flex-wrap text-[11px] font-mono" style={{ color: 'var(--text-muted)' }}>
+            <div className="flex items-center gap-2 flex-wrap text-xs font-mono" style={{ color: 'var(--text-muted)' }}>
               <span className="truncate">
                 {judgeStep?.model || 'Ultron Multi-Model Consensus Engine'}
               </span>
@@ -324,7 +328,7 @@ export const DebateVerdictCard: React.FC<DebateVerdictCardProps> = React.memo(
                 role="tab"
                 aria-selected={active}
                 onClick={() => setActiveTab(tab.id)}
-                className="relative flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-medium whitespace-nowrap shrink-0 ultron-press cursor-pointer"
+                className="relative min-h-[34px] flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 ultron-press cursor-pointer touch-manipulation"
                 style={{ color: active ? 'var(--text-primary)' : 'var(--text-muted)' }}
               >
                 {active && (
@@ -343,7 +347,7 @@ export const DebateVerdictCard: React.FC<DebateVerdictCardProps> = React.memo(
                   <span>{tab.label}</span>
                   {tab.count !== undefined && (
                     <span
-                      className="text-[10px] font-mono px-1 rounded"
+                      className="text-[10.5px] font-mono px-1 rounded tabular-nums"
                       style={{ backgroundColor: 'var(--bg-canvas)', color: 'var(--text-muted)' }}
                     >
                       {tab.count}
@@ -369,12 +373,12 @@ export const DebateVerdictCard: React.FC<DebateVerdictCardProps> = React.memo(
       {/* Interactive Debate Round Jump Pills */}
       {perspectives.length > 0 && (
         <div
-          className="px-4 py-2 border-b flex items-center gap-1.5 overflow-x-auto no-scrollbar"
+          className="px-4 py-2.5 border-b flex items-center gap-2 overflow-x-auto no-scrollbar"
           style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-canvas)' }}
           aria-label="Debate round quick navigation"
         >
           <span
-            className="text-[10px] font-mono uppercase tracking-wider shrink-0 pr-0.5 select-none"
+            className="text-[11px] font-mono uppercase tracking-wider shrink-0 pr-0.5 select-none"
             style={{ color: 'var(--text-muted)' }}
           >
             Jump
@@ -385,7 +389,7 @@ export const DebateVerdictCard: React.FC<DebateVerdictCardProps> = React.memo(
               setHighlightedRound(null);
               setActiveTab('synthesis');
             }}
-            className="px-2.5 py-0.5 rounded-full border text-[11px] font-medium whitespace-nowrap shrink-0 ultron-press cursor-pointer"
+            className="min-h-[30px] px-3 py-0.5 rounded-full border text-xs font-medium whitespace-nowrap shrink-0 ultron-press cursor-pointer touch-manipulation"
             style={{
               backgroundColor: activeTab === 'synthesis' ? 'var(--accent-soft)' : 'var(--bg-elevated)',
               borderColor: activeTab === 'synthesis' ? 'var(--accent-border)' : 'var(--border-subtle)',
@@ -400,7 +404,7 @@ export const DebateVerdictCard: React.FC<DebateVerdictCardProps> = React.memo(
               setActiveTab('perspectives');
               setHighlightedRound('r1');
             }}
-            className="px-2.5 py-0.5 rounded-full border text-[11px] font-medium whitespace-nowrap shrink-0 ultron-press cursor-pointer"
+            className="min-h-[30px] px-3 py-0.5 rounded-full border text-xs font-medium whitespace-nowrap shrink-0 ultron-press cursor-pointer touch-manipulation"
             style={{
               backgroundColor:
                 activeTab === 'perspectives' && highlightedRound === 'r1'
@@ -425,7 +429,7 @@ export const DebateVerdictCard: React.FC<DebateVerdictCardProps> = React.memo(
                 setActiveTab('perspectives');
                 setHighlightedRound('r2');
               }}
-              className="px-2.5 py-0.5 rounded-full border text-[11px] font-medium whitespace-nowrap shrink-0 ultron-press cursor-pointer"
+              className="min-h-[30px] px-3 py-0.5 rounded-full border text-xs font-medium whitespace-nowrap shrink-0 ultron-press cursor-pointer touch-manipulation"
               style={{
                 backgroundColor:
                   activeTab === 'perspectives' && highlightedRound === 'r2'
@@ -451,7 +455,7 @@ export const DebateVerdictCard: React.FC<DebateVerdictCardProps> = React.memo(
                 setHighlightedRound(null);
                 setActiveTab('caveats');
               }}
-              className="px-2.5 py-0.5 rounded-full border text-[11px] font-medium whitespace-nowrap shrink-0 ultron-press cursor-pointer"
+              className="min-h-[30px] px-3 py-0.5 rounded-full border text-xs font-medium whitespace-nowrap shrink-0 ultron-press cursor-pointer touch-manipulation"
               style={{
                 backgroundColor: activeTab === 'caveats' ? 'var(--accent-soft)' : 'var(--bg-elevated)',
                 borderColor: activeTab === 'caveats' ? 'var(--accent-border)' : 'var(--border-subtle)',
@@ -465,7 +469,7 @@ export const DebateVerdictCard: React.FC<DebateVerdictCardProps> = React.memo(
       )}
 
       {/* Tab Content */}
-      <div className="px-4 py-4 min-w-0">
+      <div className="px-4 sm:px-5 py-4 sm:py-5 min-w-0">
         <AnimatePresence mode="wait" initial={false}>
           {activeTab === 'synthesis' && (
             <motion.div
@@ -503,10 +507,10 @@ export const DebateVerdictCard: React.FC<DebateVerdictCardProps> = React.memo(
               animate={{ opacity: 1, y: 0 }}
               exit={effectiveReducedMotion ? undefined : { opacity: 0, y: -4 }}
               transition={{ duration: effectiveReducedMotion ? 0.01 : 0.2, ease: EASE_PANEL }}
-              className="grid grid-cols-1 gap-3 min-w-0"
+              className="grid grid-cols-1 gap-3.5 min-w-0"
             >
               {perspectives.length === 0 ? (
-                <p className="text-[13px]" style={{ color: 'var(--text-muted)' }}>
+                <p className="text-[13.5px]" style={{ color: 'var(--text-muted)' }}>
                   Individual specialist perspectives are still arriving or were skipped via direct fallback.
                 </p>
               ) : (
@@ -515,27 +519,27 @@ export const DebateVerdictCard: React.FC<DebateVerdictCardProps> = React.memo(
                   return (
                     <div
                       key={p.memberId}
-                      className="rounded-xl border p-3.5 space-y-2.5"
+                      className="rounded-xl border p-4 space-y-3"
                       style={{
                         backgroundColor: style.bubbleBg,
                         borderColor: style.bubbleBorder,
                       }}
                     >
                       <div className="flex items-center justify-between gap-2 flex-wrap">
-                        <div className="flex items-center gap-2">
+                        <div className="flex items-center gap-2.5">
                           <CouncilBadge memberId={p.memberId} size="sm" />
                           <div>
-                            <div className="text-[12.5px] font-semibold" style={{ color: style.labelColor }}>
+                            <div className="text-[13px] font-semibold" style={{ color: style.labelColor }}>
                               {p.role}
                             </div>
-                            <div className="text-[10.5px] font-mono" style={{ color: 'var(--text-muted)' }}>
+                            <div className="text-xs font-mono" style={{ color: 'var(--text-muted)' }}>
                               {p.model}
                             </div>
                           </div>
                         </div>
                         <div className="flex items-center gap-1.5">
                           {p.fallbackUsed && (
-                            <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-400/25">
+                            <span className="text-[10.5px] font-mono px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-400/25">
                               Fallback
                             </span>
                           )}
@@ -543,7 +547,7 @@ export const DebateVerdictCard: React.FC<DebateVerdictCardProps> = React.memo(
                             <button
                               type="button"
                               onClick={() => onSpeakStep(p.opening!)}
-                              className="inline-flex items-center gap-1 px-2 py-1 rounded-md border text-[11px] ultron-press cursor-pointer"
+                              className="min-h-[32px] inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-medium ultron-press cursor-pointer touch-manipulation"
                               style={{
                                 borderColor: 'var(--border-subtle)',
                                 color: 'var(--text-secondary)',
@@ -551,8 +555,8 @@ export const DebateVerdictCard: React.FC<DebateVerdictCardProps> = React.memo(
                               }}
                               title={`Listen to ${p.role}`}
                             >
-                              <Volume2 className="w-3 h-3" />
-                              Listen
+                              <Volume2 className="w-3.5 h-3.5" />
+                              <span>Listen</span>
                             </button>
                           )}
                         </div>
@@ -561,7 +565,7 @@ export const DebateVerdictCard: React.FC<DebateVerdictCardProps> = React.memo(
                       {p.opening && (
                         <div
                           className={`rounded-lg transition-colors ${
-                            highlightedRound === 'r1' ? 'p-2 -mx-2' : ''
+                            highlightedRound === 'r1' ? 'p-2.5 -mx-2' : ''
                           }`}
                           style={
                             highlightedRound === 'r1'
@@ -569,10 +573,10 @@ export const DebateVerdictCard: React.FC<DebateVerdictCardProps> = React.memo(
                               : undefined
                           }
                         >
-                          <div className="text-[10px] font-mono uppercase tracking-wider mb-1" style={{ color: 'var(--text-muted)' }}>
+                          <div className="text-[11px] font-mono uppercase tracking-wider mb-1" style={{ color: 'var(--text-muted)' }}>
                             Round 1 · Opening Position
                           </div>
-                          <p className="text-[13px] leading-relaxed" style={{ color: 'var(--text-primary)' }}>
+                          <p className="text-[13.5px] leading-relaxed" style={{ color: 'var(--text-primary)' }}>
                             {sanitizeDebateBubbleText(p.opening.summary)}
                           </p>
                         </div>
@@ -581,17 +585,17 @@ export const DebateVerdictCard: React.FC<DebateVerdictCardProps> = React.memo(
                       {p.rebuttal && (
                         <div
                           className={`pt-2.5 border-t rounded-lg transition-colors ${
-                            highlightedRound === 'r2' ? 'p-2 -mx-2' : ''
+                            highlightedRound === 'r2' ? 'p-2.5 -mx-2' : ''
                           }`}
                           style={{
                             borderColor: 'var(--border-subtle)',
                             backgroundColor: highlightedRound === 'r2' ? 'var(--accent-soft)' : undefined,
                           }}
                         >
-                          <div className="text-[10px] font-mono uppercase tracking-wider mb-1" style={{ color: style.labelColor }}>
+                          <div className="text-[11px] font-mono uppercase tracking-wider mb-1" style={{ color: style.labelColor }}>
                             Round 2 · Cross-Talk {p.rebuttal.replyTo ? `→ ${p.rebuttal.replyTo}` : ''}
                           </div>
-                          <p className="text-[12.5px] leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
+                          <p className="text-[13px] leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
                             {sanitizeDebateBubbleText(p.rebuttal.summary)}
                           </p>
                         </div>
@@ -614,21 +618,21 @@ export const DebateVerdictCard: React.FC<DebateVerdictCardProps> = React.memo(
             >
               {/* Consensus Verifier Banner */}
               <div
-                className="rounded-xl border p-3.5 flex items-start gap-3"
+                className="rounded-xl border p-4 flex items-start gap-3"
                 style={{
                   backgroundColor: 'var(--bg-elevated)',
                   borderColor: 'var(--border-subtle)',
                 }}
               >
                 <ShieldCheck className="w-4 h-4 shrink-0 mt-0.5 text-emerald-400" />
-                <div className="space-y-1 text-[12.5px]">
+                <div className="space-y-1 text-[13px]">
                   <div className="font-semibold flex items-center gap-2 flex-wrap" style={{ color: 'var(--text-primary)' }}>
                     <span>Consensus Verifier Summary</span>
-                    <span className="text-[10.5px] font-mono px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-400/25">
+                    <span className="text-xs font-mono px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-400/25">
                       {consensusInsights.panelCount} Specialists · {consensusInsights.rebuttalCount} Rebuttals
                     </span>
                     {consensusInsights.fallbackCount > 0 && (
-                      <span className="text-[10.5px] font-mono px-2 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-400/25">
+                      <span className="text-xs font-mono px-2 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-400/25">
                         {consensusInsights.fallbackCount} Failover Step{consensusInsights.fallbackCount > 1 ? 's' : ''}
                       </span>
                     )}
@@ -638,7 +642,7 @@ export const DebateVerdictCard: React.FC<DebateVerdictCardProps> = React.memo(
               </div>
 
               {consensusInsights.caveats.length === 0 ? (
-                <div className="flex items-center gap-2 text-[12.5px] py-2" style={{ color: 'var(--text-muted)' }}>
+                <div className="flex items-center gap-2 text-[13px] py-2" style={{ color: 'var(--text-muted)' }}>
                   <CheckCircle2 className="w-4 h-4 text-emerald-400" />
                   <span>No major unresolved tensions were logged across the debate turns.</span>
                 </div>
@@ -647,22 +651,22 @@ export const DebateVerdictCard: React.FC<DebateVerdictCardProps> = React.memo(
                   {consensusInsights.caveats.map((item, idx) => (
                     <div
                       key={`${item.title}-${idx}`}
-                      className="rounded-xl border p-3"
+                      className="rounded-xl border p-3.5"
                       style={{
                         backgroundColor: 'var(--bg-canvas)',
                         borderColor: 'var(--border-subtle)',
                       }}
                     >
                       <div className="flex items-center justify-between gap-2 mb-1">
-                        <span className="text-[12px] font-semibold flex items-center gap-1.5" style={{ color: 'var(--text-primary)' }}>
+                        <span className="text-[13px] font-semibold flex items-center gap-1.5" style={{ color: 'var(--text-primary)' }}>
                           <Zap className="w-3.5 h-3.5 text-amber-400" />
                           {item.title}
                         </span>
-                        <span className="text-[10.5px] font-mono" style={{ color: 'var(--text-muted)' }}>
+                        <span className="text-xs font-mono" style={{ color: 'var(--text-muted)' }}>
                           {item.speaker}
                         </span>
                       </div>
-                      <p className="text-[12.5px] leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
+                      <p className="text-[13px] leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
                         {sanitizeDebateBubbleText(item.detail)}
                       </p>
                     </div>
@@ -680,7 +684,7 @@ export const DebateVerdictCard: React.FC<DebateVerdictCardProps> = React.memo(
           variants={FOOTER_CONTAINER_VARIANTS}
           initial={animateFooter && !effectiveReducedMotion ? 'hidden' : false}
           animate="visible"
-          className="px-4 py-2.5 border-t flex flex-wrap items-center gap-2"
+          className="px-4 py-3 border-t flex flex-wrap items-center gap-2"
           style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-canvas)' }}
         >
           <motion.button
@@ -690,11 +694,11 @@ export const DebateVerdictCard: React.FC<DebateVerdictCardProps> = React.memo(
             transition={TACTILE_TRANSITION}
             type="button"
             onClick={onCopy}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-[11px] whitespace-nowrap shrink-0 cursor-pointer"
+            className="min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer touch-manipulation"
             style={{
               backgroundColor: 'var(--bg-surface)',
               borderColor: 'var(--border-subtle)',
-              color: 'var(--text-muted)',
+              color: 'var(--text-secondary)',
             }}
           >
             {isCopied ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
@@ -708,16 +712,35 @@ export const DebateVerdictCard: React.FC<DebateVerdictCardProps> = React.memo(
             transition={TACTILE_TRANSITION}
             type="button"
             onClick={onSpeakToggle}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-[11px] whitespace-nowrap shrink-0 cursor-pointer"
+            className="min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer touch-manipulation"
             style={{
               backgroundColor: isSpeakingThis ? 'var(--accent-soft)' : 'var(--bg-surface)',
               borderColor: isSpeakingThis ? 'var(--accent-border)' : 'var(--border-subtle)',
-              color: isSpeakingThis ? 'var(--accent-primary)' : 'var(--text-muted)',
+              color: isSpeakingThis ? 'var(--accent-primary)' : 'var(--text-secondary)',
             }}
           >
-            {isSpeakingThis ? <Square className="w-3 h-3" /> : <Volume2 className="w-3.5 h-3.5" />}
+            {isSpeakingThis ? <Square className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
             {isSpeakingThis ? 'Stop Voice' : 'Listen (Debate & Verdict)'}
           </motion.button>
+
+          {isSpeakingThis && onPauseResumeVoice && (
+            <motion.button
+              variants={FOOTER_ITEM_VARIANTS}
+              whileHover={effectiveReducedMotion ? undefined : { y: -1, scale: 1.02 }}
+              whileTap={effectiveReducedMotion ? undefined : TACTILE_TAP}
+              transition={TACTILE_TRANSITION}
+              type="button"
+              onClick={onPauseResumeVoice}
+              className="min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer touch-manipulation"
+              style={{
+                backgroundColor: 'var(--bg-elevated)',
+                borderColor: 'var(--accent-border)',
+                color: 'var(--text-primary)',
+              }}
+            >
+              <span>{isSpeechPaused ? 'Resume Voice' : 'Pause Voice'}</span>
+            </motion.button>
+          )}
 
           {onRegenerate && (
             <motion.button
@@ -728,15 +751,15 @@ export const DebateVerdictCard: React.FC<DebateVerdictCardProps> = React.memo(
               type="button"
               disabled={disableRegenerate}
               onClick={onRegenerate}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-[11px] whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+              className="min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer touch-manipulation disabled:opacity-45 disabled:cursor-not-allowed"
               style={{
                 backgroundColor: 'var(--bg-surface)',
                 borderColor: 'var(--border-subtle)',
-                color: 'var(--text-muted)',
+                color: 'var(--text-secondary)',
               }}
               title="Run this council debate again"
             >
-              <RefreshCw className="w-3 h-3" />
+              <RefreshCw className="w-3.5 h-3.5" />
               Regenerate
             </motion.button>
           )}
@@ -749,11 +772,11 @@ export const DebateVerdictCard: React.FC<DebateVerdictCardProps> = React.memo(
               transition={TACTILE_TRANSITION}
               type="button"
               onClick={onBranch}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-[11px] whitespace-nowrap shrink-0 cursor-pointer"
+              className="min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer touch-manipulation"
               style={{
                 backgroundColor: 'var(--bg-surface)',
                 borderColor: 'var(--border-subtle)',
-                color: 'var(--text-muted)',
+                color: 'var(--text-secondary)',
               }}
             >
               <GitBranch className="w-3.5 h-3.5" />
@@ -769,11 +792,11 @@ export const DebateVerdictCard: React.FC<DebateVerdictCardProps> = React.memo(
               transition={TACTILE_TRANSITION}
               type="button"
               onClick={onCreateStudyPack}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-[11px] whitespace-nowrap shrink-0 cursor-pointer"
+              className="min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer touch-manipulation"
               style={{
                 backgroundColor: 'var(--bg-surface)',
                 borderColor: 'var(--border-subtle)',
-                color: 'var(--text-muted)',
+                color: 'var(--text-secondary)',
               }}
             >
               <BookOpen className="w-3.5 h-3.5" />
@@ -792,14 +815,14 @@ export const DebateVerdictCard: React.FC<DebateVerdictCardProps> = React.memo(
                 onClick={() => onRate('sharp')}
                 aria-pressed={feedbackKind === 'sharp'}
                 title="Helpful verdict — reinforce this quality"
-                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-[11px] whitespace-nowrap shrink-0 cursor-pointer touch-manipulation"
+                className="min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer touch-manipulation"
                 style={{
                   backgroundColor: feedbackKind === 'sharp' ? 'var(--accent-soft)' : 'var(--bg-surface)',
                   borderColor: feedbackKind === 'sharp' ? 'var(--accent-border)' : 'var(--border-subtle)',
-                  color: feedbackKind === 'sharp' ? 'var(--accent-primary)' : 'var(--text-muted)',
+                  color: feedbackKind === 'sharp' ? 'var(--accent-primary)' : 'var(--text-secondary)',
                 }}
               >
-                <ThumbsUp className="w-3 h-3" />
+                <ThumbsUp className="w-3.5 h-3.5" />
                 Helpful
               </motion.button>
 
@@ -812,16 +835,16 @@ export const DebateVerdictCard: React.FC<DebateVerdictCardProps> = React.memo(
                 onClick={() => onRate('missed')}
                 aria-pressed={feedbackKind === 'missed'}
                 title="Missed the mark — mark for improvement"
-                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-[11px] whitespace-nowrap shrink-0 cursor-pointer touch-manipulation"
+                className="min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer touch-manipulation"
                 style={{
                   backgroundColor:
                     feedbackKind === 'missed' ? 'rgba(244, 63, 94, 0.12)' : 'var(--bg-surface)',
                   borderColor:
                     feedbackKind === 'missed' ? 'rgba(244, 63, 94, 0.35)' : 'var(--border-subtle)',
-                  color: feedbackKind === 'missed' ? '#fb7185' : 'var(--text-muted)',
+                  color: feedbackKind === 'missed' ? '#fb7185' : 'var(--text-secondary)',
                 }}
               >
-                <ThumbsDown className="w-3 h-3" />
+                <ThumbsDown className="w-3.5 h-3.5" />
                 Missed
               </motion.button>
             </>
@@ -835,7 +858,7 @@ export const DebateVerdictCard: React.FC<DebateVerdictCardProps> = React.memo(
               transition={TACTILE_TRANSITION}
               type="button"
               onClick={onDownloadPdf}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-[11px] whitespace-nowrap shrink-0 cursor-pointer touch-manipulation"
+              className="min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer touch-manipulation"
               style={{
                 backgroundColor: 'var(--accent-soft)',
                 borderColor: 'var(--accent-border)',

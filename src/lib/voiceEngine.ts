@@ -552,8 +552,123 @@ function releaseActiveAudio(): void {
   }
 }
 
+export type SpeechPlaybackState = 'idle' | 'speaking' | 'paused';
+
+let currentPlaybackState: SpeechPlaybackState = 'idle';
+let pauseResumeResolvers: Array<() => void> = [];
+const speechStateListeners = new Set<(state: SpeechPlaybackState) => void>();
+
+function setSpeechPlaybackState(next: SpeechPlaybackState): void {
+  if (currentPlaybackState === next) return;
+  currentPlaybackState = next;
+  for (const listener of speechStateListeners) {
+    try {
+      listener(next);
+    } catch {
+      // Ignore subscriber errors
+    }
+  }
+}
+
+function flushPauseResolvers(): void {
+  if (pauseResumeResolvers.length === 0) return;
+  const resolvers = pauseResumeResolvers;
+  pauseResumeResolvers = [];
+  for (const resolve of resolvers) {
+    try {
+      resolve();
+    } catch {
+      // Ignore resolver errors
+    }
+  }
+}
+
+export function getSpeechPlaybackState(): SpeechPlaybackState {
+  return currentPlaybackState;
+}
+
+export function isSpeechPaused(): boolean {
+  return currentPlaybackState === 'paused';
+}
+
+export function subscribeSpeechState(
+  listener: (state: SpeechPlaybackState) => void,
+): () => void {
+  speechStateListeners.add(listener);
+  return () => {
+    speechStateListeners.delete(listener);
+  };
+}
+
+export function pauseSpeech(): void {
+  if (currentPlaybackState !== 'speaking') return;
+  setSpeechPlaybackState('paused');
+
+  if (activeAudioEl && !activeAudioEl.paused) {
+    try {
+      activeAudioEl.pause();
+    } catch {
+      // Ignore audio pause errors
+    }
+  }
+
+  if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+    try {
+      if (window.speechSynthesis.speaking && !window.speechSynthesis.paused) {
+        window.speechSynthesis.pause();
+      }
+    } catch {
+      // Ignore speechSynthesis pause quirks
+    }
+  }
+}
+
+export function resumeSpeech(): void {
+  if (currentPlaybackState !== 'paused') return;
+  setSpeechPlaybackState('speaking');
+  flushPauseResolvers();
+
+  if (activeAudioEl && activeAudioEl.paused) {
+    try {
+      void activeAudioEl.play().catch(() => {});
+    } catch {
+      // Ignore audio resume errors
+    }
+  }
+
+  if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+    try {
+      if (window.speechSynthesis.paused) {
+        window.speechSynthesis.resume();
+      }
+    } catch {
+      // Ignore speechSynthesis resume quirks
+    }
+  }
+}
+
+export function togglePauseSpeech(): SpeechPlaybackState {
+  if (currentPlaybackState === 'speaking') {
+    pauseSpeech();
+  } else if (currentPlaybackState === 'paused') {
+    resumeSpeech();
+  }
+  return currentPlaybackState;
+}
+
+async function waitWhilePaused(token: number): Promise<void> {
+  while (currentPlaybackState === 'paused' && token === activeQueueToken) {
+    await new Promise<void>((resolve) => {
+      pauseResumeResolvers.push(resolve);
+    });
+  }
+}
+
 export function stopAllSpeech(): void {
   activeQueueToken++;
+  activeStreamingSession = null;
+  flushPauseResolvers();
+  setSpeechPlaybackState('idle');
 
   for (const ctrl of activeAbortControllers) {
     try {
@@ -713,6 +828,9 @@ function playAudioBlob(
       .play()
       .then(() => {
         if (token === activeQueueToken) {
+          if (currentPlaybackState === 'paused') {
+            audio.pause();
+          }
           onStart?.();
         }
       })
@@ -722,6 +840,71 @@ function playAudioBlob(
         }
         reject(err);
       });
+  });
+}
+
+function playSingleBrowserChunk(
+  item: SpeechQueueItem,
+  tuning: VoiceTuning,
+  token: number,
+  onStart?: (item: SpeechQueueItem) => void,
+): Promise<void> {
+  return new Promise<void>((resolve) => {
+    if (
+      token !== activeQueueToken ||
+      typeof window === 'undefined' ||
+      !('speechSynthesis' in window)
+    ) {
+      resolve();
+      return;
+    }
+
+    const voices = preloadVoices();
+    const subChunks = splitIntoSpeechChunks(item.text, 'browser');
+    if (subChunks.length === 0) {
+      resolve();
+      return;
+    }
+
+    let subIdx = 0;
+    const speakNextSub = () => {
+      if (token !== activeQueueToken || subIdx >= subChunks.length) {
+        resolve();
+        return;
+      }
+      const utterance = buildUtterance(subChunks[subIdx], item.speakerId, tuning, voices);
+      utterance.onstart = () => {
+        if (token === activeQueueToken && subIdx === 0) {
+          onStart?.(item);
+        }
+      };
+      utterance.onend = () => {
+        if (token !== activeQueueToken) {
+          resolve();
+          return;
+        }
+        subIdx += 1;
+        speakNextSub();
+      };
+      utterance.onerror = () => {
+        if (token !== activeQueueToken) {
+          resolve();
+          return;
+        }
+        subIdx += 1;
+        speakNextSub();
+      };
+      try {
+        window.speechSynthesis.speak(utterance);
+        if (currentPlaybackState === 'paused' && !window.speechSynthesis.paused) {
+          window.speechSynthesis.pause();
+        }
+      } catch {
+        resolve();
+      }
+    };
+
+    speakNextSub();
   });
 }
 
@@ -736,6 +919,7 @@ function playQueueWithBrowserFallback(
   },
 ): void {
   if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
+    setSpeechPlaybackState('idle');
     callbacks.onComplete?.();
     return;
   }
@@ -752,13 +936,22 @@ function playQueueWithBrowserFallback(
   }
 
   if (expanded.length === 0) {
+    setSpeechPlaybackState('idle');
     callbacks.onComplete?.();
     return;
   }
 
-  const playNext = (idx: number) => {
+  if (currentPlaybackState === 'idle') {
+    setSpeechPlaybackState('speaking');
+  }
+
+  const playNext = async (idx: number) => {
     if (token !== activeQueueToken) return;
+    await waitWhilePaused(token);
+    if (token !== activeQueueToken) return;
+
     if (idx >= expanded.length) {
+      setSpeechPlaybackState('idle');
       callbacks.onComplete?.();
       return;
     }
@@ -771,16 +964,20 @@ function playQueueWithBrowserFallback(
       }
     };
     utterance.onend = () => {
-      if (token === activeQueueToken) playNext(idx + 1);
+      if (token === activeQueueToken) void playNext(idx + 1);
     };
     utterance.onerror = () => {
-      if (token === activeQueueToken) playNext(idx + 1);
+      if (token === activeQueueToken) void playNext(idx + 1);
     };
 
-    window.speechSynthesis.speak(utterance);
+    try {
+      window.speechSynthesis.speak(utterance);
+    } catch {
+      void playNext(idx + 1);
+    }
   };
 
-  playNext(0);
+  void playNext(0);
 }
 
 async function playQueueWithNeuralEngine(
@@ -796,6 +993,10 @@ async function playQueueWithNeuralEngine(
   let prefetchedIndex = -1;
   let prefetchedPromise: Promise<Blob> | null = null;
 
+  if (currentPlaybackState === 'idle') {
+    setSpeechPlaybackState('speaking');
+  }
+
   const requestChunk = (idx: number): Promise<Blob> => {
     if (idx === prefetchedIndex && prefetchedPromise) {
       const p = prefetchedPromise;
@@ -808,6 +1009,8 @@ async function playQueueWithNeuralEngine(
 
   for (let i = 0; i < queue.length; i++) {
     if (token !== activeQueueToken) return;
+    await waitWhilePaused(token);
+    if (token !== activeQueueToken) return;
 
     try {
       // Notify UI immediately when first speaker starts preparing so animations stay responsive
@@ -816,6 +1019,8 @@ async function playQueueWithNeuralEngine(
       }
 
       const blob = await requestChunk(i);
+      if (token !== activeQueueToken) return;
+      await waitWhilePaused(token);
       if (token !== activeQueueToken) return;
 
       // Lookahead-prefetch the next chunk in parallel while this chunk plays
@@ -841,8 +1046,437 @@ async function playQueueWithNeuralEngine(
   }
 
   if (token === activeQueueToken) {
+    setSpeechPlaybackState('idle');
     callbacks.onComplete?.();
   }
+}
+
+// ============================================================================
+// INCREMENTAL STREAMING VOICE ARCHITECTURE
+// Buffers sentence/phrase segments as tokens arrive, begins speaking as soon as
+// the first natural segment is ready, preserves strict sequential order, avoids
+// speaking raw code fences or mentor directives, and supports pause/resume/stop.
+// ============================================================================
+
+const ABBREVIATION_TAIL_RE = /\b(?:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|vs|etc|e\.g|i\.e|Fig|No|St)\.$/i;
+
+export function extractIncrementalSpeechSegments(
+  cumulativeRawText: string,
+  consumedIndex: number,
+  isFirstSegment: boolean,
+  isFinal: boolean,
+): { segments: string[]; nextConsumedIndex: number } {
+  const segments: string[] = [];
+  let cursor = Math.max(0, Math.min(consumedIndex, cumulativeRawText.length));
+  let firstSeg = isFirstSegment;
+
+  const pushCleanedSlice = (rawSlice: string) => {
+    const cleaned = cleanTextForSpeech(rawSlice);
+    if (cleaned.length >= 2 && /[a-zA-Z0-9]/.test(cleaned)) {
+      if (cleaned.length > 220) {
+        const subChunks = splitIntoSpeechChunks(cleaned, 'browser');
+        for (const chunk of subChunks) {
+          if (chunk.trim().length >= 2) {
+            segments.push(chunk.trim());
+            firstSeg = false;
+          }
+        }
+      } else {
+        segments.push(cleaned.trim());
+        firstSeg = false;
+      }
+    }
+  };
+
+  while (cursor < cumulativeRawText.length) {
+    const remaining = cumulativeRawText.slice(cursor);
+
+    // 1. Detect code fences (```) or mentor directive blocks (:::)
+    const fenceMatch = /(?:^|\n)(```|:::)/.exec(remaining);
+    if (fenceMatch) {
+      const fenceOffset =
+        fenceMatch.index + (fenceMatch[0].startsWith('\n') ? 1 : 0);
+
+      // If there is prose before the fence, process that prose first
+      if (fenceOffset > 0) {
+        const beforeFence = remaining.slice(0, fenceOffset);
+        const subResult = extractProseSegmentsFromSlice(beforeFence, firstSeg, true);
+        for (const seg of subResult.segments) {
+          segments.push(seg);
+          firstSeg = false;
+        }
+        cursor += fenceOffset;
+        continue;
+      }
+
+      // Cursor is right at the opening ``` or ::: fence
+      const marker = fenceMatch[1];
+      const firstNewline = remaining.indexOf('\n');
+      if (firstNewline === -1) {
+        if (isFinal) {
+          cursor = cumulativeRawText.length;
+        }
+        break;
+      }
+
+      const afterOpenLine = remaining.slice(firstNewline + 1);
+      const closeRe =
+        marker === '```'
+          ? /(?:^|\n)```(?:\s*(?:\n|$))/
+          : /(?:^|\n):::(?:\s*(?:\n|$))/;
+      const closeMatch = closeRe.exec(afterOpenLine);
+      if (closeMatch) {
+        const blockTotalLen =
+          firstNewline + 1 + closeMatch.index + closeMatch[0].length;
+        cursor += blockTotalLen;
+        continue;
+      } else {
+        // Unclosed code or mentor block — hold back until closed (or skip on final)
+        if (isFinal) {
+          cursor = cumulativeRawText.length;
+        }
+        break;
+      }
+    }
+
+    // 2. Normal prose slice with no fences
+    const proseResult = extractProseSegmentsFromSlice(remaining, firstSeg, isFinal);
+    for (const seg of proseResult.segments) {
+      segments.push(seg);
+      firstSeg = false;
+    }
+    cursor += proseResult.consumedLength;
+
+    if (proseResult.consumedLength === 0) {
+      break;
+    }
+  }
+
+  // Fallback flush if isFinal and anything still remains
+  if (isFinal && cursor < cumulativeRawText.length) {
+    const tail = cumulativeRawText.slice(cursor);
+    cursor = cumulativeRawText.length;
+    pushCleanedSlice(tail);
+  }
+
+  return { segments, nextConsumedIndex: cursor };
+}
+
+function extractProseSegmentsFromSlice(
+  prose: string,
+  isFirstSegment: boolean,
+  flushRemainder: boolean,
+): { segments: string[]; consumedLength: number } {
+  const segments: string[] = [];
+  let offset = 0;
+  let first = isFirstSegment;
+
+  const emitCleanedSegment = (rawPiece: string) => {
+    const cleaned = cleanTextForSpeech(rawPiece);
+    if (cleaned.length >= 2 && /[a-zA-Z0-9]/.test(cleaned)) {
+      if (cleaned.length > 220) {
+        const subChunks = splitIntoSpeechChunks(cleaned, 'browser');
+        for (const chunk of subChunks) {
+          if (chunk.trim().length >= 2) {
+            segments.push(chunk.trim());
+            first = false;
+          }
+        }
+      } else {
+        segments.push(cleaned.trim());
+        first = false;
+      }
+    }
+  };
+
+  while (offset < prose.length) {
+    const windowText = prose.slice(offset);
+    const minSentenceChars = first ? 20 : 32;
+    const minClauseChars = first ? 76 : 110;
+    const maxUnpunctuatedChars = 175;
+
+    let splitLen = 0;
+
+    // A. Look for sentence terminator (. ! ?) or paragraph/line break (\n)
+    const sentenceRe = flushRemainder
+      ? /(?:[.!?]+["')\]]*(?=\s+|$)|\n+)/g
+      : /(?:[.!?]+["')\]]*(?=\s+)|\n+)/g;
+    let match: RegExpExecArray | null;
+    while ((match = sentenceRe.exec(windowText)) !== null) {
+      const candidateEnd = match.index + match[0].length;
+      const candidateRaw = windowText.slice(0, candidateEnd).trim();
+      if (ABBREVIATION_TAIL_RE.test(candidateRaw)) {
+        continue;
+      }
+      const candidateClean = cleanTextForSpeech(candidateRaw);
+      if (
+        candidateClean.length >= minSentenceChars ||
+        (match[0].includes('\n') && candidateClean.length >= 12)
+      ) {
+        splitLen = candidateEnd;
+        break;
+      }
+    }
+
+    // B. If no sentence boundary yet, check clause boundary (, ; : —) for long unpunctuated openings
+    if (splitLen === 0 && windowText.length >= minClauseChars) {
+      const clauseRe = /[,;:\u2014]+(?=\s+)/g;
+      while ((match = clauseRe.exec(windowText)) !== null) {
+        const candidateEnd = match.index + match[0].length;
+        const candidateClean = cleanTextForSpeech(windowText.slice(0, candidateEnd));
+        if (candidateClean.length >= minClauseChars) {
+          splitLen = candidateEnd;
+          break;
+        }
+      }
+    }
+
+    // C. Safety split at whitespace if unpunctuated text exceeds maxUnpunctuatedChars
+    if (splitLen === 0 && windowText.length >= maxUnpunctuatedChars) {
+      const lastSpace = windowText.lastIndexOf(' ', maxUnpunctuatedChars);
+      if (lastSpace >= 40) {
+        splitLen = lastSpace + 1;
+      }
+    }
+
+    if (splitLen > 0) {
+      const rawPiece = windowText.slice(0, splitLen);
+      offset += splitLen;
+      emitCleanedSegment(rawPiece);
+      continue;
+    }
+
+    // No natural boundary found yet
+    if (flushRemainder) {
+      const rawTail = windowText;
+      offset += rawTail.length;
+      emitCleanedSegment(rawTail);
+    }
+    break;
+  }
+
+  return { segments, consumedLength: offset };
+}
+
+interface ActiveStreamingSessionState {
+  token: number;
+  messageId: string;
+  speakerId: CouncilMemberId;
+  turnId: string;
+  tuning: VoiceTuning;
+  engine: VoiceEngineMode;
+  consumedIndex: number;
+  isFirstSegment: boolean;
+  isFinalized: boolean;
+  isPumping: boolean;
+  queue: SpeechQueueItem[];
+  cursor: number;
+  onSpeakerChange?: (speakerId: CouncilMemberId | null, turnId?: string | null) => void;
+  onComplete?: () => void;
+}
+
+let activeStreamingSession: ActiveStreamingSessionState | null = null;
+
+async function pumpActiveStreamingSession(session: ActiveStreamingSessionState): Promise<void> {
+  if (session.isPumping || session.token !== activeQueueToken) return;
+  session.isPumping = true;
+
+  if (currentPlaybackState === 'idle') {
+    setSpeechPlaybackState('speaking');
+  }
+
+  const effectiveSpeed = computeEffectiveVoiceRate(1.0, session.tuning);
+
+  try {
+    while (session.cursor < session.queue.length && session.token === activeQueueToken) {
+      await waitWhilePaused(session.token);
+      if (session.token !== activeQueueToken) return;
+
+      const idx = session.cursor;
+      const item = session.queue[idx];
+      session.onSpeakerChange?.(item.speakerId, item.turnId || null);
+
+      if (session.engine === 'neural') {
+        try {
+          const blob = await fetchNeuralAudioBlob(item, session.tuning, session.token);
+          if (session.token !== activeQueueToken) return;
+          await waitWhilePaused(session.token);
+          if (session.token !== activeQueueToken) return;
+
+          // Prefetch next queued segment while current segment plays
+          if (idx + 1 < session.queue.length) {
+            void fetchNeuralAudioBlob(
+              session.queue[idx + 1],
+              session.tuning,
+              session.token,
+            ).catch(() => {});
+          }
+
+          await playAudioBlob(blob, effectiveSpeed, session.token, () => {
+            session.onSpeakerChange?.(item.speakerId, item.turnId || null);
+          });
+        } catch (err) {
+          if (session.token !== activeQueueToken) return;
+          if (err instanceof DOMException && err.name === 'AbortError') return;
+          // Switch session to low-latency browser TTS fallback so text generation and remaining speech continue smoothly
+          session.engine = 'browser';
+          await playSingleBrowserChunk(item, session.tuning, session.token, (startedItem) => {
+            session.onSpeakerChange?.(startedItem.speakerId, startedItem.turnId || null);
+          });
+        }
+      } else {
+        await playSingleBrowserChunk(item, session.tuning, session.token, (startedItem) => {
+          session.onSpeakerChange?.(startedItem.speakerId, startedItem.turnId || null);
+        });
+      }
+
+      session.cursor += 1;
+    }
+  } finally {
+    session.isPumping = false;
+    // Check if new items arrived while finishing the loop iteration
+    if (session.token === activeQueueToken && session.cursor < session.queue.length) {
+      void pumpActiveStreamingSession(session);
+    } else if (
+      session.token === activeQueueToken &&
+      session.isFinalized &&
+      session.cursor >= session.queue.length
+    ) {
+      activeStreamingSession = null;
+      setSpeechPlaybackState('idle');
+      session.onSpeakerChange?.(null, null);
+      session.onComplete?.();
+    }
+  }
+}
+
+export function startStreamingSpeechSession(params: {
+  messageId: string;
+  speakerId: CouncilMemberId;
+  turnId?: string;
+  tuning?: VoiceTuning;
+  onSpeakerChange?: (speakerId: CouncilMemberId | null, turnId?: string | null) => void;
+  onComplete?: () => void;
+}): void {
+  stopAllSpeech();
+  const token = activeQueueToken;
+  const prefs = getVoiceStudioPrefs();
+  const tuning: VoiceTuning = params.tuning || {
+    playbackSpeed: DEFAULT_PLAYBACK_SPEED,
+    rateOffset: 0,
+    pitchOffset: 0,
+  };
+  const engine: VoiceEngineMode = tuning.engine || prefs.engine;
+
+  activeStreamingSession = {
+    token,
+    messageId: params.messageId,
+    speakerId: params.speakerId,
+    turnId: params.turnId || (params.speakerId === 'judge' ? 'final-judge' : 'fast'),
+    tuning,
+    engine,
+    consumedIndex: 0,
+    isFirstSegment: true,
+    isFinalized: false,
+    isPumping: false,
+    queue: [],
+    cursor: 0,
+    onSpeakerChange: params.onSpeakerChange,
+    onComplete: params.onComplete,
+  };
+}
+
+export function enqueueStreamingCouncilStep(step: {
+  speakerId: CouncilMemberId;
+  role: string;
+  round?: 1 | 2;
+  replyTo?: string;
+  turnId?: string;
+  summary: string;
+}): void {
+  const session = activeStreamingSession;
+  if (!session || session.token !== activeQueueToken || session.isFinalized) return;
+
+  const roundIntro =
+    step.round === 2 && step.replyTo
+      ? `${step.role}, replying to ${step.replyTo.replace(/^@/, '')}:`
+      : `${step.role}:`;
+  const spoken = cleanTextForSpeech(step.summary).slice(0, 720);
+  if (!spoken) return;
+
+  const chunks = splitIntoSpeechChunks(`${roundIntro} ${spoken}`, 'browser');
+  for (const chunk of chunks) {
+    session.queue.push({
+      speakerId: step.speakerId,
+      turnId: step.turnId,
+      text: chunk,
+    });
+  }
+
+  void pumpActiveStreamingSession(session);
+}
+
+export function feedStreamingSpeechText(cumulativeRawText: string, isFinal = false): void {
+  const session = activeStreamingSession;
+  if (!session || session.token !== activeQueueToken) return;
+
+  const { segments, nextConsumedIndex } = extractIncrementalSpeechSegments(
+    cumulativeRawText,
+    session.consumedIndex,
+    session.isFirstSegment,
+    isFinal,
+  );
+
+  session.consumedIndex = nextConsumedIndex;
+  if (segments.length > 0) {
+    session.isFirstSegment = false;
+    for (const seg of segments) {
+      session.queue.push({
+        speakerId: session.speakerId,
+        turnId: session.turnId,
+        text: seg,
+      });
+    }
+  }
+
+  if (isFinal) {
+    session.isFinalized = true;
+  }
+
+  if (session.queue.length > session.cursor) {
+    void pumpActiveStreamingSession(session);
+  } else if (session.isFinalized && !session.isPumping) {
+    activeStreamingSession = null;
+    setSpeechPlaybackState('idle');
+    session.onSpeakerChange?.(null, null);
+    session.onComplete?.();
+  }
+}
+
+export function finishStreamingSpeechSession(finalFullText?: string): void {
+  const session = activeStreamingSession;
+  if (!session || session.token !== activeQueueToken) return;
+  if (typeof finalFullText === 'string' && finalFullText.length >= session.consumedIndex) {
+    feedStreamingSpeechText(finalFullText, true);
+  } else {
+    session.isFinalized = true;
+    if (!session.isPumping && session.cursor >= session.queue.length) {
+      activeStreamingSession = null;
+      setSpeechPlaybackState('idle');
+      session.onSpeakerChange?.(null, null);
+      session.onComplete?.();
+    }
+  }
+}
+
+export function isStreamingSpeechSessionActive(messageId?: string): boolean {
+  if (!activeStreamingSession || activeStreamingSession.token !== activeQueueToken) {
+    return false;
+  }
+  if (messageId && activeStreamingSession.messageId !== messageId) {
+    return false;
+  }
+  return true;
 }
 
 export function speakSingleSegment(
@@ -993,7 +1627,14 @@ export function inferMemberId(role: string): CouncilMemberId {
   if (lower.includes('logic')) return 'logic';
   if (lower.includes('challenger') || lower.includes('critical')) return 'challenger';
   if (lower.includes('verif') || lower.includes('fact')) return 'verifier';
-  if (lower.includes('judge') || lower.includes('synth') || lower.includes('ultron')) return 'judge';
+  if (
+    lower.includes('judge') ||
+    lower.includes('synth') ||
+    lower.includes('ultron') ||
+    lower.includes('final')
+  ) {
+    return 'judge';
+  }
   return 'fast';
 }
 

@@ -1427,138 +1427,151 @@ export const Sidebar: React.FC<SidebarProps> = ({
             )}
           </div>
 
-          {/* Quick-Open Studio Drawers & Settings */}
+          {/* Structured Workspace & Intelligence Navigation Hub */}
           <div
-            className="px-3 py-3 border-t space-y-1"
+            className="px-3 py-3 border-t space-y-2"
             style={{ borderColor: 'var(--border-subtle)' }}
           >
-            <button
-              type="button"
-              onClick={() => onOpenDrawer('roles')}
-              className="w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-xs transition-colors hover:bg-white/[0.04]"
-              style={{ color: 'var(--text-secondary)' }}
-            >
-              <span className="flex items-center gap-2.5 whitespace-nowrap">
-                <SlidersHorizontal className="w-3.5 h-3.5" style={{ color: 'var(--text-muted)' }} />
-                Roles & Rules
-              </span>
+            <div className="px-2 flex items-center justify-between">
               <span
-                className="text-[11px] truncate max-w-[105px]"
+                className="text-[11px] font-mono uppercase tracking-wider font-semibold select-none"
                 style={{ color: 'var(--text-muted)' }}
               >
-                {activeRoleName}
+                Workspace & Intelligence
               </span>
-            </button>
+            </div>
 
-            <button
-              type="button"
-              onClick={() => onOpenDrawer('skills')}
-              className="w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-xs transition-colors hover:bg-white/[0.04]"
-              style={{ color: 'var(--text-secondary)' }}
-            >
-              <span className="flex items-center gap-2.5 whitespace-nowrap">
-                <BookOpen className="w-3.5 h-3.5" style={{ color: 'var(--text-muted)' }} />
-                GitHub Skills
-              </span>
-              <span
-                className="text-[11px] font-mono tabular-nums"
-                style={{ color: 'var(--text-muted)' }}
+            <div className="space-y-0.5">
+              <button
+                type="button"
+                onClick={() => onOpenDrawer('roles')}
+                className="w-full min-h-[38px] flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl text-[13px] font-medium transition-colors hover:bg-white/[0.05] cursor-pointer touch-manipulation"
+                style={{ color: 'var(--text-primary)' }}
               >
-                {enabledSkillsCount} on
-              </span>
-            </button>
+                <span className="flex items-center gap-2.5 whitespace-nowrap">
+                  <SlidersHorizontal className="w-4 h-4 shrink-0" style={{ color: 'var(--accent-primary)' }} />
+                  <span>Workspace Role</span>
+                </span>
+                <span
+                  className="text-xs font-mono truncate max-w-[112px]"
+                  style={{ color: 'var(--text-secondary)' }}
+                >
+                  {activeRoleName}
+                </span>
+              </button>
 
-            <button
-              type="button"
-              onClick={() => onOpenDrawer('connectors')}
-              className="w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-xs transition-colors hover:bg-white/[0.04]"
-              style={{ color: 'var(--text-secondary)' }}
-            >
-              <span className="flex items-center gap-2.5 whitespace-nowrap">
-                <Plug className="w-3.5 h-3.5" style={{ color: 'var(--text-muted)' }} />
-                Connectors
-              </span>
-              <span
-                className="text-[11px] font-mono tabular-nums"
-                style={{ color: 'var(--text-muted)' }}
+              {onOpenMemoryInspector && (
+                <button
+                  type="button"
+                  onClick={onOpenMemoryInspector}
+                  className="w-full min-h-[38px] flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl text-[13px] font-medium transition-colors hover:bg-white/[0.05] cursor-pointer touch-manipulation"
+                  style={{ color: 'var(--text-primary)' }}
+                >
+                  <span className="flex items-center gap-2.5 whitespace-nowrap">
+                    <Brain className="w-4 h-4 shrink-0 text-purple-400" />
+                    <span>Memory Bank</span>
+                  </span>
+                  <span
+                    className="text-xs font-mono tabular-nums"
+                    style={{ color: 'var(--text-secondary)' }}
+                  >
+                    {filterVisibleMemories(settings.memories).length}/40
+                  </span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={() => onOpenDrawer('skills')}
+                className="w-full min-h-[38px] flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl text-[13px] font-medium transition-colors hover:bg-white/[0.05] cursor-pointer touch-manipulation"
+                style={{ color: 'var(--text-primary)' }}
               >
-                {attachmentsCount > 0 ? `${attachmentsCount} attached` : 'Ready'}
-              </span>
-            </button>
+                <span className="flex items-center gap-2.5 whitespace-nowrap">
+                  <BookOpen className="w-4 h-4 shrink-0 text-emerald-400" />
+                  <span>GitHub Skills</span>
+                </span>
+                <span
+                  className="text-xs font-mono tabular-nums"
+                  style={{ color: 'var(--text-secondary)' }}
+                >
+                  {enabledSkillsCount} active
+                </span>
+              </button>
 
-            <button
-              type="button"
-              onClick={() => onOpenDrawer('drive')}
-              className="w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-xs transition-colors hover:bg-white/[0.04] cursor-pointer"
-              style={{ color: 'var(--text-secondary)' }}
-            >
-              <span className="flex items-center gap-2.5 whitespace-nowrap">
-                <HardDrive
-                  className="w-3.5 h-3.5"
+              <button
+                type="button"
+                onClick={() => onOpenDrawer('connectors')}
+                className="w-full min-h-[38px] flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl text-[13px] font-medium transition-colors hover:bg-white/[0.05] cursor-pointer touch-manipulation"
+                style={{ color: 'var(--text-primary)' }}
+              >
+                <span className="flex items-center gap-2.5 whitespace-nowrap">
+                  <Plug className="w-4 h-4 shrink-0 text-sky-400" />
+                  <span>Connectors</span>
+                </span>
+                <span
+                  className="text-xs font-mono tabular-nums"
+                  style={{ color: 'var(--text-secondary)' }}
+                >
+                  {attachmentsCount > 0 ? `${attachmentsCount} queued` : 'Ready'}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => onOpenDrawer('drive')}
+                className="w-full min-h-[38px] flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl text-[13px] font-medium transition-colors hover:bg-white/[0.05] cursor-pointer touch-manipulation"
+                style={{ color: 'var(--text-primary)' }}
+              >
+                <span className="flex items-center gap-2.5 whitespace-nowrap">
+                  <HardDrive
+                    className="w-4 h-4 shrink-0"
+                    style={{ color: driveConnected ? '#34D399' : 'var(--text-muted)' }}
+                  />
+                  <span>Google Drive</span>
+                </span>
+                <span
+                  className="text-xs font-mono tabular-nums"
                   style={{ color: driveConnected ? '#34D399' : 'var(--text-muted)' }}
-                />
-                Google Drive
-              </span>
-              <span
-                className="inline-flex items-center gap-1.5 text-[11px] font-mono tabular-nums"
-                style={{ color: driveConnected ? '#34D399' : 'var(--text-muted)' }}
-              >
-                {driveConnected && <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />}
-                {driveConnected ? 'Connected' : 'Connect'}
-              </span>
-            </button>
-
-            {onOpenStudyPack && (
-              <button
-                type="button"
-                onClick={onOpenStudyPack}
-                className="w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-xs transition-colors hover:bg-white/[0.04] cursor-pointer"
-                style={{ color: 'var(--text-secondary)' }}
-              >
-                <span className="flex items-center gap-2.5 whitespace-nowrap">
-                  <GraduationCap className="w-3.5 h-3.5" style={{ color: 'var(--accent-primary)' }} />
-                  Study Pack Studio
-                </span>
-                <span className="text-[10.5px] font-mono" style={{ color: 'var(--text-muted)' }}>
-                  PDF
+                >
+                  {driveConnected ? 'Connected' : 'Connect'}
                 </span>
               </button>
-            )}
 
-            {onOpenMemoryInspector && (
+              {onOpenStudyPack && (
+                <button
+                  type="button"
+                  onClick={onOpenStudyPack}
+                  className="w-full min-h-[38px] flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl text-[13px] font-medium transition-colors hover:bg-white/[0.05] cursor-pointer touch-manipulation"
+                  style={{ color: 'var(--text-primary)' }}
+                >
+                  <span className="flex items-center gap-2.5 whitespace-nowrap">
+                    <GraduationCap className="w-4 h-4 shrink-0 text-amber-400" />
+                    <span>Study Pack Studio</span>
+                  </span>
+                  <span className="text-xs font-mono" style={{ color: 'var(--text-muted)' }}>
+                    PDF
+                  </span>
+                </button>
+              )}
+
               <button
                 type="button"
-                onClick={onOpenMemoryInspector}
-                className="w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-xs transition-colors hover:bg-white/[0.04] cursor-pointer"
-                style={{ color: 'var(--text-secondary)' }}
+                onClick={onOpenSettings}
+                className="w-full min-h-[38px] flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl text-[13px] font-medium transition-colors hover:bg-white/[0.05] cursor-pointer touch-manipulation"
+                style={{ color: 'var(--text-primary)' }}
               >
                 <span className="flex items-center gap-2.5 whitespace-nowrap">
-                  <Brain className="w-3.5 h-3.5" style={{ color: 'var(--text-muted)' }} />
-                  Memory Inspector
+                  <Settings className="w-4 h-4 shrink-0" style={{ color: 'var(--accent-primary)' }} />
+                  <span>Settings & Themes</span>
                 </span>
-                <span className="text-[10.5px] font-mono tabular-nums" style={{ color: 'var(--text-muted)' }}>
-                  {filterVisibleMemories(settings.memories).length}/40
+                <span
+                  className="text-xs font-mono"
+                  style={{ color: 'var(--text-muted)' }}
+                >
+                  ⌘,
                 </span>
               </button>
-            )}
-
-            <button
-              type="button"
-              onClick={onOpenSettings}
-              className="w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-xs transition-colors hover:bg-white/[0.04] cursor-pointer"
-              style={{ color: 'var(--text-secondary)' }}
-            >
-              <span className="flex items-center gap-2.5 whitespace-nowrap">
-                <Settings className="w-3.5 h-3.5" style={{ color: 'var(--accent-primary)' }} />
-                Settings & Themes
-              </span>
-              <span
-                className="text-[11px] font-mono"
-                style={{ color: 'var(--text-muted)' }}
-              >
-                ⌘,
-              </span>
-            </button>
+            </div>
           </div>
 
           {/* Bottom Profile Card */}
@@ -1567,7 +1580,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             style={{ borderColor: 'var(--border-subtle)' }}
           >
             <div
-              className="p-3 rounded-xl border space-y-2.5"
+              className="p-3 rounded-xl border"
               style={{
                 backgroundColor: 'var(--bg-surface-solid)',
                 borderColor: 'var(--border-subtle)',
@@ -1577,19 +1590,19 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 <button
                   type="button"
                   onClick={onOpenSettings}
-                  className="flex items-center gap-2.5 min-w-0 text-left group"
+                  className="flex items-center gap-2.5 min-w-0 text-left group cursor-pointer"
                   title="Customize avatar, theme & personal intelligence"
                 >
                   {settings.customAvatarData ? (
                     <img
                       src={settings.customAvatarData}
                       alt="Profile avatar"
-                      className="w-7 h-7 rounded-full object-cover border shrink-0"
+                      className="w-8 h-8 rounded-full object-cover border shrink-0"
                       style={{ borderColor: 'var(--border-strong)' }}
                     />
                   ) : settings.avatarId !== 'crimson-core' ? (
                     <div
-                      className={`w-7 h-7 rounded-full bg-gradient-to-br ${presetAvatar.bg} flex items-center justify-center text-xs font-bold shrink-0`}
+                      className={`w-8 h-8 rounded-full bg-gradient-to-br ${presetAvatar.bg} flex items-center justify-center text-xs font-bold shrink-0`}
                       style={{ color: presetAvatar.fg }}
                     >
                       {presetAvatar.glyph}
@@ -1599,12 +1612,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
                       src={user.photoURL}
                       alt={user.displayName || 'User avatar'}
                       referrerPolicy="no-referrer"
-                      className="w-7 h-7 rounded-full object-cover border shrink-0"
+                      className="w-8 h-8 rounded-full object-cover border shrink-0"
                       style={{ borderColor: 'var(--border-strong)' }}
                     />
                   ) : (
                     <div
-                      className={`w-7 h-7 rounded-full bg-gradient-to-br ${presetAvatar.bg} flex items-center justify-center text-xs font-bold shrink-0`}
+                      className={`w-8 h-8 rounded-full bg-gradient-to-br ${presetAvatar.bg} flex items-center justify-center text-xs font-bold shrink-0`}
                       style={{ color: presetAvatar.fg }}
                     >
                       {presetAvatar.glyph}
@@ -1613,16 +1626,16 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
                   <div className="min-w-0">
                     <div
-                      className="text-xs font-medium truncate group-hover:underline"
+                      className="text-[13px] font-medium truncate group-hover:underline"
                       style={{ color: 'var(--text-primary)' }}
                     >
                       {user ? user.displayName || 'Google Account' : 'Guest Session'}
                     </div>
                     <div
-                      className="text-[11px] truncate"
+                      className="text-xs truncate"
                       style={{ color: 'var(--text-muted)' }}
                     >
-                      {user ? 'Cloud synced' : 'Local storage'}
+                      {user ? 'Cloud synced' : 'Local workspace'}
                     </div>
                   </div>
                 </button>
@@ -1633,25 +1646,25 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     onClick={onSignOut}
                     title="Sign Out"
                     aria-label="Sign Out"
-                    className="p-1.5 rounded-lg transition-colors hover:bg-white/10 shrink-0"
+                    className="min-h-[36px] min-w-[36px] inline-flex items-center justify-center rounded-lg transition-colors hover:bg-white/10 shrink-0 cursor-pointer"
                     style={{ color: 'var(--text-muted)' }}
                   >
-                    <LogOut className="w-3.5 h-3.5" />
+                    <LogOut className="w-4 h-4" />
                   </button>
                 ) : (
                   <button
                     type="button"
                     onClick={onSignInGoogle}
                     title="Sign in with Google"
-                    className="inline-flex items-center gap-1 px-2 py-1 rounded-md border text-[11px] font-medium transition-colors whitespace-nowrap shrink-0"
+                    className="min-h-[36px] inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                     style={{
                       backgroundColor: 'var(--bg-elevated)',
                       borderColor: 'var(--border-subtle)',
                       color: 'var(--text-primary)',
                     }}
                   >
-                    <LogIn className="w-3 h-3" />
-                    Sign in
+                    <LogIn className="w-3.5 h-3.5" />
+                    <span>Sign in</span>
                   </button>
                 )}
               </div>

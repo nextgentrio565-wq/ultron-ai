@@ -253,22 +253,24 @@ export const ThinkingBar: React.FC<ThinkingBarProps> = React.memo(({
           >
             {/* Speaker Name + Model Tag + Listen Control */}
             <div
-              className={`flex flex-wrap items-center gap-x-2 gap-y-0.5 mb-1 px-1 ${
+              className={`flex flex-wrap items-center gap-x-2 gap-y-1 mb-1.5 px-1 ${
                 isRight ? 'justify-end' : 'justify-start'
               }`}
             >
               <span
-                className="text-xs font-semibold whitespace-nowrap"
+                className="text-[12.5px] font-semibold whitespace-nowrap"
                 style={{ color: palette.nameColor }}
               >
                 {step.role}
               </span>
-              <span
-                className="text-[11px] font-mono truncate max-w-[200px]"
-                style={{ color: 'var(--text-muted)' }}
-              >
-                {step.model}
-              </span>
+              {step.model && (
+                <span
+                  className="text-xs font-mono truncate max-w-[220px]"
+                  style={{ color: 'var(--text-muted)' }}
+                >
+                  · {step.model}
+                </span>
+              )}
               {isSpeakingThisBubble && <EqualizerBars color={palette.nameColor} />}
               {onSpeakStep && (
                 <button
@@ -280,15 +282,23 @@ export const ThinkingBar: React.FC<ThinkingBarProps> = React.memo(({
                   }
                   title={isSpeakingThisBubble ? 'Stop speaking' : `Listen to ${step.role}`}
                   aria-label={isSpeakingThisBubble ? 'Stop speaking' : `Listen to ${step.role}`}
-                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] ultron-press hover:bg-white/10 shrink-0 cursor-pointer"
+                  className="min-h-[28px] inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-xs font-medium ultron-press hover:bg-white/10 shrink-0 cursor-pointer touch-manipulation"
                   style={{
-                    color: isSpeakingThisBubble ? palette.nameColor : 'var(--text-muted)',
+                    borderColor: isSpeakingThisBubble ? palette.nameColor : 'var(--border-subtle)',
+                    backgroundColor: isSpeakingThisBubble ? palette.bg : 'var(--bg-canvas)',
+                    color: isSpeakingThisBubble ? palette.nameColor : 'var(--text-secondary)',
                   }}
                 >
                   {isSpeakingThisBubble ? (
-                    <VolumeX className="w-3 h-3" />
+                    <>
+                      <VolumeX className="w-3.5 h-3.5" />
+                      <span>Stop</span>
+                    </>
                   ) : (
-                    <Volume2 className="w-3 h-3" />
+                    <>
+                      <Volume2 className="w-3.5 h-3.5" />
+                      <span>Listen</span>
+                    </>
                   )}
                 </button>
               )}
@@ -296,7 +306,7 @@ export const ThinkingBar: React.FC<ThinkingBarProps> = React.memo(({
 
             {/* Conversational Chat Bubble */}
             <div
-              className={`px-3.5 py-2.5 border text-[13px] leading-relaxed ${
+              className={`px-4 py-3 border text-[13.5px] sm:text-[14px] leading-relaxed ${
                 isRight ? 'rounded-2xl rounded-tr-sm' : 'rounded-2xl rounded-tl-sm'
               }`}
               style={{
@@ -308,13 +318,13 @@ export const ThinkingBar: React.FC<ThinkingBarProps> = React.memo(({
             >
               {step.round === 2 && step.replyTo && (
                 <div
-                  className="flex items-center gap-1.5 text-[11px] mb-1.5 pb-1 border-b"
+                  className="flex items-center gap-1.5 text-xs mb-2 pb-1.5 border-b"
                   style={{
                     borderColor: palette.border,
                     color: 'var(--text-muted)',
                   }}
                 >
-                  <CornerDownRight className="w-3 h-3 shrink-0" style={{ color: palette.nameColor }} />
+                  <CornerDownRight className="w-3.5 h-3.5 shrink-0" style={{ color: palette.nameColor }} />
                   <span>
                     Replying to{' '}
                     <span className="font-medium" style={{ color: 'var(--text-secondary)' }}>
@@ -355,26 +365,26 @@ export const ThinkingBar: React.FC<ThinkingBarProps> = React.memo(({
               }`}
             >
               <div
-                className={`flex flex-wrap items-center gap-x-2 gap-y-0.5 mb-1 px-1 ${
+                className={`flex flex-wrap items-center gap-x-2 gap-y-0.5 mb-1.5 px-1 ${
                   isRight ? 'justify-end' : 'justify-start'
                 }`}
               >
                 <span
-                  className="text-xs font-semibold whitespace-nowrap"
+                  className="text-[12.5px] font-semibold whitespace-nowrap"
                   style={{ color: palette.nameColor }}
                 >
                   {turn.role}
                 </span>
                 {turn.model && (
                   <span
-                    className="text-[11px] font-mono truncate max-w-[200px]"
+                    className="text-xs font-mono truncate max-w-[220px]"
                     style={{ color: 'var(--text-muted)' }}
                   >
-                    {turn.model}
+                    · {turn.model}
                   </span>
                 )}
                 {turn.fallbackUsed && (
-                  <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-400/25">
+                  <span className="text-[10.5px] font-mono px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-400/25">
                     Fallback
                   </span>
                 )}
@@ -382,7 +392,7 @@ export const ThinkingBar: React.FC<ThinkingBarProps> = React.memo(({
               </div>
 
               <div
-                className={`px-3.5 py-2.5 border text-[13px] leading-relaxed ${
+                className={`px-4 py-3 border text-[13.5px] sm:text-[14px] leading-relaxed ${
                   isRight ? 'rounded-2xl rounded-tr-sm' : 'rounded-2xl rounded-tl-sm'
                 }`}
                 style={{
@@ -394,13 +404,13 @@ export const ThinkingBar: React.FC<ThinkingBarProps> = React.memo(({
               >
                 {turn.round === 2 && turn.replyTo && (
                   <div
-                    className="flex items-center gap-1.5 text-[11px] mb-1.5 pb-1 border-b"
+                    className="flex items-center gap-1.5 text-xs mb-2 pb-1.5 border-b"
                     style={{
                       borderColor: palette.border,
                       color: 'var(--text-muted)',
                     }}
                   >
-                    <CornerDownRight className="w-3 h-3 shrink-0" style={{ color: palette.nameColor }} />
+                    <CornerDownRight className="w-3.5 h-3.5 shrink-0" style={{ color: palette.nameColor }} />
                     <span>
                       Replying to{' '}
                       <span className="font-medium" style={{ color: 'var(--text-secondary)' }}>
@@ -435,7 +445,7 @@ export const ThinkingBar: React.FC<ThinkingBarProps> = React.memo(({
         >
           <CouncilBadge memberId={turn.id} active size="sm" showEqualizer={false} />
           <div
-            className={`px-3.5 py-2 border text-xs flex items-center gap-2 ${
+            className={`px-4 py-2.5 border text-[13px] flex items-center gap-2 ${
               isRight ? 'rounded-2xl rounded-tr-sm' : 'rounded-2xl rounded-tl-sm'
             }`}
             style={{
@@ -469,7 +479,7 @@ export const ThinkingBar: React.FC<ThinkingBarProps> = React.memo(({
           type="button"
           onClick={() => canExpand && setExpanded((prev) => !prev)}
           aria-expanded={expanded}
-          className="w-full px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-left transition-colors hover:bg-white/[0.03]"
+          className="w-full min-h-[48px] px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-left transition-colors hover:bg-white/[0.03] cursor-pointer touch-manipulation"
           style={{
             backgroundColor: 'var(--bg-elevated)',
           }}
@@ -490,26 +500,26 @@ export const ThinkingBar: React.FC<ThinkingBarProps> = React.memo(({
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
                 <span
-                  className="inline-flex items-center gap-1.5 font-display text-xs font-semibold tracking-tight whitespace-nowrap"
+                  className="inline-flex items-center gap-1.5 font-display text-[13px] font-semibold tracking-tight whitespace-nowrap"
                   style={{ color: 'var(--text-primary)' }}
                 >
                   <MessageSquareText
-                    className="w-3.5 h-3.5 shrink-0"
+                    className="w-4 h-4 shrink-0"
                     style={{ color: 'var(--accent-primary)' }}
                   />
-                  Council Live Chat
+                  Council Deliberation Studio
                 </span>
                 {isStreaming && liveStage ? (
                   <span
-                    className="inline-flex items-center gap-1.5 text-xs truncate"
+                    className="inline-flex items-center gap-1.5 text-xs font-medium truncate"
                     style={{ color: 'var(--accent-primary)' }}
                   >
-                    <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+                    <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
                     <span className="truncate">{liveStage}</span>
                   </span>
                 ) : speakingMemberId && speakingMemberId !== 'judge' ? (
                   <span
-                    className="inline-flex items-center gap-1 text-xs"
+                    className="inline-flex items-center gap-1 text-xs font-medium"
                     style={{ color: 'var(--accent-primary)' }}
                   >
                     <EqualizerBars color="var(--accent-primary)" />
@@ -517,10 +527,10 @@ export const ThinkingBar: React.FC<ThinkingBarProps> = React.memo(({
                   </span>
                 ) : (
                   <span
-                    className="text-[11px] font-mono tabular-nums whitespace-nowrap"
+                    className="text-xs font-mono tabular-nums whitespace-nowrap"
                     style={{ color: 'var(--text-muted)' }}
                   >
-                    · {chatSteps.length} {chatSteps.length === 1 ? 'message' : 'messages'} · {totalRounds}{' '}
+                    · {chatSteps.length} {chatSteps.length === 1 ? 'turn' : 'turns'} · {totalRounds}{' '}
                     {totalRounds === 1 ? 'round' : 'rounds'}
                   </span>
                 )}
@@ -529,12 +539,12 @@ export const ThinkingBar: React.FC<ThinkingBarProps> = React.memo(({
           </div>
 
           <div
-            className="inline-flex items-center gap-1 text-xs whitespace-nowrap shrink-0"
-            style={{ color: 'var(--text-muted)' }}
+            className="inline-flex items-center gap-1.5 text-xs font-medium whitespace-nowrap shrink-0"
+            style={{ color: 'var(--text-secondary)' }}
           >
-            <span>{expanded ? 'Collapse chat' : 'Expand chat'}</span>
+            <span>{expanded ? 'Collapse council' : 'Inspect council'}</span>
             <ChevronDown
-              className="w-3.5 h-3.5 ultron-chevron-rotate"
+              className="w-4 h-4 ultron-chevron-rotate"
               style={{ transform: expanded ? 'rotate(0deg)' : 'rotate(-90deg)' }}
             />
           </div>
@@ -554,14 +564,14 @@ export const ThinkingBar: React.FC<ThinkingBarProps> = React.memo(({
           >
             <div
               ref={feedScrollRef}
-              className="max-h-[420px] overflow-y-auto px-4 py-4 space-y-4"
+              className="max-h-[440px] overflow-y-auto px-4 py-4 space-y-4"
               style={{ backgroundColor: 'var(--bg-input)', overflowAnchor: 'none' }}
             >
                 {/* Round 1 Divider */}
                 <div className="flex items-center gap-3">
                   <div className="h-px flex-1" style={{ backgroundColor: 'var(--border-subtle)' }} />
                   <span
-                    className="text-[11px] font-medium whitespace-nowrap"
+                    className="text-xs font-mono uppercase tracking-wider whitespace-nowrap"
                     style={{ color: 'var(--text-muted)' }}
                   >
                     Round 1 · Opening Positions
@@ -574,10 +584,10 @@ export const ThinkingBar: React.FC<ThinkingBarProps> = React.memo(({
                   {pendingRound1.map((turn) => renderTypingBubble(turn))}
                   {isStreaming && round1Steps.length === 0 && pendingRound1.length === 0 && (
                     <p
-                      className="text-xs text-center py-3 animate-pulse"
+                      className="text-[13px] text-center py-3 animate-pulse"
                       style={{ color: 'var(--text-muted)' }}
                     >
-                      Convening Logic Checker, Critical Challenger &amp; Fact Verifier…
+                      Convening Proposer, Challenger &amp; Analyst…
                     </p>
                   )}
                 </div>
@@ -591,7 +601,7 @@ export const ThinkingBar: React.FC<ThinkingBarProps> = React.memo(({
                         style={{ backgroundColor: 'var(--border-subtle)' }}
                       />
                       <span
-                        className="text-[11px] font-medium whitespace-nowrap"
+                        className="text-xs font-mono uppercase tracking-wider whitespace-nowrap"
                         style={{ color: 'var(--accent-primary)' }}
                       >
                         Round 2 · Cross-Talk &amp; Rebuttals
@@ -613,7 +623,7 @@ export const ThinkingBar: React.FC<ThinkingBarProps> = React.memo(({
               {/* Clean Handoff Footer separating Chat Room from Final Analyzer below */}
               {chatSteps.length > 0 && isCouncilFinished && (
                 <div
-                  className="px-4 py-2 border-t flex items-center justify-between gap-2 text-[11px]"
+                  className="px-4 py-2.5 border-t flex items-center justify-between gap-2 text-xs"
                   style={{
                     borderColor: 'var(--border-subtle)',
                     backgroundColor: 'var(--bg-elevated)',
@@ -621,7 +631,7 @@ export const ThinkingBar: React.FC<ThinkingBarProps> = React.memo(({
                   }}
                 >
                   <span>
-                    Debate transcript handed off to Final Analyzer below
+                    Council transcript handed off to Final Analyzer below
                   </span>
                   <span className="font-mono tabular-nums whitespace-nowrap">
                     {round1Steps.length} opening · {round2Steps.length} cross-talk
@@ -634,11 +644,11 @@ export const ThinkingBar: React.FC<ThinkingBarProps> = React.memo(({
     );
   }
 
-  // Normal Fast / Media Studio Compact Collapsible Thinking Bar
+  // Normal Fast / Media Studio Compact Collapsible Intelligence Telemetry Bar
   return (
     <div className="mb-3" style={{ overflowAnchor: 'none' }}>
       <div
-        className="h-8 min-h-[32px] flex items-center justify-between gap-2"
+        className="min-h-[36px] flex items-center justify-between gap-2"
         style={{ contain: 'layout style' }}
       >
         <motion.button
@@ -651,7 +661,7 @@ export const ThinkingBar: React.FC<ThinkingBarProps> = React.memo(({
           onClick={() => canExpand && setExpanded((prev) => !prev)}
           disabled={!canExpand && !isStreaming}
           aria-expanded={expanded}
-          className="group inline-flex items-center gap-2 px-3 h-8 min-h-[32px] max-w-full rounded-xl border text-xs transition-colors duration-150 ultron-glass cursor-pointer touch-manipulation disabled:cursor-default"
+          className="group inline-flex items-center gap-2 px-3.5 min-h-[36px] max-w-full rounded-xl border text-[12.5px] transition-colors duration-150 ultron-glass cursor-pointer touch-manipulation disabled:cursor-default"
           style={{
             borderColor: isStreaming ? 'var(--accent-border)' : 'var(--border-subtle)',
             color: 'var(--text-secondary)',
@@ -700,8 +710,8 @@ export const ThinkingBar: React.FC<ThinkingBarProps> = React.memo(({
           ) : canExpand ? (
             <>
               <span style={{ color: 'var(--text-muted)' }} aria-hidden="true">·</span>
-              <span className="whitespace-nowrap" style={{ color: 'var(--text-muted)' }}>
-                {expanded ? 'Hide trace' : 'Details'}
+              <span className="whitespace-nowrap font-mono text-xs" style={{ color: 'var(--text-muted)' }}>
+                {expanded ? 'Hide trace' : `Trace (${steps.length})`}
               </span>
             </>
           ) : null}
@@ -711,10 +721,10 @@ export const ThinkingBar: React.FC<ThinkingBarProps> = React.memo(({
           <span
             title={readingTime.tooltip}
             aria-label={readingTime.tooltip}
-            className="inline-flex items-center gap-1.5 text-[11px] font-mono tabular-nums whitespace-nowrap select-none shrink-0"
+            className="inline-flex items-center gap-1.5 text-xs font-mono tabular-nums whitespace-nowrap select-none shrink-0"
             style={{ color: 'var(--text-muted)' }}
           >
-            <Clock className="w-3 h-3 shrink-0" aria-hidden="true" />
+            <Clock className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
             <span>{readingTime.label}</span>
           </span>
         )}
@@ -732,16 +742,16 @@ export const ThinkingBar: React.FC<ThinkingBarProps> = React.memo(({
               style={{ borderColor: 'var(--border-subtle)' }}
             >
               {steps.map((step, idx) => (
-                <div key={`${step.role}-${idx}`} className="px-3.5 py-2.5 space-y-1">
+                <div key={`${step.role}-${idx}`} className="px-4 py-3 space-y-1">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-xs font-semibold" style={{ color: 'var(--text-primary)' }}>
+                    <span className="text-[12.5px] font-semibold" style={{ color: 'var(--text-primary)' }}>
                       {step.role}
                     </span>
-                    <span className="text-[11px] font-mono" style={{ color: 'var(--text-muted)' }}>
+                    <span className="text-xs font-mono" style={{ color: 'var(--text-muted)' }}>
                       {step.model}
                     </span>
                   </div>
-                  <p className="text-xs leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
+                  <p className="text-[13px] leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
                     {step.summary}
                   </p>
                 </div>

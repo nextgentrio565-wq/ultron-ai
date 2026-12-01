@@ -21,7 +21,9 @@ import {
   Link2,
   Loader2,
   PanelLeftOpen,
+  Pause,
   Pencil,
+  Play,
   RefreshCw,
   Search,
   Settings,
@@ -137,12 +139,19 @@ import {
 } from './types/ultron';
 import {
   downloadMessageAsPdf,
+  enqueueStreamingCouncilStep,
+  feedStreamingSpeechText,
+  finishStreamingSpeechSession,
   inferMemberId,
   preloadVoices,
   rateOffsetToPlaybackSpeed,
   speakCouncilSequence,
   speakSingleSegment,
+  type SpeechPlaybackState,
+  startStreamingSpeechSession,
   stopAllSpeech,
+  subscribeSpeechState,
+  togglePauseSpeech,
 } from './lib/voiceEngine';
 import { estimateReadingTime } from './lib/readingTime';
 import { stripMentorBlocksForPlainText } from './lib/mentorBlocks';
@@ -336,6 +345,13 @@ export default function App() {
   const [speakingMessageId, setSpeakingMessageId] = useState<string | null>(null);
   const [speakingMemberId, setSpeakingMemberId] = useState<CouncilMemberId | null>(null);
   const [speakingTurnId, setSpeakingTurnId] = useState<string | null>(null);
+  const [speechPlaybackState, setSpeechPlaybackState] = useState<SpeechPlaybackState>('idle');
+
+  useEffect(() => {
+    return subscribeSpeechState((state) => {
+      setSpeechPlaybackState(state);
+    });
+  }, []);
 
   const abortRef = useRef<AbortController | null>(null);
   const isGeneratingRef = useRef(false);
@@ -1107,6 +1123,10 @@ export default function App() {
     setSpeakingTurnId(null);
   }, []);
 
+  const handleTogglePauseSpeaking = useCallback(() => {
+    togglePauseSpeech();
+  }, []);
+
   const handleStop = useCallback(() => {
     generationIdRef.current += 1;
     isGeneratingRef.current = false;
@@ -1119,7 +1139,8 @@ export default function App() {
     streamPacerRef.current?.cancel();
     streamPacerRef.current = null;
     setStreamingMsg(null);
-  }, []);
+    handleStopSpeaking();
+  }, [handleStopSpeaking]);
 
   const handleUpdateSettings = useCallback(
     (next: UserSettings) => {
@@ -1908,7 +1929,10 @@ export default function App() {
       const assistantId = generateSafeId('msg');
       const pdfRequested = detectExplicitPdfRequest(trimmed);
 
-      const commitAssistantMessage = async (finalMsg: ChatMessage) => {
+      const commitAssistantMessage = async (
+        finalMsg: ChatMessage,
+        alreadyStreamedVoice = false,
+      ) => {
         if (isStaleGeneration()) return;
         setStreamingMsg(null);
         setMessagesByThread((prev) => ({
@@ -1929,8 +1953,9 @@ export default function App() {
           await createCloudMessage(finalMsg);
         }
 
-        // Auto-Voiceover or Live Voice Orb spoken response
+        // Auto-Voiceover or Live Voice Orb spoken response (skip duplicate playback if incremental streaming speech already handled this turn)
         if (
+          !alreadyStreamedVoice &&
           finalMsg.outputType === 'chat' &&
           finalMsg.content.trim() &&
           (settings.autoVoiceMode !== 'off' || override?.fromVoiceOrb)
@@ -2251,6 +2276,39 @@ export default function App() {
       let finalMediaBadge: string | undefined;
       let finalFallbackUsed = false;
 
+      const shouldStreamAutoVoice =
+        useOutput === 'chat' &&
+        (settingsRef.current.autoVoiceMode !== 'off' || Boolean(override?.fromVoiceOrb));
+      const shouldIncludeDebateStepsInVoice =
+        shouldStreamAutoVoice &&
+        useMode === 'debate' &&
+        settingsRef.current.autoVoiceMode === 'debate-and-judge';
+
+      const initStreamingVoiceForTurn = () => {
+        if (!shouldStreamAutoVoice) return;
+        const playbackSpeed = rateOffsetToPlaybackSpeed(settingsRef.current.voiceRateOffset);
+        setSpeakingMessageId(assistantId);
+        startStreamingSpeechSession({
+          messageId: assistantId,
+          speakerId: useMode === 'debate' ? 'judge' : 'fast',
+          tuning: {
+            playbackSpeed,
+            rateOffset: settingsRef.current.voiceRateOffset,
+            pitchOffset: settingsRef.current.voicePitchOffset,
+          },
+          onSpeakerChange: (memberId, turnId) => {
+            setSpeakingMemberId(memberId);
+            setSpeakingTurnId(turnId || null);
+            if (!memberId) {
+              setSpeakingMessageId((curr) => (curr === assistantId ? null : curr));
+              setSpeakingTurnId(null);
+            }
+          },
+        });
+      };
+
+      initStreamingVoiceForTurn();
+
       try {
         const authHeaders = await buildAuthApiHeaders(user);
         const res = await fetch('/api/chat', {
@@ -2443,6 +2501,17 @@ export default function App() {
                   s.turnId || `${s.round ?? 1}-${s.id || s.role}`;
                 const targetKey = keyOf(step);
                 finalSteps = [...finalSteps.filter((s) => keyOf(s) !== targetKey), step];
+                if (shouldIncludeDebateStepsInVoice && step.summary && step.id !== 'judge') {
+                  const memberId = step.id || inferMemberId(step.role);
+                  enqueueStreamingCouncilStep({
+                    speakerId: memberId,
+                    role: step.role,
+                    round: step.round,
+                    replyTo: step.replyTo,
+                    turnId: step.turnId,
+                    summary: step.summary,
+                  });
+                }
                 setStreamingMsg((prev) => {
                   if (!prev) return prev;
                   const nextTurns = prev.activeTurns.filter(
@@ -2471,6 +2540,7 @@ export default function App() {
             } else if (eventName === 'reset') {
               accumulatedText = '';
               revealPacer.reset();
+              initStreamingVoiceForTurn();
             } else if (eventName === 'status') {
               const stage = typeof parsed.stage === 'string' ? parsed.stage : '';
               const label = typeof parsed.label === 'string' ? parsed.label : finalLabel;
@@ -2499,6 +2569,9 @@ export default function App() {
               const piece = typeof parsed.text === 'string' ? parsed.text : '';
               if (piece) {
                 accumulatedText += piece;
+                if (shouldStreamAutoVoice) {
+                  feedStreamingSpeechText(accumulatedText, false);
+                }
                 if (accumulatedText.length === piece.length) {
                   setStreamingMsg((prev) =>
                     prev && !prev.content
@@ -2515,6 +2588,9 @@ export default function App() {
               if (typeof parsed.fullText === 'string' && parsed.fullText) {
                 accumulatedText = parsed.fullText;
                 revealPacer.setTarget(accumulatedText);
+              }
+              if (shouldStreamAutoVoice && accumulatedText.trim()) {
+                finishStreamingSpeechSession(accumulatedText);
               }
               if (Array.isArray(parsed.thinkingSteps)) {
                 finalSteps = parsed.thinkingSteps as ThinkingStep[];
@@ -2557,6 +2633,9 @@ export default function App() {
         }
 
         if (!isStaleGeneration() && accumulatedText.trim()) {
+          if (shouldStreamAutoVoice) {
+            finishStreamingSpeechSession(accumulatedText);
+          }
           // Let the decoupled RAF reveal buffer finish smoothly (or flush instantly on Skip / Reduced Motion)
           revealPacer.markStreamComplete(accumulatedText);
           await revealPacer.waitUntilDrained();
@@ -2571,25 +2650,28 @@ export default function App() {
               [assistantId]: finalUsedMemories,
             }));
           }
-          await commitAssistantMessage({
-            id: assistantId,
-            threadId: targetThreadId,
-            ownerId,
-            sender: 'assistant',
-            content: accumulatedText,
-            mode: useMode,
-            outputType: 'chat',
-            thinkingLabel: finalLabel,
-            thinkingSteps: finalSteps,
-            citations: finalCitations.length > 0 ? finalCitations : undefined,
-            usedMemories: finalUsedMemories.length > 0 ? finalUsedMemories : undefined,
-            fallbackUsed: finalFallbackUsed,
-            mediaType: finalMediaType,
-            mediaPayload: finalMediaPayload,
-            mediaBadge: finalMediaBadge,
-            pdfRequested,
-            createdAt: Date.now(),
-          });
+          await commitAssistantMessage(
+            {
+              id: assistantId,
+              threadId: targetThreadId,
+              ownerId,
+              sender: 'assistant',
+              content: accumulatedText,
+              mode: useMode,
+              outputType: 'chat',
+              thinkingLabel: finalLabel,
+              thinkingSteps: finalSteps,
+              citations: finalCitations.length > 0 ? finalCitations : undefined,
+              usedMemories: finalUsedMemories.length > 0 ? finalUsedMemories : undefined,
+              fallbackUsed: finalFallbackUsed,
+              mediaType: finalMediaType,
+              mediaPayload: finalMediaPayload,
+              mediaBadge: finalMediaBadge,
+              pdfRequested,
+              createdAt: Date.now(),
+            },
+            shouldStreamAutoVoice,
+          );
 
           // Silent non-blocking self-learning & memory consolidation every 5 turns, after Strong Debate verdicts, or when >30 memories
           const visibleMemoryCount = filterVisibleMemories(effectiveMemories).length;
@@ -3294,7 +3376,7 @@ export default function App() {
                 </div>
               )}
               <div
-                className="max-w-full px-4 py-3 rounded-2xl rounded-tr-md border text-[15px] leading-relaxed whitespace-pre-wrap break-words [overflow-wrap:anywhere]"
+                className="max-w-full px-4 py-3 rounded-2xl rounded-tr-md border text-[15.5px] sm:text-[16px] leading-[1.68] whitespace-pre-wrap break-words [overflow-wrap:anywhere]"
                 style={{
                   backgroundColor: 'var(--bg-elevated)',
                   borderColor: isSearchMatch
@@ -3472,11 +3554,13 @@ export default function App() {
                     isStreaming={false}
                     isCopied={copiedMsgId === msg.id}
                     isSpeakingThis={isMsgSpeaking}
+                    isSpeechPaused={isMsgSpeaking && speechPlaybackState === 'paused'}
                     activeSpeakingSpeakerId={activeSpeakerForMsg}
                     onCopy={() => void handleCopyMessage(msg.id, msg.content)}
                     onSpeakToggle={() =>
                       isMsgSpeaking ? handleStopSpeaking() : speakMessage(msg, true)
                     }
+                    onPauseResumeVoice={handleTogglePauseSpeaking}
                     onSpeakStep={(step) =>
                       handleSpeakSingleStep(
                         msg.id,
@@ -3554,7 +3638,7 @@ export default function App() {
                         transition={TACTILE_TRANSITION}
                         type="button"
                         onClick={() => void handleCopyMessage(msg.id, msg.content)}
-                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-medium transition-colors cursor-pointer touch-manipulation"
+                        className="inline-flex items-center gap-1.5 min-h-[36px] px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors cursor-pointer touch-manipulation"
                         style={{
                           backgroundColor: 'var(--bg-elevated)',
                           borderColor: 'var(--border-subtle)',
@@ -3585,7 +3669,7 @@ export default function App() {
                             ? handleStopSpeaking()
                             : speakMessage(msg, false)
                         }
-                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-medium transition-colors cursor-pointer touch-manipulation"
+                        className="inline-flex items-center gap-1.5 min-h-[36px] px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors cursor-pointer touch-manipulation"
                         style={{
                           backgroundColor: isMsgSpeaking
                             ? 'var(--accent-soft)'
@@ -3611,6 +3695,49 @@ export default function App() {
                         )}
                       </motion.button>
 
+                      {isMsgSpeaking && (
+                        <motion.button
+                          variants={ACTION_BAR_ITEM_VARIANTS}
+                          whileHover={prefersReducedMotion ? undefined : { y: -1, scale: 1.02 }}
+                          whileTap={prefersReducedMotion ? undefined : TACTILE_TAP}
+                          transition={TACTILE_TRANSITION}
+                          type="button"
+                          onClick={handleTogglePauseSpeaking}
+                          className="inline-flex items-center gap-1.5 min-h-[36px] px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors cursor-pointer touch-manipulation"
+                          style={{
+                            backgroundColor:
+                              speechPlaybackState === 'paused'
+                                ? 'var(--accent-soft)'
+                                : 'var(--bg-elevated)',
+                            borderColor:
+                              speechPlaybackState === 'paused'
+                                ? 'var(--accent-border)'
+                                : 'var(--border-subtle)',
+                            color:
+                              speechPlaybackState === 'paused'
+                                ? 'var(--accent-primary)'
+                                : 'var(--text-secondary)',
+                          }}
+                          title={
+                            speechPlaybackState === 'paused'
+                              ? 'Resume voice playback'
+                              : 'Pause voice playback'
+                          }
+                        >
+                          {speechPlaybackState === 'paused' ? (
+                            <>
+                              <Play className="w-3.5 h-3.5" />
+                              Resume
+                            </>
+                          ) : (
+                            <>
+                              <Pause className="w-3.5 h-3.5" />
+                              Pause
+                            </>
+                          )}
+                        </motion.button>
+                      )}
+
                       {prevUserPrompt && (
                         <motion.button
                           variants={ACTION_BAR_ITEM_VARIANTS}
@@ -3628,7 +3755,7 @@ export default function App() {
                           type="button"
                           disabled={isBusyGenerating}
                           onClick={() => handleRegenerateMessage(msg, prevUserPrompt)}
-                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-medium transition-colors cursor-pointer touch-manipulation disabled:opacity-45 disabled:cursor-not-allowed"
+                          className="inline-flex items-center gap-1.5 min-h-[36px] px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors cursor-pointer touch-manipulation disabled:opacity-45 disabled:cursor-not-allowed"
                           style={{
                             backgroundColor: 'var(--bg-elevated)',
                             borderColor: 'var(--border-subtle)',
@@ -3648,7 +3775,7 @@ export default function App() {
                         transition={TACTILE_TRANSITION}
                         type="button"
                         onClick={() => void handleBranchThread(msg.id)}
-                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-medium transition-colors cursor-pointer touch-manipulation"
+                        className="inline-flex items-center gap-1.5 min-h-[36px] px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors cursor-pointer touch-manipulation"
                         style={{
                           backgroundColor: 'var(--bg-elevated)',
                           borderColor: 'var(--border-subtle)',
@@ -3672,7 +3799,7 @@ export default function App() {
                             msg.content,
                           )
                         }
-                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-medium transition-colors cursor-pointer touch-manipulation"
+                        className="inline-flex items-center gap-1.5 min-h-[36px] px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors cursor-pointer touch-manipulation"
                         style={{
                           backgroundColor: 'var(--bg-elevated)',
                           borderColor: 'var(--border-subtle)',
@@ -3699,7 +3826,7 @@ export default function App() {
                                 'sharp',
                               )
                             }
-                            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-medium transition-colors cursor-pointer touch-manipulation"
+                            className="inline-flex items-center gap-1.5 min-h-[36px] px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors cursor-pointer touch-manipulation"
                             style={{
                               backgroundColor:
                                 feedbackByMsgId[msg.id] === 'sharp'
@@ -3734,7 +3861,7 @@ export default function App() {
                                 'missed',
                               )
                             }
-                            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-medium transition-colors cursor-pointer touch-manipulation"
+                            className="inline-flex items-center gap-1.5 min-h-[36px] px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors cursor-pointer touch-manipulation"
                             style={{
                               backgroundColor:
                                 feedbackByMsgId[msg.id] === 'missed'
@@ -3766,7 +3893,7 @@ export default function App() {
                               setTrainingMsgId((curr) => (curr === msg.id ? null : msg.id));
                               setTrainingNote('');
                             }}
-                            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-medium transition-colors cursor-pointer touch-manipulation"
+                            className="inline-flex items-center gap-1.5 min-h-[36px] px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors cursor-pointer touch-manipulation"
                             style={{
                               backgroundColor:
                                 trainingMsgId === msg.id
@@ -3803,7 +3930,7 @@ export default function App() {
                               msg.content,
                             )
                           }
-                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-medium transition-colors cursor-pointer touch-manipulation"
+                          className="inline-flex items-center gap-1.5 min-h-[36px] px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors cursor-pointer touch-manipulation"
                           style={{
                             backgroundColor: 'var(--accent-soft)',
                             borderColor: 'var(--accent-border)',
@@ -4058,6 +4185,7 @@ export default function App() {
     speakingMessageId,
     speakingMemberId,
     speakingTurnId,
+    speechPlaybackState,
     usedMemoriesByMsgId,
     activeSearchTokens,
     matchingActiveMessageIdSet,
@@ -4080,6 +4208,7 @@ export default function App() {
     handleAssistantMouseUp,
     handleSpeakSingleStep,
     handleStopSpeaking,
+    handleTogglePauseSpeaking,
     executePrompt,
     handleCopyMessage,
     speakMessage,
@@ -4522,8 +4651,14 @@ export default function App() {
               coreGlowColor={settings.coreGlowColor}
               themeId={settings.theme}
               authError={authError}
+              activeRoleName={activeRole.name}
+              memoriesCount={filterVisibleMemories(settings.memories).length}
+              enabledSkillsCount={enabledSkills.length}
+              driveConnected={Boolean(driveAccessToken)}
               onSelectMode={handleSelectVisualMode}
               onQuickAction={handleFrontQuickAction}
+              onOpenDrawer={(d) => setOpenDrawer(d)}
+              onOpenMemoryInspector={() => handleOpenSettingsTab('intelligence')}
             />
           ) : (
             <motion.div
@@ -4700,6 +4835,16 @@ export default function App() {
                     isDebateMode={streamingMsg.mode === 'debate'}
                     activeReasoningIds={streamingMsg.activeReasoningIds}
                     activeTurns={streamingMsg.activeTurns}
+                    speakingMemberId={
+                      speakingMessageId === streamingMsg.id ? speakingMemberId : null
+                    }
+                    speakingTurnId={
+                      speakingMessageId === streamingMsg.id ? speakingTurnId : null
+                    }
+                    onSpeakStep={(memberId, text, turnId) =>
+                      handleSpeakSingleStep(streamingMsg.id, memberId, text, turnId)
+                    }
+                    onStopSpeech={handleStopSpeaking}
                     reducedMotion={prefersReducedMotion}
                   />
                   {streamingMsg.mode === 'debate' &&
@@ -5201,7 +5346,9 @@ export default function App() {
             preferredTone={settings.preferredTone}
             onChangePreferredTone={handleChangeDockPreferredTone}
             isSpeaking={Boolean(speakingMessageId)}
+            isSpeechPaused={speechPlaybackState === 'paused'}
             onStopSpeaking={handleStopSpeaking}
+            onTogglePauseSpeaking={handleTogglePauseSpeaking}
             onOpenLiveVoiceOrb={handleOpenLiveVoiceOrb}
             isKeyboardOpen={isKeyboardOpen}
             hasActiveChat={!showWelcome}

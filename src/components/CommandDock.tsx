@@ -90,6 +90,8 @@ interface CommandDockProps {
   preferredTone?: string;
   onChangePreferredTone?: (tone: string) => void;
   isSpeaking: boolean;
+  isSpeechPaused?: boolean;
+  onTogglePauseSpeaking?: () => void;
   onStopSpeaking: () => void;
   onOpenLiveVoiceOrb: () => void;
   isKeyboardOpen?: boolean;
@@ -208,7 +210,7 @@ const AnimatedMicButton: React.FC<AnimatedMicButtonProps> = React.memo(({
             : 'Voice dictation'
       }
       aria-label={isMicActive ? 'Stop voice dictation' : 'Start voice dictation'}
-      className="relative w-9 h-9 rounded-full flex items-center justify-center border transition-colors shrink-0 cursor-pointer touch-manipulation disabled:cursor-wait"
+      className="relative w-10 h-10 rounded-full flex items-center justify-center border transition-colors shrink-0 cursor-pointer touch-manipulation disabled:cursor-wait"
       style={{
         backgroundColor: showWave ? accentColor : 'transparent',
         borderColor: showWave ? accentColor : 'var(--border-subtle)',
@@ -370,7 +372,7 @@ const LaunchSendButton: React.FC<LaunchSendButtonProps> = React.memo(({
             ? 'Coming soon in the next version'
             : 'Send message'
       }
-      className="relative w-9 h-9 rounded-full flex items-center justify-center shrink-0 border transition-[background-color,border-color,color,opacity] duration-200 cursor-pointer touch-manipulation disabled:opacity-40 disabled:cursor-not-allowed overflow-visible"
+      className="relative w-10 h-10 rounded-full flex items-center justify-center shrink-0 border transition-[background-color,border-color,color,opacity] duration-200 cursor-pointer touch-manipulation disabled:opacity-40 disabled:cursor-not-allowed overflow-visible"
       style={{
         backgroundColor: isGenerating
           ? 'var(--bg-elevated)'
@@ -506,6 +508,8 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
   preferredTone = 'Natural & Human',
   onChangePreferredTone,
   isSpeaking,
+  isSpeechPaused = false,
+  onTogglePauseSpeaking,
   onStopSpeaking,
   onOpenLiveVoiceOrb,
   isKeyboardOpen = false,
@@ -1554,20 +1558,20 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
                 onChange={(e) => onInputChange(e.target.value)}
                 onKeyDown={handleKeyDown}
                 aria-label={placeholderText}
-                className="ultron-composer-input relative z-10 w-full bg-transparent text-[15px] leading-relaxed border-0 outline-none focus:outline-none focus-visible:outline-none focus:ring-0 resize-none py-2 ultron-composer-scroll"
+                className="ultron-composer-input relative z-10 w-full bg-transparent text-[15.5px] sm:text-[16px] leading-relaxed border-0 outline-none focus:outline-none focus-visible:outline-none focus:ring-0 resize-none py-2.5 ultron-composer-scroll"
                 style={{
                   color: 'var(--text-primary)',
                   caretColor: modeTintColor,
-                  maxHeight: isKeyboardOpen ? 88 : 168,
+                  maxHeight: isKeyboardOpen ? 92 : 176,
                 }}
               />
             </motion.div>
           </div>
 
           {/* Clean Single-Row Bottom Action Bar */}
-          <div className="px-3 sm:px-3.5 pb-2.5 sm:pb-3 pt-1 flex items-center justify-between gap-2">
+          <div className="px-3 sm:px-3.5 pb-3 pt-1 flex items-center justify-between gap-2">
             {/* Left Side: Compact + Attachment/Tools Trigger + Single-Row Mode Selector */}
-            <div className="flex items-center gap-1.5 min-w-0">
+            <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
               <div ref={plusMenuRef} className="relative shrink-0">
                 <motion.button
                   type="button"
@@ -1578,8 +1582,8 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
                   aria-expanded={plusMenuOpen}
                   aria-haspopup="menu"
                   aria-label="Attachments and options"
-                  title="Attach files, images, camera, or tools"
-                  className="w-9 h-9 rounded-full border flex items-center justify-center transition-colors hover:bg-white/10 cursor-pointer touch-manipulation"
+                  title="Attach files, images, camera, Google Drive, or tools"
+                  className="w-10 h-10 rounded-full border flex items-center justify-center transition-colors hover:bg-white/10 cursor-pointer touch-manipulation"
                   style={{
                     backgroundColor: plusMenuOpen ? 'var(--accent-soft)' : 'transparent',
                     borderColor: plusMenuOpen ? 'var(--accent-border)' : 'var(--border-subtle)',
@@ -1816,7 +1820,7 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
               <div
                 role="tablist"
                 aria-label="Composer mode"
-                className="flex items-center gap-0.5 p-0.5 rounded-full border overflow-x-auto no-scrollbar min-w-0"
+                className="flex items-center gap-0.5 p-1 rounded-full border overflow-x-auto no-scrollbar min-w-0"
                 style={{
                   backgroundColor: 'var(--bg-input)',
                   borderColor: 'var(--border-subtle)',
@@ -1834,7 +1838,7 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
                       whileHover={prefersReducedMotion ? undefined : TACTILE_HOVER}
                       whileTap={prefersReducedMotion ? undefined : TACTILE_TAP}
                       transition={TACTILE_TRANSITION}
-                      className="relative px-2.5 sm:px-3 py-1.5 rounded-full text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer touch-manipulation transition-colors"
+                      className="relative min-h-[34px] px-3 sm:px-3.5 py-1.5 rounded-full text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer touch-manipulation transition-colors"
                       style={{
                         color: active ? 'var(--text-primary)' : 'var(--text-muted)',
                       }}
@@ -1862,10 +1866,31 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
                   );
                 })}
               </div>
+
+              {/* Direct 1-Tap Streaming Auto-Voice Toggle Button */}
+              <button
+                type="button"
+                onClick={cycleAutoVoice}
+                title={`Conversational Voice Output: ${autoVoiceLabel[autoVoiceMode]} (click to cycle)`}
+                aria-label={`Conversational Voice Output: ${autoVoiceLabel[autoVoiceMode]}`}
+                className="hidden md:inline-flex min-h-[36px] items-center gap-1.5 px-3 py-1.5 rounded-full border text-xs font-medium transition-colors hover:bg-white/10 shrink-0 cursor-pointer touch-manipulation"
+                style={{
+                  backgroundColor: autoVoiceMode !== 'off' ? 'var(--accent-soft)' : 'transparent',
+                  borderColor: autoVoiceMode !== 'off' ? 'var(--accent-border)' : 'var(--border-subtle)',
+                  color: autoVoiceMode !== 'off' ? 'var(--text-primary)' : 'var(--text-muted)',
+                }}
+              >
+                {autoVoiceMode === 'off' ? (
+                  <VolumeX className="w-3.5 h-3.5 shrink-0" />
+                ) : (
+                  <Volume2 className="w-3.5 h-3.5 shrink-0" style={{ color: modeTintColor }} />
+                )}
+                <span>{autoVoiceLabel[autoVoiceMode]}</span>
+              </button>
             </div>
 
-            {/* Right Side: Compact Keyboard Dismiss (Mobile), Stop Voice (when speaking), Voice Mic, Primary Send/Stop */}
-            <div className="flex items-center gap-1.5 shrink-0">
+            {/* Right Side: Compact Keyboard Dismiss (Mobile), Live Voice Transport (Pause/Resume/Stop), Voice Mic, Primary Send/Stop */}
+            <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
               {showKeyboardDismiss && (
                 <button
                   type="button"
@@ -1873,7 +1898,7 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
                   onClick={() => textareaRef.current?.blur()}
                   title="Dismiss keyboard"
                   aria-label="Dismiss keyboard"
-                  className="w-9 h-9 rounded-full border flex items-center justify-center ultron-press hover:bg-white/10 shrink-0 cursor-pointer"
+                  className="w-10 h-10 rounded-full border flex items-center justify-center ultron-press hover:bg-white/10 shrink-0 cursor-pointer"
                   style={{
                     borderColor: 'var(--border-subtle)',
                     color: 'var(--text-muted)',
@@ -1884,18 +1909,47 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
               )}
 
               {isSpeaking && (
-                <motion.button
-                  type="button"
-                  whileHover={prefersReducedMotion ? undefined : TACTILE_HOVER}
-                  whileTap={prefersReducedMotion ? undefined : TACTILE_TAP}
-                  transition={TACTILE_TRANSITION}
-                  onClick={onStopSpeaking}
-                  title="Stop voice playback"
-                  aria-label="Stop voice playback"
-                  className="w-9 h-9 rounded-full flex items-center justify-center bg-rose-500/15 border border-rose-500/35 text-rose-400 shrink-0 cursor-pointer touch-manipulation"
+                <div
+                  className="inline-flex items-center gap-1 p-0.5 rounded-full border shrink-0"
+                  style={{
+                    backgroundColor: 'var(--bg-elevated)',
+                    borderColor: 'var(--accent-border)',
+                  }}
+                  role="group"
+                  aria-label="Live voice playback controls"
                 >
-                  <Square className="w-3.5 h-3.5 fill-current" />
-                </motion.button>
+                  {onTogglePauseSpeaking && (
+                    <motion.button
+                      type="button"
+                      whileHover={prefersReducedMotion ? undefined : TACTILE_HOVER}
+                      whileTap={prefersReducedMotion ? undefined : TACTILE_TAP}
+                      transition={TACTILE_TRANSITION}
+                      onClick={onTogglePauseSpeaking}
+                      title={isSpeechPaused ? 'Resume voice playback' : 'Pause voice playback'}
+                      aria-label={isSpeechPaused ? 'Resume voice playback' : 'Pause voice playback'}
+                      className="min-h-[34px] px-2.5 rounded-full text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer touch-manipulation"
+                      style={{
+                        backgroundColor: isSpeechPaused ? 'var(--accent-soft)' : 'transparent',
+                        color: 'var(--text-primary)',
+                      }}
+                    >
+                      <Volume2 className="w-3.5 h-3.5" style={{ color: modeTintColor }} />
+                      <span>{isSpeechPaused ? 'Resume' : 'Pause'}</span>
+                    </motion.button>
+                  )}
+                  <motion.button
+                    type="button"
+                    whileHover={prefersReducedMotion ? undefined : TACTILE_HOVER}
+                    whileTap={prefersReducedMotion ? undefined : TACTILE_TAP}
+                    transition={TACTILE_TRANSITION}
+                    onClick={onStopSpeaking}
+                    title="Stop and mute voice playback"
+                    aria-label="Stop voice playback"
+                    className="w-8 h-8 rounded-full flex items-center justify-center bg-rose-500/15 border border-rose-500/35 text-rose-400 shrink-0 cursor-pointer touch-manipulation"
+                  >
+                    <Square className="w-3 h-3 fill-current" />
+                  </motion.button>
+                </div>
               )}
 
               {/* Compact One-Tap Polish / Undo Prompt Controls (shown cleanly only when draft text is present) */}

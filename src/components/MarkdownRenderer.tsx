@@ -788,7 +788,7 @@ const MarkdownSegment: React.FC<MarkdownSegmentProps> = React.memo(
 
     return (
       <div
-        className={`ultron-prose min-w-0 max-w-full text-[15px] leading-[1.72] space-y-3.5 break-words${streamClass}`}
+        className={`ultron-prose min-w-0 max-w-full text-[15.5px] sm:text-[16px] leading-[1.74] space-y-4 break-words${streamClass}`}
         style={{ color: 'var(--text-primary)' }}
       >
         <ReactMarkdown
@@ -901,13 +901,13 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(
           {sectionNavItems.length >= 2 && (
             <nav
               aria-label="Response sections"
-              className="mb-3 flex items-center gap-1.5 overflow-x-auto pb-1 no-scrollbar"
+              className="mb-3.5 flex items-center gap-1.5 overflow-x-auto pb-1 no-scrollbar"
             >
               <span
-                className="inline-flex items-center gap-1 text-[10.5px] font-mono uppercase tracking-wider shrink-0 pr-0.5 select-none"
+                className="inline-flex items-center gap-1 text-xs font-mono uppercase tracking-wider shrink-0 pr-1 select-none"
                 style={{ color: 'var(--text-muted)' }}
               >
-                <Hash className="w-3 h-3" style={{ color: 'var(--accent-primary)' }} />
+                <Hash className="w-3.5 h-3.5" style={{ color: 'var(--accent-primary)' }} />
                 Sections
               </span>
               {sectionNavItems.map((item) => {
@@ -917,7 +917,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(
                     key={item.key}
                     type="button"
                     onClick={() => handleJumpToSection(item.baseSlug, item.occ)}
-                    className="inline-flex items-center px-2.5 py-1 rounded-full border text-[11px] font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer"
+                    className="min-h-[32px] inline-flex items-center px-3 py-1 rounded-full border text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer touch-manipulation"
                     style={{
                       backgroundColor: isActive ? 'var(--accent-soft)' : 'var(--bg-elevated)',
                       borderColor: isActive ? 'var(--accent-border)' : 'var(--border-subtle)',
