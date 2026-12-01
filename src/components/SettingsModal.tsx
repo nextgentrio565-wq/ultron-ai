@@ -117,6 +117,42 @@ const VOICE_PREVIEW_SAMPLES: { id: CouncilMemberId; sample: string }[] = [
   },
 ];
 
+interface HealthProviderSnapshot {
+  provider: string;
+  displayName: string;
+  configured: boolean;
+  configurationState: 'configured' | 'not_configured';
+  operationalState: 'unknown' | 'operational' | 'degraded' | 'rate_limited' | 'auth_failed' | 'cooldown';
+  healthy: boolean;
+  coolingDown: boolean;
+  consecutiveFailures: number;
+  lastLatencyMs?: number;
+  lastErrorCode?: string;
+}
+
+interface HealthModelSnapshot {
+  modelId: string;
+  displayName: string;
+  providerId: string;
+  modelOrigin: string;
+  isDynamicRoute: boolean;
+  executionMode: 'chat_adapter' | 'dedicated_pipeline';
+  enabled: boolean;
+  speedClass: string;
+  qualityClass: string;
+  contextWindow: number | null;
+  maxOutputTokens: number | null;
+  effectiveCapabilities: Record<string, 'supported' | 'unsupported' | 'unknown'>;
+  verificationStatus: string;
+}
+
+interface HealthRegistryPayload {
+  ok: boolean;
+  providers: Record<string, boolean>;
+  providerSnapshots?: HealthProviderSnapshot[];
+  models?: HealthModelSnapshot[];
+}
+
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   isOpen,
   initialTab,
@@ -145,6 +181,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [showExampleBox, setShowExampleBox] = useState(false);
   const [isTrainingRule, setIsTrainingRule] = useState(false);
   const [trainerNotice, setTrainerNotice] = useState('');
+  const [healthRegistry, setHealthRegistry] = useState<HealthRegistryPayload | null>(null);
+  const [showAllRegistryModels, setShowAllRegistryModels] = useState(false);
   const photoInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
@@ -152,6 +190,24 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setTab(initialTab);
     }
   }, [isOpen, initialTab]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    let active = true;
+    fetch('/api/health')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: HealthRegistryPayload | null) => {
+        if (active && data && data.ok) {
+          setHealthRegistry(data);
+        }
+      })
+      .catch(() => {
+        // Non-fatal diagnostic poll
+      });
+    return () => {
+      active = false;
+    };
+  }, [isOpen, tab]);
 
   const patch = (partial: Partial<UserSettings>) => {
     onUpdateSettings({ ...settings, ...partial });
@@ -1522,6 +1578,161 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         </div>
                       )}
                     </div>
+
+                    {/* Stage 16: Live Provider, Model & 3-State Capability Registry Diagnostics */}
+                    {healthRegistry?.providerSnapshots && (
+                      <div
+                        className="p-4 rounded-xl border space-y-3"
+                        style={{
+                          backgroundColor: 'var(--bg-elevated)',
+                          borderColor: 'var(--border-subtle)',
+                        }}
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2">
+                            <Brain className="w-4 h-4 shrink-0" style={{ color: 'var(--accent-primary)' }} />
+                            <div>
+                              <div className="text-xs font-semibold" style={{ color: 'var(--text-primary)' }}>
+                                Multi-Model Provider &amp; Capability Registry
+                              </div>
+                              <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                                Live configuration state vs. runtime operational state and 3-state capability verification.
+                              </div>
+                            </div>
+                          </div>
+                          {healthRegistry.models && healthRegistry.models.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => setShowAllRegistryModels((v) => !v)}
+                              className="px-2.5 py-1 rounded-lg border text-[11px] font-medium cursor-pointer"
+                              style={{
+                                backgroundColor: showAllRegistryModels ? 'var(--accent-soft)' : 'var(--bg-input)',
+                                borderColor: showAllRegistryModels ? 'var(--accent-border)' : 'var(--border-subtle)',
+                                color: showAllRegistryModels ? 'var(--accent-primary)' : 'var(--text-secondary)',
+                              }}
+                            >
+                              {showAllRegistryModels
+                                ? 'Hide Model Matrix'
+                                : `Inspect ${healthRegistry.models.length} Registered Models`}
+                            </button>
+                          )}
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          {healthRegistry.providerSnapshots.map((p) => {
+                            const opColor =
+                              !p.configured
+                                ? 'text-slate-400 border-white/10 bg-white/5'
+                                : p.operationalState === 'operational'
+                                  ? 'text-emerald-300 border-emerald-400/25 bg-emerald-500/15'
+                                  : p.operationalState === 'rate_limited' || p.operationalState === 'cooldown'
+                                    ? 'text-amber-300 border-amber-400/25 bg-amber-500/15'
+                                    : p.operationalState === 'auth_failed'
+                                      ? 'text-rose-300 border-rose-400/25 bg-rose-500/15'
+                                      : 'text-sky-300 border-sky-400/25 bg-sky-500/10';
+                            const opLabel = !p.configured
+                              ? 'Not Configured'
+                              : p.operationalState === 'operational'
+                                ? 'Verified Operational'
+                                : p.operationalState === 'unknown'
+                                  ? 'Configured · Standby'
+                                  : p.operationalState.replace('_', ' ');
+
+                            return (
+                              <div
+                                key={p.provider}
+                                className="px-3 py-2 rounded-lg border flex items-center justify-between gap-2 text-xs"
+                                style={{
+                                  backgroundColor: 'var(--bg-input)',
+                                  borderColor: 'var(--border-subtle)',
+                                }}
+                              >
+                                <div className="min-w-0">
+                                  <div className="font-semibold truncate" style={{ color: 'var(--text-primary)' }}>
+                                    {p.displayName}
+                                  </div>
+                                  <div className="text-[10px] font-mono" style={{ color: 'var(--text-muted)' }}>
+                                    id: {p.provider}
+                                    {typeof p.lastLatencyMs === 'number' ? ` · ${p.lastLatencyMs}ms` : ''}
+                                    {p.lastErrorCode ? ` · ${p.lastErrorCode}` : ''}
+                                  </div>
+                                </div>
+                                <span
+                                  className={`text-[10px] font-mono px-2 py-0.5 rounded border shrink-0 capitalize ${opColor}`}
+                                >
+                                  {opLabel}
+                                </span>
+                              </div>
+                            );
+                          })}
+                        </div>
+
+                        {showAllRegistryModels && healthRegistry.models && (
+                          <div className="space-y-1.5 max-h-60 overflow-y-auto pt-1">
+                            {healthRegistry.models.map((m) => {
+                              const keyCaps: Array<[string, string]> = [
+                                ['output_text', 'Text'],
+                                ['streaming', 'Stream'],
+                                ['web_search', 'Web'],
+                                ['input_image', 'Vision'],
+                                ['input_audio', 'Audio In'],
+                                ['output_audio', 'TTS'],
+                                ['output_image', 'Image Out'],
+                                ['output_video', 'Video Out'],
+                              ];
+                              return (
+                                <div
+                                  key={`${m.providerId}-${m.modelId}`}
+                                  className="px-3 py-2 rounded-lg border space-y-1 text-[11px]"
+                                  style={{
+                                    backgroundColor: 'var(--bg-input)',
+                                    borderColor: 'var(--border-subtle)',
+                                  }}
+                                >
+                                  <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <div className="font-semibold font-mono" style={{ color: 'var(--text-primary)' }}>
+                                      {m.modelId}
+                                      {m.isDynamicRoute && (
+                                        <span className="ml-1.5 text-[10px] px-1.5 py-0.5 rounded bg-purple-500/15 text-purple-300 border border-purple-400/25">
+                                          dynamic route
+                                        </span>
+                                      )}
+                                    </div>
+                                    <div className="text-[10px] font-mono" style={{ color: 'var(--text-muted)' }}>
+                                      provider: <strong>{m.providerId}</strong> · origin: <strong>{m.modelOrigin}</strong> · status:{' '}
+                                      <strong>{m.verificationStatus}</strong>
+                                      {m.contextWindow !== null
+                                        ? ` · ctx: ${Math.round(m.contextWindow / 1024)}k`
+                                        : ' · ctx: unknown'}
+                                    </div>
+                                  </div>
+                                  <div className="flex flex-wrap items-center gap-1">
+                                    {keyCaps.map(([capKey, label]) => {
+                                      const st = m.effectiveCapabilities?.[capKey] || 'unknown';
+                                      const badgeTone =
+                                        st === 'supported'
+                                          ? 'bg-emerald-500/15 text-emerald-300 border-emerald-400/25'
+                                          : st === 'unknown'
+                                            ? 'bg-amber-500/15 text-amber-300 border-amber-400/25'
+                                            : 'bg-white/5 text-slate-500 border-white/10';
+                                      return (
+                                        <span
+                                          key={capKey}
+                                          title={`${label}: ${st}`}
+                                          className={`text-[10px] font-mono px-1.5 py-0.5 rounded border ${badgeTone}`}
+                                        >
+                                          {label}: {st}
+                                        </span>
+                                      );
+                                    })}
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    )}
                   </div>
                 )}
 

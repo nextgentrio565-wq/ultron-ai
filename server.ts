@@ -13,6 +13,8 @@ import {
   generateStudioImage,
   generateStudioVideo,
   generateStudyPack,
+  getDefaultModelRegistry,
+  getDefaultModelRouter,
   getProvidersHealthMap,
   HumanVoiceName,
   ImageAspectRatio,
@@ -117,9 +119,38 @@ async function startServer() {
   rateCleanupTimer.unref?.();
 
   app.get('/api/health', (_req, res) => {
+    const router = getDefaultModelRouter();
+    const registry = getDefaultModelRegistry();
+    const providers = getProvidersHealthMap();
+    const providerSnapshots = router.getHealthSnapshots();
+    const models = registry.listModels().map((m) => ({
+      modelId: m.modelId,
+      displayName: m.displayName,
+      providerId: m.providerId,
+      modelOrigin: m.modelOrigin,
+      isDynamicRoute: m.isDynamicRoute,
+      executionMode: m.executionMode,
+      enabled: m.enabled,
+      speedClass: m.speedClass,
+      qualityClass: m.qualityClass,
+      supportedTasks: m.supportedTasks,
+      supportedOperations: m.supportedOperations,
+      contextWindow: m.contextWindow,
+      maxOutputTokens: m.maxOutputTokens,
+      effectiveCapabilities: m.effectiveCapabilities,
+      verificationStatus: m.verificationStatus,
+      verifiedCapabilities: m.verifiedCapabilities,
+      lastVerifiedAt: m.lastVerifiedAt,
+      lastErrorCode: m.lastErrorCode,
+    }));
+    const telemetryStats = router.getAllModelPerformanceStats();
+
     res.json({
       ok: true,
-      providers: getProvidersHealthMap(),
+      providers,
+      providerSnapshots,
+      models,
+      telemetryStats,
     });
   });
 

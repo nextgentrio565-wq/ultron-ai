@@ -38,10 +38,12 @@ import {
 } from '../src/types/ultron.ts';
 import { IntelligenceOrchestrator } from './providers/orchestrator.ts';
 import { ModelRouter } from './providers/router.ts';
-import { getProvidersHealthMap } from './providers/adapters.ts';
+import { getProvidersHealthMap, normalizeProviderError } from './providers/adapters.ts';
+import { defaultModelRegistry, ModelRegistry } from './providers/modelRegistry.ts';
+import type { CapabilityKey, ProviderId, UltronWorkloadKind } from './providers/types.ts';
 
 export type { ContextBudgetReport, GroundedCitation };
-export { getProvidersHealthMap };
+export { getProvidersHealthMap, defaultModelRegistry, ModelRegistry };
 
 export interface HistoryItem {
   sender: 'user' | 'assistant';
@@ -786,7 +788,7 @@ async function streamGeminiText(params: {
   return { text: trimmed, citations };
 }
 
-const defaultModelRouter = new ModelRouter();
+const defaultModelRouter = new ModelRouter({ registry: defaultModelRegistry });
 const defaultOrchestrator = new IntelligenceOrchestrator({
   router: defaultModelRouter,
   buildAdaptiveContext: (payload, options) =>
@@ -798,8 +800,60 @@ export function getDefaultModelRouter(): ModelRouter {
   return defaultModelRouter;
 }
 
+export function getDefaultModelRegistry(): ModelRegistry {
+  return defaultModelRegistry;
+}
+
 export function getDefaultOrchestrator(): IntelligenceOrchestrator {
   return defaultOrchestrator;
+}
+
+/**
+ * Records passive capability & model health evidence from dedicated non-chat operations
+ * (transcription, TTS, image generation, SVG diagram, video generation, study pack, prompt polish, memory evolution)
+ * without logging audio, transcripts, prompts, or secrets (Stages 5, 8, 12, 13 & 14).
+ */
+function recordDedicatedOperationOutcome(params: {
+  provider: ProviderId;
+  modelId: string;
+  task: UltronWorkloadKind;
+  capability: CapabilityKey;
+  durationMs: number;
+  fallbackUsed: boolean;
+  err?: unknown;
+  signal?: AbortSignal;
+}): void {
+  const cleanModelId = params.modelId
+    .replace(/\s*\((?:Fallback|Groq|OpenRouter)\)\s*$/i, '')
+    .trim();
+  if (!cleanModelId || cleanModelId === 'passthrough' || cleanModelId === 'skipped') {
+    return;
+  }
+
+  if (!params.err) {
+    defaultModelRouter.recordSuccess(params.provider, Math.max(1, params.durationMs), {
+      requestedModel: cleanModelId,
+      actualModel: cleanModelId,
+      task: params.task,
+      fallbackUsed: params.fallbackUsed,
+      verifiedCapability: params.capability,
+    });
+  } else {
+    const normalized = normalizeProviderError(
+      params.provider,
+      params.err,
+      params.signal,
+      cleanModelId,
+    );
+    defaultModelRouter.recordFailure(params.provider, normalized.code, {
+      requestedModel: cleanModelId,
+      actualModel: cleanModelId,
+      task: params.task,
+      durationMs: Math.max(1, params.durationMs),
+      fallbackUsed: params.fallbackUsed,
+      attemptedCapability: params.capability,
+    });
+  }
 }
 
 // --- NORMAL FAST MODE (Multi-Model Orchestrator · Incremental Streaming + Web Grounding + Canvas) ---
@@ -838,43 +892,64 @@ export async function transcribeAudioBuffer(
     text: 'Transcribe the spoken speech in this audio accurately into clean plain text. Return ONLY the spoken words with proper punctuation, no commentary or timestamps. If no speech is audible, return an empty string.',
   };
 
+  const startedAt = Date.now();
+  const runTranscribeModel = async (
+    modelId: string,
+    isFallback: boolean,
+    lowThinking = false,
+  ): Promise<string> => {
+    const attemptStart = Date.now();
+    try {
+      const res = await ai.models.generateContent({
+        model: modelId,
+        contents: { parts: [audioPart, instructionPart] },
+        ...(lowThinking
+          ? { config: { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } }
+          : {}),
+      });
+      const text = (res.text ?? '').trim();
+      recordDedicatedOperationOutcome({
+        provider: 'gemini',
+        modelId,
+        task: 'audio_transcription',
+        capability: 'input_audio',
+        durationMs: Date.now() - attemptStart,
+        fallbackUsed: isFallback,
+      });
+      return text;
+    } catch (err) {
+      recordDedicatedOperationOutcome({
+        provider: 'gemini',
+        modelId,
+        task: 'audio_transcription',
+        capability: 'input_audio',
+        durationMs: Date.now() - attemptStart,
+        fallbackUsed: isFallback,
+        err,
+      });
+      throw err;
+    }
+  };
+
   const { result, label } = await callWithRetryAndFallback<string>([
     {
       label: 'gemini-4-hydrogen',
       isFallback: false,
-      execute: async () => {
-        const res = await ai.models.generateContent({
-          model: 'gemini-4-hydrogen',
-          contents: { parts: [audioPart, instructionPart] },
-          config: { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } },
-        });
-        return (res.text ?? '').trim();
-      },
+      execute: () => runTranscribeModel('gemini-4-hydrogen', false, true),
     },
     {
       label: 'gemini-3.5-transcribe',
       isFallback: true,
-      execute: async () => {
-        const res = await ai.models.generateContent({
-          model: 'gemini-3.5-transcribe',
-          contents: { parts: [audioPart, instructionPart] },
-        });
-        return (res.text ?? '').trim();
-      },
+      execute: () => runTranscribeModel('gemini-3.5-transcribe', true, false),
     },
     {
       label: 'gemini-3.1-flash-lite',
       isFallback: true,
-      execute: async () => {
-        const res = await ai.models.generateContent({
-          model: 'gemini-3.1-flash-lite',
-          contents: { parts: [audioPart, instructionPart] },
-        });
-        return (res.text ?? '').trim();
-      },
+      execute: () => runTranscribeModel('gemini-3.1-flash-lite', true, false),
     },
   ]);
 
+  void startedAt;
   return { transcript: result, modelUsed: label };
 }
 
@@ -1003,6 +1078,7 @@ export async function generateStudyPack(params: {
     };
   };
 
+  const startedAt = Date.now();
   const { result, label, isFallback } = await callWithRetryAndFallback(
     [
       {
@@ -1018,6 +1094,15 @@ export async function generateStudyPack(params: {
     ],
     28_000,
   );
+
+  recordDedicatedOperationOutcome({
+    provider: 'gemini',
+    modelId: label,
+    task: 'study_pack_generation',
+    capability: 'structured_output',
+    durationMs: Date.now() - startedAt,
+    fallbackUsed: isFallback,
+  });
 
   return {
     topic: safeTopic,
@@ -1310,7 +1395,8 @@ export async function generateStudioImage(
       stage: 'Rendering vector schematic…',
     });
 
-    const { result: rawSvg, label: svgLabel } = await callWithRetryAndFallback<string>(
+    const svgStartedAt = Date.now();
+    const { result: rawSvg, label: svgLabel, isFallback: svgFallback } = await callWithRetryAndFallback<string>(
       [
         {
           label: 'gemini-4-hydrogen',
@@ -1346,6 +1432,15 @@ export async function generateStudioImage(
       28_000,
     );
 
+    recordDedicatedOperationOutcome({
+      provider: 'gemini',
+      modelId: svgLabel,
+      task: 'svg_diagram_generation',
+      capability: 'output_svg',
+      durationMs: Date.now() - svgStartedAt,
+      fallbackUsed: svgFallback,
+    });
+
     options?.onProgress?.({
       stepIndex: 3,
       totalSteps: 3,
@@ -1361,7 +1456,7 @@ export async function generateStudioImage(
       aspectRatio,
       stylePreset,
       modelUsed: svgLabel,
-      fallbackUsed: false,
+      fallbackUsed: svgFallback,
       caption: `Generated a crisp vector diagram for **${prompt}** (${aspectRatio}) — ready to inspect or download as SVG.`,
       thinkingLabel: '⚡ Diagram Studio',
       thinkingSteps: [
@@ -1370,7 +1465,7 @@ export async function generateStudioImage(
           role: 'Diagram Architect',
           model: svgLabel,
           summary: `Synthesized a structured ${aspectRatio} technical SVG diagram.`,
-          fallbackUsed: false,
+          fallbackUsed: svgFallback,
         },
       ],
     };
@@ -1414,41 +1509,65 @@ export async function generateStudioImage(
   const runGeminiImageModel = async (
     model: string,
     includeImageSize: boolean,
+    isFallback: boolean,
   ): Promise<{ buffer: Buffer; mimeType: string; caption: string }> => {
-    const imageConfig: Record<string, string> = { aspectRatio };
-    if (includeImageSize) {
-      imageConfig.imageSize = '1K';
-    }
-    const response = await ai.models.generateContent({
-      model,
-      contents: {
-        parts: [{ text: productionPrompt }],
-      },
-      config: { imageConfig },
-    });
-
-    let base64Data = '';
-    let mimeType = 'image/png';
-    let caption = '';
-
-    for (const part of response.candidates?.[0]?.content?.parts ?? []) {
-      if (part.inlineData?.data && !base64Data) {
-        base64Data = part.inlineData.data;
-        mimeType = part.inlineData.mimeType || 'image/png';
-      } else if (part.text) {
-        caption += part.text;
+    const attemptStart = Date.now();
+    try {
+      const imageConfig: Record<string, string> = { aspectRatio };
+      if (includeImageSize) {
+        imageConfig.imageSize = '1K';
       }
-    }
+      const response = await ai.models.generateContent({
+        model,
+        contents: {
+          parts: [{ text: productionPrompt }],
+        },
+        config: { imageConfig },
+      });
 
-    if (!base64Data) {
-      throw new Error(`No image output returned by ${model}`);
-    }
+      let base64Data = '';
+      let mimeType = 'image/png';
+      let caption = '';
 
-    return {
-      buffer: Buffer.from(base64Data, 'base64'),
-      mimeType,
-      caption: caption.trim(),
-    };
+      for (const part of response.candidates?.[0]?.content?.parts ?? []) {
+        if (part.inlineData?.data && !base64Data) {
+          base64Data = part.inlineData.data;
+          mimeType = part.inlineData.mimeType || 'image/png';
+        } else if (part.text) {
+          caption += part.text;
+        }
+      }
+
+      if (!base64Data) {
+        throw new Error(`No image output returned by ${model}`);
+      }
+
+      recordDedicatedOperationOutcome({
+        provider: 'gemini',
+        modelId: model,
+        task: 'image_generation',
+        capability: 'output_image',
+        durationMs: Date.now() - attemptStart,
+        fallbackUsed: isFallback,
+      });
+
+      return {
+        buffer: Buffer.from(base64Data, 'base64'),
+        mimeType,
+        caption: caption.trim(),
+      };
+    } catch (err) {
+      recordDedicatedOperationOutcome({
+        provider: 'gemini',
+        modelId: model,
+        task: 'image_generation',
+        capability: 'output_image',
+        durationMs: Date.now() - attemptStart,
+        fallbackUsed: isFallback,
+        err,
+      });
+      throw err;
+    }
   };
 
   try {
@@ -1461,17 +1580,17 @@ export async function generateStudioImage(
         {
           label: 'gemini-nano-banana-2.1',
           isFallback: false,
-          execute: () => runGeminiImageModel('gemini-nano-banana-2.1', true),
+          execute: () => runGeminiImageModel('gemini-nano-banana-2.1', true, false),
         },
         {
           label: 'gemini-3.1-flash-lite-image',
           isFallback: true,
-          execute: () => runGeminiImageModel('gemini-3.1-flash-lite-image', false),
+          execute: () => runGeminiImageModel('gemini-3.1-flash-lite-image', false, true),
         },
         {
           label: 'gemini-3-pro-image',
           isFallback: true,
-          execute: () => runGeminiImageModel('gemini-3-pro-image', true),
+          execute: () => runGeminiImageModel('gemini-3-pro-image', true, true),
         },
       ],
       45_000,
@@ -1731,6 +1850,15 @@ export async function generateStudioVideo(
 
     const asset = saveMediaBuffer(videoBuffer, mimeType);
 
+    recordDedicatedOperationOutcome({
+      provider: 'gemini',
+      modelId: 'gemini-omni-1.2-flash',
+      task: 'video_generation',
+      capability: 'output_video',
+      durationMs: Date.now() - startedAt,
+      fallbackUsed: false,
+    });
+
     steps.push({
       id: 'fast',
       role: 'HD Video Renderer',
@@ -1754,6 +1882,15 @@ export async function generateStudioVideo(
       thinkingSteps: steps,
     };
   } catch (err) {
+    recordDedicatedOperationOutcome({
+      provider: 'gemini',
+      modelId: 'gemini-omni-1.2-flash',
+      task: 'video_generation',
+      capability: 'output_video',
+      durationMs: 1_000,
+      fallbackUsed: false,
+      err,
+    });
     const tierRestricted = isTierOrAccessError(err);
     throw new MediaStudioError(
       tierRestricted
@@ -1954,7 +2091,9 @@ export async function synthesizeHumanSpeech(
 
   let lastError: unknown = null;
 
-  for (const attempt of attempts) {
+  for (let i = 0; i < attempts.length; i++) {
+    const attempt = attempts[i];
+    const attemptStart = Date.now();
     try {
       const part = attempt.useSpeechMetadata
         ? {
@@ -2010,6 +2149,15 @@ export async function synthesizeHumanSpeech(
         useSpeechMetadata: attempt.useSpeechMetadata,
       };
 
+      recordDedicatedOperationOutcome({
+        provider: 'gemini',
+        modelId: attempt.model,
+        task: 'speech_synthesis',
+        capability: 'output_audio',
+        durationMs: Date.now() - attemptStart,
+        fallbackUsed: i > 0,
+      });
+
       return {
         wavBuffer,
         mimeType: 'audio/wav',
@@ -2018,6 +2166,15 @@ export async function synthesizeHumanSpeech(
       };
     } catch (err) {
       lastError = err;
+      recordDedicatedOperationOutcome({
+        provider: 'gemini',
+        modelId: attempt.model,
+        task: 'speech_synthesis',
+        capability: 'output_audio',
+        durationMs: Date.now() - attemptStart,
+        fallbackUsed: i > 0,
+        err,
+      });
       const msg = err instanceof Error ? err.message : String(err);
       console.error(
         `[TTS] ${attempt.model} (meta=${attempt.useSpeechMetadata}) failed:`,

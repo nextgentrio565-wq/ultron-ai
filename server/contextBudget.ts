@@ -633,6 +633,20 @@ export interface ConversationTurnInput {
   content: string;
 }
 
+export type HistoryItem = ConversationTurnInput;
+
+export interface AttachmentPayload {
+  name: string;
+  content: string;
+  type: 'file' | 'url';
+  isImage?: boolean;
+}
+
+export interface SkillPayload {
+  name: string;
+  content: string;
+}
+
 export interface OpenAICompatibleMessage {
   role: 'system' | 'user' | 'assistant';
   content: string;
@@ -752,6 +766,116 @@ export function formatContentsForGemini(
 
   return contents;
 }
+
+export interface RequestTokenBreakdown {
+  systemTokens: number;
+  historyTokens: number;
+  userPromptTokens: number;
+  attachmentTokens: number;
+  skillTokens: number;
+  estimatedInputTokens: number;
+  reservedOutputTokens: number;
+}
+
+/**
+ * Computes a separated token breakdown across system instructions, conversation history,
+ * user prompt, attachments, skills, and reserved output budget (Stage 9).
+ */
+export function estimateRequestTokenBreakdown(params: {
+  systemInstruction: string;
+  history: HistoryItem[];
+  userPrompt: string;
+  attachments?: AttachmentPayload[];
+  skills?: SkillPayload[];
+  reservedOutputTokens?: number;
+}): RequestTokenBreakdown {
+  const systemTokens = estimateTokens(params.systemInstruction || '');
+  const historyTokens = (params.history ?? []).reduce(
+    (sum, item) => sum + estimateTokens(item.content || '') + 4,
+    0,
+  );
+  const userPromptTokens = estimateTokens(params.userPrompt || '');
+  const attachmentTokens = (params.attachments ?? []).reduce((sum, att) => {
+    if (att.isImage) return sum + 258; // conservative vision tile token estimate
+    return sum + estimateTokens(att.content || '');
+  }, 0);
+  const skillTokens = (params.skills ?? []).reduce(
+    (sum, sk) => sum + estimateTokens(sk.content || ''),
+    0,
+  );
+  const estimatedInputTokens =
+    systemTokens + historyTokens + userPromptTokens + attachmentTokens + skillTokens;
+
+  return {
+    systemTokens,
+    historyTokens,
+    userPromptTokens,
+    attachmentTokens,
+    skillTokens,
+    estimatedInputTokens,
+    reservedOutputTokens: params.reservedOutputTokens ?? 2048,
+  };
+}
+
+export interface ContextConstraintValidationResult {
+  withinLimits: boolean;
+  estimatedInputTokens: number;
+  reservedOutputTokens: number;
+  contextWindow: number | null;
+  maxOutputTokens: number | null;
+  reason?: 'context_window_exceeded' | 'output_budget_exceeded';
+}
+
+/**
+ * Validates estimated input tokens and reserved output tokens against a model's verified limits.
+ * When `contextWindow` or `maxOutputTokens` is `null` (unknown), it never fabricates a limit.
+ */
+export function validateModelContextConstraints(params: {
+  estimatedInputTokens: number;
+  reservedOutputTokens?: number;
+  contextWindow: number | null;
+  maxOutputTokens: number | null;
+}): ContextConstraintValidationResult {
+  const reservedOutput = params.reservedOutputTokens ?? 2048;
+
+  if (
+    params.maxOutputTokens !== null &&
+    reservedOutput > params.maxOutputTokens
+  ) {
+    return {
+      withinLimits: false,
+      estimatedInputTokens: params.estimatedInputTokens,
+      reservedOutputTokens: reservedOutput,
+      contextWindow: params.contextWindow,
+      maxOutputTokens: params.maxOutputTokens,
+      reason: 'output_budget_exceeded',
+    };
+  }
+
+  if (
+    params.contextWindow !== null &&
+    params.estimatedInputTokens + Math.min(reservedOutput, params.maxOutputTokens ?? reservedOutput) >
+      params.contextWindow
+  ) {
+    return {
+      withinLimits: false,
+      estimatedInputTokens: params.estimatedInputTokens,
+      reservedOutputTokens: reservedOutput,
+      contextWindow: params.contextWindow,
+      maxOutputTokens: params.maxOutputTokens,
+      reason: 'context_window_exceeded',
+    };
+  }
+
+  return {
+    withinLimits: true,
+    estimatedInputTokens: params.estimatedInputTokens,
+    reservedOutputTokens: reservedOutput,
+    contextWindow: params.contextWindow,
+    maxOutputTokens: params.maxOutputTokens,
+  };
+}
+
 
 /**
  * Deduplicates and caps grounded web citations to a maximum of 8 unique URIs.
