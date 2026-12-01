@@ -1,0 +1,917 @@
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import ReactMarkdown, { type Components } from 'react-markdown';
+import remarkGfm from 'remark-gfm';
+import remarkMath from 'remark-math';
+import rehypeKatex from 'rehype-katex';
+import { Highlight, themes } from 'prism-react-renderer';
+import {
+  Check,
+  ChevronDown,
+  ChevronUp,
+  Code2,
+  Copy,
+  Eye,
+  Hash,
+  Maximize2,
+  Table2,
+  X,
+} from 'lucide-react';
+import { sanitizeResponseMarkdown } from '../lib/cleanText';
+import { stabilizeStreamingMarkdown } from '../lib/streamPacer';
+import { extractMarkdownHeadings, slugifyHeading } from '../lib/responseActions';
+import { parseMentorBlocks } from '../lib/mentorBlocks';
+import {
+  GoalHighlightCard,
+  InteractiveClarifyCard,
+  PendingMentorCardPlaceholder,
+} from './MentorCards';
+
+interface MarkdownRendererProps {
+  content: string;
+  isStreaming?: boolean;
+  justFinished?: boolean;
+  reducedMotion?: boolean;
+  showSectionPills?: boolean;
+  allowTables?: boolean;
+  onSubmitClarification?: (followUpPrompt: string) => void;
+  clarificationDisabled?: boolean;
+}
+
+const StreamingContext = createContext<boolean>(false);
+
+const PREVIEWABLE_LANGS = new Set(['html', 'htm', 'svg', 'css', 'javascript', 'js']);
+
+function isSafeHref(href?: string): boolean {
+  if (!href) return false;
+  const trimmed = href.trim().toLowerCase();
+  if (
+    trimmed.startsWith('javascript:') ||
+    trimmed.startsWith('data:') ||
+    trimmed.startsWith('vbscript:')
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function extractReactText(node: React.ReactNode): string {
+  if (typeof node === 'string' || typeof node === 'number') return String(node);
+  if (Array.isArray(node)) return node.map(extractReactText).join('');
+  if (React.isValidElement<{ children?: React.ReactNode }>(node)) {
+    return extractReactText(node.props.children);
+  }
+  return '';
+}
+
+function buildPreviewDocument(lang: string, code: string): string {
+  const lower = lang.toLowerCase();
+  if (lower === 'html' || lower === 'htm') {
+    if (code.toLowerCase().includes('<html') || code.toLowerCase().includes('<!doctype')) {
+      return code;
+    }
+    return `<!doctype html><html><head><meta charset="utf-8"><style>html,body{margin:0;padding:16px;background:#0B0D10;color:#E6E9EF;font-family:system-ui,-apple-system,sans-serif;}</style></head><body>${code}</body></html>`;
+  }
+  if (lower === 'svg') {
+    return `<!doctype html><html><head><meta charset="utf-8"><style>html,body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0B0D10;}</style></head><body>${code}</body></html>`;
+  }
+  if (lower === 'css') {
+    return `<!doctype html><html><head><meta charset="utf-8"><style>body{margin:0;padding:24px;background:#0B0D10;color:#E6E9EF;font-family:system-ui,sans-serif;}${code}</style></head><body><div class="preview-demo"><h3>CSS Preview Surface</h3><p>Styled element preview container.</p><button>Interactive Button</button></div></body></html>`;
+  }
+  const escaped = code.replace(/<\/script>/gi, '<\\/script>');
+  return `<!doctype html><html><head><meta charset="utf-8"><style>body{margin:0;padding:16px;background:#0B0D10;color:#E6E9EF;font-family:ui-monospace,monospace;font-size:13px;line-height:1.5;}pre{margin:0;white-space:pre-wrap;color:#93C5FD;}.err{color:#FCA5A5;}</style></head><body><pre id="out"></pre><script>
+const out = document.getElementById('out');
+const write = (...args) => { out.textContent += args.map(a => typeof a === 'object' ? JSON.stringify(a, null, 2) : String(a)).join(' ') + '\\n'; };
+console.log = write; console.info = write; console.warn = write;
+console.error = (...args) => { const d = document.createElement('div'); d.className='err'; d.textContent = args.join(' '); out.appendChild(d); };
+try { ${escaped} } catch (e) { console.error(e.message || String(e)); }
+</script></body></html>`;
+}
+
+const FullWidthModal: React.FC<{
+  title: string;
+  subtitle?: string;
+  onClose: () => void;
+  headerActions?: React.ReactNode;
+  children: React.ReactNode;
+}> = ({ title, subtitle, onClose, headerActions, children }) => {
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onClose]);
+
+  if (typeof document === 'undefined') return null;
+
+  return createPortal(
+    <div
+      className="fixed inset-0 z-[120] flex items-center justify-center p-3 sm:p-6 bg-black/75"
+      role="dialog"
+      aria-modal="true"
+      aria-label={title}
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <div
+        className="w-full max-w-[96vw] xl:max-w-[1400px] max-h-[88vh] rounded-2xl border shadow-2xl flex flex-col overflow-hidden"
+        style={{
+          backgroundColor: 'var(--bg-surface-solid)',
+          borderColor: 'var(--border-strong)',
+        }}
+      >
+        <div
+          className="flex items-center justify-between gap-3 px-4 py-3 border-b shrink-0"
+          style={{
+            backgroundColor: 'var(--bg-elevated)',
+            borderColor: 'var(--border-subtle)',
+          }}
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <span
+              className="text-sm font-semibold truncate"
+              style={{ color: 'var(--text-primary)' }}
+            >
+              {title}
+            </span>
+            {subtitle && (
+              <span
+                className="text-xs font-mono shrink-0"
+                style={{ color: 'var(--text-muted)' }}
+              >
+                · {subtitle}
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {headerActions}
+            <button
+              type="button"
+              onClick={onClose}
+              className="inline-flex items-center justify-center w-7 h-7 rounded-lg border transition-colors cursor-pointer"
+              style={{
+                backgroundColor: 'var(--bg-surface)',
+                borderColor: 'var(--border-subtle)',
+                color: 'var(--text-secondary)',
+              }}
+              aria-label="Close full-width view"
+              title="Close (Esc)"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+        <div className="flex-1 min-h-0 overflow-auto p-4">{children}</div>
+      </div>
+    </div>,
+    document.body,
+  );
+};
+
+const CodeBlock: React.FC<{ language: string; code: string }> = ({ language, code }) => {
+  const isStreaming = useContext(StreamingContext);
+  const [copied, setCopied] = useState(false);
+  const [showPreview, setShowPreview] = useState(false);
+  const [collapsed, setCollapsed] = useState(false);
+  const [fullWidth, setFullWidth] = useState(false);
+  const normalizedLang = (language || 'text').toLowerCase();
+  const canPreview = PREVIEWABLE_LANGS.has(normalizedLang);
+
+  const lineCount = useMemo(() => (code ? code.split('\n').length : 0), [code]);
+  const isCollapsible = lineCount > 12 && !isStreaming;
+
+  const prismLang = useMemo(() => {
+    const map: Record<string, string> = {
+      js: 'javascript',
+      ts: 'typescript',
+      py: 'python',
+      sh: 'bash',
+      shell: 'bash',
+      htm: 'markup',
+      html: 'markup',
+      svg: 'markup',
+      xml: 'markup',
+      yml: 'yaml',
+    };
+    return map[normalizedLang] || normalizedLang;
+  }, [normalizedLang]);
+
+  const handleCopy = async () => {
+    try {
+      await navigator.clipboard.writeText(code);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1800);
+    } catch {
+      // Ignore clipboard failure
+    }
+  };
+
+  const renderHighlightedCode = (expandedView: boolean) => (
+    <div
+      className={`overflow-x-auto p-4 text-[13px] leading-relaxed font-mono ${
+        !expandedView && collapsed && isCollapsible ? 'max-h-[220px] overflow-y-hidden relative' : ''
+      }`}
+    >
+      <Highlight theme={themes.nightOwl} code={code} language={prismLang}>
+        {({ tokens, getLineProps, getTokenProps }) => (
+          <pre className="m-0 bg-transparent">
+            {tokens.map((line, i) => (
+              <div key={i} {...getLineProps({ line })} className="table-row">
+                <span className="table-cell pr-4 text-right select-none text-slate-600 text-xs tabular-nums">
+                  {i + 1}
+                </span>
+                <span className="table-cell">
+                  {line.map((token, key) => (
+                    <span key={key} {...getTokenProps({ token })} />
+                  ))}
+                </span>
+              </div>
+            ))}
+          </pre>
+        )}
+      </Highlight>
+      {!expandedView && collapsed && isCollapsible && (
+        <div
+          className="absolute inset-x-0 bottom-0 h-16 flex items-end justify-center pb-2.5 pointer-events-none"
+          style={{
+            background: 'linear-gradient(180deg, rgba(12,15,22,0) 0%, rgba(12,15,22,0.96) 72%)',
+          }}
+        >
+          <button
+            type="button"
+            onClick={() => setCollapsed(false)}
+            className="pointer-events-auto inline-flex items-center gap-1.5 px-3 py-1 rounded-full border text-xs font-medium text-slate-200 bg-[#181D2B] border-white/15 hover:bg-[#22293C] transition-colors cursor-pointer"
+          >
+            <ChevronDown className="w-3.5 h-3.5" />
+            <span>Expand all {lineCount} lines</span>
+          </button>
+        </div>
+      )}
+    </div>
+  );
+
+  return (
+    <>
+      <div
+        className="my-4 rounded-xl border overflow-hidden"
+        style={{ borderColor: 'var(--border-subtle)', backgroundColor: '#0C0F16' }}
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 bg-[#141824] border-b border-white/10">
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="text-xs font-mono text-slate-300 lowercase select-none">
+              {normalizedLang}
+            </span>
+            <span className="text-[11px] font-mono text-slate-500 tabular-nums select-none">
+              · {lineCount} {lineCount === 1 ? 'line' : 'lines'}
+            </span>
+          </div>
+          <div className="flex items-center gap-1">
+            {canPreview && (
+              <button
+                type="button"
+                onClick={() => {
+                  setCollapsed(false);
+                  setShowPreview((p) => !p);
+                }}
+                className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                  showPreview
+                    ? 'bg-sky-500/20 text-sky-300 border border-sky-500/30'
+                    : 'text-slate-300 hover:text-white hover:bg-white/10'
+                }`}
+              >
+                {showPreview ? (
+                  <>
+                    <Code2 className="w-3.5 h-3.5" />
+                    Code
+                  </>
+                ) : (
+                  <>
+                    <Eye className="w-3.5 h-3.5" />
+                    Preview
+                  </>
+                )}
+              </button>
+            )}
+            {isCollapsible && !showPreview && (
+              <button
+                type="button"
+                onClick={() => setCollapsed((c) => !c)}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-xs font-medium text-slate-300 hover:text-white hover:bg-white/10 transition-colors whitespace-nowrap cursor-pointer"
+                title={collapsed ? 'Expand code block' : 'Collapse code block'}
+              >
+                {collapsed ? (
+                  <>
+                    <ChevronDown className="w-3.5 h-3.5" />
+                    Expand
+                  </>
+                ) : (
+                  <>
+                    <ChevronUp className="w-3.5 h-3.5" />
+                    Collapse
+                  </>
+                )}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setFullWidth(true)}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-xs font-medium text-slate-300 hover:text-white hover:bg-white/10 transition-colors whitespace-nowrap cursor-pointer"
+              title="Open in full-width view"
+            >
+              <Maximize2 className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Full width</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleCopy}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-xs font-medium text-slate-300 hover:text-white hover:bg-white/10 transition-colors whitespace-nowrap cursor-pointer"
+            >
+              {copied ? (
+                <>
+                  <Check className="w-3.5 h-3.5 text-emerald-400" />
+                  Copied
+                </>
+              ) : (
+                <>
+                  <Copy className="w-3.5 h-3.5" />
+                  Copy
+                </>
+              )}
+            </button>
+          </div>
+        </div>
+
+        {showPreview && canPreview ? (
+          <div className="bg-[#0B0D10]">
+            <iframe
+              title={`Live preview (${normalizedLang})`}
+              sandbox="allow-scripts"
+              srcDoc={buildPreviewDocument(normalizedLang, code)}
+              className="w-full h-[360px] border-0 bg-[#0B0D10]"
+            />
+          </div>
+        ) : (
+          renderHighlightedCode(false)
+        )}
+      </div>
+
+      {fullWidth && (
+        <FullWidthModal
+          title={`${normalizedLang.toUpperCase()} Code`}
+          subtitle={`${lineCount} ${lineCount === 1 ? 'line' : 'lines'}`}
+          onClose={() => setFullWidth(false)}
+          headerActions={
+            <button
+              type="button"
+              onClick={handleCopy}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-medium transition-colors cursor-pointer"
+              style={{
+                backgroundColor: 'var(--bg-surface)',
+                borderColor: 'var(--border-subtle)',
+                color: 'var(--text-primary)',
+              }}
+            >
+              {copied ? (
+                <>
+                  <Check className="w-3.5 h-3.5 text-emerald-400" />
+                  Copied
+                </>
+              ) : (
+                <>
+                  <Copy className="w-3.5 h-3.5" />
+                  Copy
+                </>
+              )}
+            </button>
+          }
+        >
+          <div className="rounded-xl border overflow-hidden" style={{ backgroundColor: '#0C0F16', borderColor: 'var(--border-subtle)' }}>
+            {renderHighlightedCode(true)}
+          </div>
+        </FullWidthModal>
+      )}
+    </>
+  );
+};
+
+const InteractiveTable: React.FC<{ children?: React.ReactNode }> = ({ children }) => {
+  const isStreaming = useContext(StreamingContext);
+  const tableRef = useRef<HTMLTableElement | null>(null);
+  const [copied, setCopied] = useState(false);
+  const [collapsed, setCollapsed] = useState(false);
+  const [fullWidth, setFullWidth] = useState(false);
+  const [dims, setDims] = useState<{ rows: number; cols: number }>({ rows: 0, cols: 0 });
+
+  useEffect(() => {
+    const tableEl = tableRef.current;
+    if (!tableEl) return;
+    const bodyRows = tableEl.querySelectorAll('tbody tr').length;
+    const headerCols =
+      tableEl.querySelectorAll('thead tr:first-child th').length ||
+      tableEl.querySelectorAll('tr:first-child td').length;
+    setDims((prev) =>
+      prev.rows === bodyRows && prev.cols === headerCols
+        ? prev
+        : { rows: bodyRows, cols: headerCols },
+    );
+  }, [children]);
+
+  const handleCopyTable = async () => {
+    const tableEl = tableRef.current;
+    if (!tableEl) return;
+    try {
+      const rows = Array.from(tableEl.querySelectorAll('tr'));
+      const mdLines: string[] = [];
+      rows.forEach((tr, idx) => {
+        const cells = Array.from(tr.querySelectorAll('th, td')).map((cell) =>
+          (cell.textContent || '').replace(/\s+/g, ' ').replace(/\|/g, '\\|').trim(),
+        );
+        if (cells.length === 0) return;
+        mdLines.push(`| ${cells.join(' | ')} |`);
+        if (idx === 0) {
+          mdLines.push(`| ${cells.map(() => '---').join(' | ')} |`);
+        }
+      });
+      await navigator.clipboard.writeText(mdLines.join('\n'));
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1800);
+    } catch {
+      // Ignore clipboard failure
+    }
+  };
+
+  const canCollapse = dims.rows > 5 && !isStreaming;
+
+  return (
+    <>
+      <div
+        className="my-4 rounded-xl border overflow-hidden"
+        style={{
+          borderColor: 'var(--border-subtle)',
+          backgroundColor: 'var(--bg-surface-solid)',
+        }}
+      >
+        <div
+          className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 border-b"
+          style={{
+            backgroundColor: 'var(--bg-elevated)',
+            borderColor: 'var(--border-subtle)',
+          }}
+        >
+          <div className="flex items-center gap-1.5 text-[11px] font-mono select-none" style={{ color: 'var(--text-muted)' }}>
+            <Table2 className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--accent-primary)' }} />
+            <span>Comparison Table</span>
+            {dims.rows > 0 && (
+              <span className="tabular-nums">
+                · {dims.rows} {dims.rows === 1 ? 'row' : 'rows'}
+                {dims.cols > 0 ? ` × ${dims.cols} cols` : ''}
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-1">
+            {canCollapse && (
+              <button
+                type="button"
+                onClick={() => setCollapsed((c) => !c)}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium transition-colors cursor-pointer"
+                style={{ color: 'var(--text-secondary)' }}
+                title={collapsed ? 'Expand full table' : 'Collapse table'}
+              >
+                {collapsed ? (
+                  <>
+                    <ChevronDown className="w-3 h-3" />
+                    Expand
+                  </>
+                ) : (
+                  <>
+                    <ChevronUp className="w-3 h-3" />
+                    Collapse
+                  </>
+                )}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setFullWidth(true)}
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium transition-colors cursor-pointer"
+              style={{ color: 'var(--text-secondary)' }}
+              title="Open table in full-width view"
+            >
+              <Maximize2 className="w-3 h-3" />
+              <span className="hidden sm:inline">Full width</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleCopyTable}
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium transition-colors cursor-pointer"
+              style={{ color: 'var(--text-secondary)' }}
+              title="Copy table as Markdown"
+            >
+              {copied ? (
+                <>
+                  <Check className="w-3 h-3 text-emerald-400" />
+                  Copied
+                </>
+              ) : (
+                <>
+                  <Copy className="w-3 h-3" />
+                  Copy
+                </>
+              )}
+            </button>
+          </div>
+        </div>
+
+        <div
+          className={`overflow-x-auto relative ${
+            collapsed && canCollapse ? 'max-h-[230px] overflow-y-hidden' : ''
+          }`}
+        >
+          <table ref={tableRef} className="w-full border-collapse text-sm text-left">
+            {children}
+          </table>
+          {collapsed && canCollapse && (
+            <div
+              className="absolute inset-x-0 bottom-0 h-16 flex items-end justify-center pb-2.5 pointer-events-none"
+              style={{
+                background:
+                  'linear-gradient(180deg, transparent 0%, var(--bg-surface-solid) 78%)',
+              }}
+            >
+              <button
+                type="button"
+                onClick={() => setCollapsed(false)}
+                className="pointer-events-auto inline-flex items-center gap-1.5 px-3 py-1 rounded-full border text-xs font-medium transition-colors cursor-pointer"
+                style={{
+                  backgroundColor: 'var(--bg-elevated)',
+                  borderColor: 'var(--accent-border)',
+                  color: 'var(--text-primary)',
+                }}
+              >
+                <ChevronDown className="w-3.5 h-3.5" style={{ color: 'var(--accent-primary)' }} />
+                <span>Show all {dims.rows} rows</span>
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {fullWidth && (
+        <FullWidthModal
+          title="Comparison Table"
+          subtitle={dims.rows > 0 ? `${dims.rows} rows × ${dims.cols} columns` : undefined}
+          onClose={() => setFullWidth(false)}
+          headerActions={
+            <button
+              type="button"
+              onClick={handleCopyTable}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-medium transition-colors cursor-pointer"
+              style={{
+                backgroundColor: 'var(--bg-surface)',
+                borderColor: 'var(--border-subtle)',
+                color: 'var(--text-primary)',
+              }}
+            >
+              {copied ? (
+                <>
+                  <Check className="w-3.5 h-3.5 text-emerald-400" />
+                  Copied
+                </>
+              ) : (
+                <>
+                  <Copy className="w-3.5 h-3.5" />
+                  Copy Table
+                </>
+              )}
+            </button>
+          }
+        >
+          <div
+            className="overflow-x-auto rounded-xl border"
+            style={{
+              borderColor: 'var(--border-subtle)',
+              backgroundColor: 'var(--bg-surface)',
+            }}
+          >
+            <table className="w-full border-collapse text-sm text-left">{children}</table>
+          </div>
+        </FullWidthModal>
+      )}
+    </>
+  );
+};
+
+const REMARK_PLUGINS = [remarkGfm, remarkMath];
+const REHYPE_PLUGINS = [rehypeKatex];
+
+// Module-level stable component map prevents React from unmounting/remounting
+// headings, lists, tables, and code blocks on every streaming frame (zero jitter/vibration).
+const MARKDOWN_COMPONENTS: Components = {
+  h1: ({ children }) => {
+    const slug = slugifyHeading(extractReactText(children));
+    return (
+      <h1
+        data-section-slug={slug}
+        className="font-display text-2xl font-semibold mt-5 mb-2.5 tracking-tight scroll-mt-16 rounded-md transition-colors"
+        style={{ color: 'var(--text-primary)' }}
+      >
+        {children}
+      </h1>
+    );
+  },
+  h2: ({ children }) => {
+    const slug = slugifyHeading(extractReactText(children));
+    return (
+      <h2
+        data-section-slug={slug}
+        className="font-display text-xl font-semibold mt-5 mb-2 tracking-tight scroll-mt-16 rounded-md transition-colors"
+        style={{ color: 'var(--text-primary)' }}
+      >
+        {children}
+      </h2>
+    );
+  },
+  h3: ({ children }) => {
+    const slug = slugifyHeading(extractReactText(children));
+    return (
+      <h3
+        data-section-slug={slug}
+        className="font-display text-base font-semibold mt-4 mb-1.5 scroll-mt-16 rounded-md transition-colors"
+        style={{ color: 'var(--text-primary)' }}
+      >
+        {children}
+      </h3>
+    );
+  },
+  p: ({ children }) => (
+    <p className="leading-[1.72]" style={{ color: 'var(--text-secondary)' }}>
+      {children}
+    </p>
+  ),
+  ul: ({ children }) => (
+    <ul className="list-disc pl-5 space-y-1.5" style={{ color: 'var(--text-secondary)' }}>
+      {children}
+    </ul>
+  ),
+  ol: ({ children }) => (
+    <ol className="list-decimal pl-5 space-y-1.5" style={{ color: 'var(--text-secondary)' }}>
+      {children}
+    </ol>
+  ),
+  li: ({ children }) => <li className="leading-[1.68]">{children}</li>,
+  strong: ({ children }) => (
+    <strong className="font-semibold" style={{ color: 'var(--text-primary)' }}>
+      {children}
+    </strong>
+  ),
+  blockquote: ({ children }) => (
+    <blockquote
+      className="my-3 px-4 py-3 rounded-xl border italic"
+      style={{
+        backgroundColor: 'var(--bg-elevated)',
+        borderColor: 'var(--border-subtle)',
+        color: 'var(--text-secondary)',
+      }}
+    >
+      {children}
+    </blockquote>
+  ),
+  hr: () => <hr className="my-5" style={{ borderColor: 'var(--border-subtle)' }} />,
+  a: ({ href, children }) =>
+    isSafeHref(href) ? (
+      <a
+        href={href}
+        target="_blank"
+        rel="noopener noreferrer"
+        className="underline underline-offset-4 transition-opacity hover:opacity-80"
+        style={{ color: 'var(--accent-primary)' }}
+      >
+        {children}
+      </a>
+    ) : (
+      <span>{children}</span>
+    ),
+  table: ({ children }) => <InteractiveTable>{children}</InteractiveTable>,
+  thead: ({ children }) => (
+    <thead
+      className="border-b"
+      style={{
+        backgroundColor: 'var(--bg-elevated)',
+        borderColor: 'var(--border-subtle)',
+        color: 'var(--text-primary)',
+      }}
+    >
+      {children}
+    </thead>
+  ),
+  th: ({ children }) => (
+    <th className="px-4 py-2.5 font-semibold text-xs whitespace-nowrap">{children}</th>
+  ),
+  td: ({ children }) => (
+    <td
+      className="px-4 py-2.5 border-t tabular-nums"
+      style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
+    >
+      {children}
+    </td>
+  ),
+  code: ({ className, children }) => {
+    const match = /language-([\w-]+)/.exec(className || '');
+    const text = String(children).replace(/\n$/, '');
+    const isBlock = Boolean(match) || text.includes('\n');
+    if (isBlock) {
+      return <CodeBlock language={match ? match[1] : 'text'} code={text} />;
+    }
+    return (
+      <code
+        className="px-1.5 py-0.5 rounded-md border font-mono text-[13px]"
+        style={{
+          backgroundColor: 'var(--bg-elevated)',
+          borderColor: 'var(--border-subtle)',
+          color: 'var(--accent-primary)',
+        }}
+      >
+        {children}
+      </code>
+    );
+  },
+  pre: ({ children }) => <>{children}</>,
+};
+
+export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(
+  ({
+    content,
+    isStreaming = false,
+    justFinished = false,
+    reducedMotion = false,
+    showSectionPills = true,
+    allowTables = true,
+    onSubmitClarification,
+    clarificationDisabled = false,
+  }) => {
+    const containerRef = useRef<HTMLDivElement | null>(null);
+    const [activeSlug, setActiveSlug] = useState<string | null>(null);
+
+    const sanitizedContent = useMemo(() => {
+      return sanitizeResponseMarkdown(content, {
+        preserveCodeBlocks: true,
+        allowTables,
+      });
+    }, [content, allowTables]);
+
+    const parsedMentor = useMemo(
+      () => parseMentorBlocks(sanitizedContent, { isStreaming }),
+      [sanitizedContent, isStreaming],
+    );
+
+    const headings = useMemo(() => {
+      if (!showSectionPills) return [];
+      const proseOnly = parsedMentor.segments
+        .filter((s): s is Extract<typeof s, { type: 'markdown' }> => s.type === 'markdown')
+        .map((s) => s.content)
+        .join('\n\n');
+      return extractMarkdownHeadings(proseOnly);
+    }, [parsedMentor.segments, showSectionPills]);
+
+    const handleJumpToSection = useCallback(
+      (baseSlug: string, occurrenceIndex: number) => {
+        const root = containerRef.current;
+        if (!root) return;
+        const matches = Array.from(
+          root.querySelectorAll<HTMLElement>(`[data-section-slug="${baseSlug}"]`),
+        );
+        const target = matches[occurrenceIndex] || matches[0];
+        if (!target) return;
+
+        target.scrollIntoView({
+          behavior: reducedMotion ? 'auto' : 'smooth',
+          block: 'start',
+        });
+        setActiveSlug(`${baseSlug}-${occurrenceIndex}`);
+        target.classList.remove('ultron-section-highlight');
+        void target.offsetWidth;
+        target.classList.add('ultron-section-highlight');
+        window.setTimeout(() => {
+          target.classList.remove('ultron-section-highlight');
+        }, 950);
+      },
+      [reducedMotion],
+    );
+
+    const streamClass =
+      !reducedMotion && isStreaming
+        ? ' ultron-streaming-prose'
+        : !reducedMotion && justFinished
+          ? ' ultron-streaming-complete'
+          : '';
+
+    const slugOccurrenceMap = new Map<string, number>();
+
+    let lastMarkdownIdx = -1;
+    for (let i = parsedMentor.segments.length - 1; i >= 0; i--) {
+      if (parsedMentor.segments[i].type === 'markdown') {
+        lastMarkdownIdx = i;
+        break;
+      }
+    }
+
+    return (
+      <StreamingContext.Provider value={isStreaming}>
+        <div ref={containerRef} className="min-w-0">
+          {headings.length >= 2 && (
+            <nav
+              aria-label="Response sections"
+              className="mb-3 flex items-center gap-1.5 overflow-x-auto pb-1 no-scrollbar"
+            >
+              <span
+                className="inline-flex items-center gap-1 text-[10.5px] font-mono uppercase tracking-wider shrink-0 pr-0.5 select-none"
+                style={{ color: 'var(--text-muted)' }}
+              >
+                <Hash className="w-3 h-3" style={{ color: 'var(--accent-primary)' }} />
+                Sections
+              </span>
+              {headings.map((h) => {
+                const baseSlug = slugifyHeading(h.text);
+                const occ = slugOccurrenceMap.get(baseSlug) || 0;
+                slugOccurrenceMap.set(baseSlug, occ + 1);
+                const pillKey = `${baseSlug}-${occ}`;
+                const isActive = activeSlug === pillKey;
+                return (
+                  <button
+                    key={h.slug}
+                    type="button"
+                    onClick={() => handleJumpToSection(baseSlug, occ)}
+                    className="inline-flex items-center px-2.5 py-1 rounded-full border text-[11px] font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer"
+                    style={{
+                      backgroundColor: isActive ? 'var(--accent-soft)' : 'var(--bg-elevated)',
+                      borderColor: isActive ? 'var(--accent-border)' : 'var(--border-subtle)',
+                      color: isActive ? 'var(--text-primary)' : 'var(--text-secondary)',
+                    }}
+                  >
+                    {h.text}
+                  </button>
+                );
+              })}
+            </nav>
+          )}
+
+          <div className="space-y-3.5 min-w-0">
+            {parsedMentor.segments.map((segment, idx) => {
+              if (segment.type === 'goal-card') {
+                return (
+                  <GoalHighlightCard
+                    key={segment.key}
+                    data={segment.data}
+                    reducedMotion={reducedMotion}
+                  />
+                );
+              }
+              if (segment.type === 'clarify-card') {
+                return (
+                  <InteractiveClarifyCard
+                    key={segment.key}
+                    data={segment.data}
+                    onSubmit={onSubmitClarification}
+                    disabled={clarificationDisabled || isStreaming}
+                    reducedMotion={reducedMotion}
+                  />
+                );
+              }
+
+              const isTrailingMarkdown =
+                idx === lastMarkdownIdx && !parsedMentor.pendingBlock;
+              const segStreamClass = isTrailingMarkdown ? streamClass : '';
+              const mdText =
+                isStreaming && isTrailingMarkdown
+                  ? stabilizeStreamingMarkdown(segment.content)
+                  : segment.content;
+
+              return (
+                <div
+                  key={segment.key}
+                  className={`ultron-prose text-[15px] leading-[1.72] space-y-3.5 break-words${segStreamClass}`}
+                  style={{ color: 'var(--text-primary)' }}
+                >
+                  <ReactMarkdown
+                    remarkPlugins={REMARK_PLUGINS}
+                    rehypePlugins={REHYPE_PLUGINS}
+                    components={MARKDOWN_COMPONENTS}
+                  >
+                    {mdText}
+                  </ReactMarkdown>
+                </div>
+              );
+            })}
+
+            {isStreaming && parsedMentor.pendingBlock && (
+              <PendingMentorCardPlaceholder kind={parsedMentor.pendingBlock} />
+            )}
+          </div>
+        </div>
+      </StreamingContext.Provider>
+    );
+  },
+);
+MarkdownRenderer.displayName = 'MarkdownRenderer';

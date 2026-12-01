@@ -1,0 +1,897 @@
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocs,
+  onSnapshot,
+  query,
+  serverTimestamp,
+  setDoc,
+  Timestamp,
+  updateDoc,
+  where,
+} from 'firebase/firestore';
+import type { User } from 'firebase/auth';
+import { db, handleFirestoreError, OperationType } from './firebase';
+import {
+  ChatMessage,
+  ChatMode,
+  ChatThread,
+  consolidateMemories,
+  DEFAULT_USER_SETTINGS,
+  GroundedCitation,
+  isValidThreadLabelId,
+  OutputType,
+  PublicShareMessage,
+  PublicShareSnapshot,
+  RoleItem,
+  SkillItem,
+  ThemeId,
+  ThinkingStep,
+  ThreadLabelId,
+  UserSettings,
+} from '../types/ultron';
+
+const GUEST_STORAGE_KEY = 'ultron_ai_guest_workspace_v2';
+const GUEST_SHARES_KEY = 'ultron_ai_guest_shares_v1';
+const GUEST_SESSION_KEY = 'ultron_ai_session_id_v1';
+
+export function getOrCreateGuestSessionId(): string {
+  try {
+    const existing = sessionStorage.getItem(GUEST_SESSION_KEY);
+    if (existing && existing.length >= 8) return existing;
+    const created = `sess_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 12)}`;
+    sessionStorage.setItem(GUEST_SESSION_KEY, created);
+    return created;
+  } catch {
+    return 'sess_fallback_guest';
+  }
+}
+
+export async function buildAuthApiHeaders(user: User | null): Promise<Record<string, string>> {
+  const headers: Record<string, string> = {
+    'X-Ultron-Session': getOrCreateGuestSessionId(),
+  };
+  if (user) {
+    try {
+      const token = await user.getIdToken();
+      if (token) {
+        headers.Authorization = `Bearer ${token}`;
+      }
+    } catch {
+      // Fall back to session header if ID token refresh fails transiently
+    }
+  }
+  return headers;
+}
+
+export interface GuestWorkspaceData {
+  threads: ChatThread[];
+  messagesByThread: Record<string, ChatMessage[]>;
+  customRoles: RoleItem[];
+  savedSkills: SkillItem[];
+  builtInSkillStates: Record<string, boolean>;
+  settings: UserSettings;
+}
+
+export function generateSafeId(prefix: string): string {
+  const rand =
+    typeof crypto !== 'undefined' && crypto.randomUUID
+      ? crypto.randomUUID().replace(/-/g, '')
+      : `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
+  return `${prefix}_${rand}`.slice(0, 64);
+}
+
+function toEpochMs(val: unknown): number {
+  if (val instanceof Timestamp) return val.toMillis();
+  if (typeof val === 'number') return val;
+  if (
+    val &&
+    typeof val === 'object' &&
+    'toMillis' in val &&
+    typeof (val as { toMillis: unknown }).toMillis === 'function'
+  ) {
+    return (val as { toMillis: () => number }).toMillis();
+  }
+  return Date.now();
+}
+
+function clampString(val: string | undefined, max: number): string {
+  return (val ?? '').slice(0, max);
+}
+
+const VALID_THEMES = new Set<ThemeId>([
+  'ultron-crimson',
+  'gemini-nebula',
+  'emerald-matrix',
+  'solar-obsidian',
+  'pure-daylight',
+]);
+
+export function sanitizeUserSettings(raw: Partial<UserSettings> | undefined): UserSettings {
+  const theme = raw?.theme && VALID_THEMES.has(raw.theme) ? raw.theme : DEFAULT_USER_SETTINGS.theme;
+  const autoVoiceMode =
+    raw?.autoVoiceMode === 'judge-only' || raw?.autoVoiceMode === 'debate-and-judge'
+      ? raw.autoVoiceMode
+      : 'off';
+
+  return {
+    theme,
+    avatarId: clampString(raw?.avatarId || DEFAULT_USER_SETTINGS.avatarId, 64),
+    customAvatarData: clampString(raw?.customAvatarData || '', 175_000),
+    coreGlowColor: clampString(raw?.coreGlowColor || DEFAULT_USER_SETTINGS.coreGlowColor, 32),
+    voiceRateOffset:
+      typeof raw?.voiceRateOffset === 'number'
+        ? Math.max(-0.4, Math.min(0.4, Number(raw.voiceRateOffset.toFixed(2))))
+        : 0,
+    voicePitchOffset:
+      typeof raw?.voicePitchOffset === 'number'
+        ? Math.max(-0.4, Math.min(0.4, Number(raw.voicePitchOffset.toFixed(2))))
+        : 0,
+    autoVoiceMode,
+    interests: clampString(raw?.interests || '', 1000),
+    learningStyle: clampString(raw?.learningStyle || DEFAULT_USER_SETTINGS.learningStyle, 200),
+    preferredTone: clampString(raw?.preferredTone || DEFAULT_USER_SETTINGS.preferredTone, 200),
+    customInstructions: clampString(raw?.customInstructions || '', 4000),
+    autoLearnEnabled:
+      typeof raw?.autoLearnEnabled === 'boolean' ? raw.autoLearnEnabled : true,
+    memories: consolidateMemories(raw?.memories, null, 40),
+  };
+}
+
+function sanitizeCitationsList(raw: unknown): GroundedCitation[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: GroundedCitation[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const uri = typeof rec.uri === 'string' ? rec.uri.trim() : '';
+    if (!uri) continue;
+    let parsed: URL;
+    try {
+      parsed = new URL(uri);
+    } catch {
+      continue;
+    }
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') continue;
+    const normalizedUri = parsed.toString();
+    if (seen.has(normalizedUri)) continue;
+    seen.add(normalizedUri);
+    const domain =
+      typeof rec.domain === 'string' && rec.domain.trim()
+        ? clampString(rec.domain.trim(), 80)
+        : clampString(parsed.hostname.replace(/^www\./i, ''), 80);
+    const title =
+      typeof rec.title === 'string' && rec.title.trim()
+        ? clampString(rec.title.trim(), 120)
+        : domain;
+    out.push({ title, uri: clampString(normalizedUri, 500), domain });
+    if (out.length >= 8) break;
+  }
+  return out;
+}
+
+// --- Guest LocalStorage Persistence ---
+export function loadGuestWorkspace(): GuestWorkspaceData {
+  try {
+    const raw =
+      localStorage.getItem(GUEST_STORAGE_KEY) ||
+      localStorage.getItem('ultron_ai_guest_workspace_v1');
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<GuestWorkspaceData>;
+      return {
+        threads: Array.isArray(parsed.threads) ? parsed.threads : [],
+        messagesByThread:
+          parsed.messagesByThread && typeof parsed.messagesByThread === 'object'
+            ? parsed.messagesByThread
+            : {},
+        customRoles: Array.isArray(parsed.customRoles) ? parsed.customRoles : [],
+        savedSkills: Array.isArray(parsed.savedSkills) ? parsed.savedSkills : [],
+        builtInSkillStates:
+          parsed.builtInSkillStates && typeof parsed.builtInSkillStates === 'object'
+            ? parsed.builtInSkillStates
+            : {},
+        settings: sanitizeUserSettings(parsed.settings),
+      };
+    }
+  } catch {
+    // Ignore corrupt localStorage
+  }
+  return {
+    threads: [],
+    messagesByThread: {},
+    customRoles: [],
+    savedSkills: [],
+    builtInSkillStates: {},
+    settings: { ...DEFAULT_USER_SETTINGS },
+  };
+}
+
+export function saveGuestWorkspace(data: GuestWorkspaceData): void {
+  try {
+    const trimmedMessages: Record<string, ChatMessage[]> = {};
+    for (const [tid, msgs] of Object.entries(data.messagesByThread)) {
+      trimmedMessages[tid] = msgs.map((m) =>
+        m.mediaPayload && m.mediaPayload.length > 350_000 ? { ...m, mediaPayload: '' } : m,
+      );
+    }
+    localStorage.setItem(
+      GUEST_STORAGE_KEY,
+      JSON.stringify({ ...data, messagesByThread: trimmedMessages }),
+    );
+  } catch {
+    // Storage quota exceeded — keep app working in memory
+  }
+}
+
+export function loadGuestShares(): PublicShareSnapshot[] {
+  try {
+    const raw = localStorage.getItem(GUEST_SHARES_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as PublicShareSnapshot[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveGuestShares(shares: PublicShareSnapshot[]): void {
+  try {
+    localStorage.setItem(GUEST_SHARES_KEY, JSON.stringify(shares.slice(0, 50)));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+// --- Cloud Firestore Persistence (Signed-In Google Users) ---
+
+export async function ensureUserProfile(user: User): Promise<void> {
+  const path = `users/${user.uid}`;
+  const ref = doc(db, 'users', user.uid);
+  try {
+    const snap = await getDoc(ref);
+    if (snap.exists()) {
+      return;
+    }
+    await setDoc(ref, {
+      uid: user.uid,
+      displayName: clampString(user.displayName || 'Ultron User', 120),
+      photoURL: clampString(user.photoURL || '', 500),
+      // Kept strictly for existing Firestore security rule schema compatibility
+      creditsRemaining: 25,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function loadCloudUserSettings(uid: string): Promise<UserSettings> {
+  const path = `userSettings/${uid}`;
+  try {
+    const snap = await getDoc(doc(db, 'userSettings', uid));
+    if (!snap.exists()) return { ...DEFAULT_USER_SETTINGS };
+    return sanitizeUserSettings(snap.data() as Partial<UserSettings>);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, path);
+  }
+}
+
+export async function saveCloudUserSettings(uid: string, settings: UserSettings): Promise<void> {
+  const path = `userSettings/${uid}`;
+  const clean = sanitizeUserSettings(settings);
+  const ref = doc(db, 'userSettings', uid);
+  try {
+    const existing = await getDoc(ref);
+    if (existing.exists()) {
+      await updateDoc(ref, {
+        ...clean,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(ref, {
+        uid,
+        ...clean,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export function subscribeUserThreads(
+  uid: string,
+  onUpdate: (threads: ChatThread[]) => void,
+): () => void {
+  const path = 'threads';
+  const q = query(collection(db, path), where('ownerId', '==', uid));
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const list: ChatThread[] = snapshot.docs.map((d) => {
+        const data = d.data();
+        return {
+          id: d.id,
+          ownerId: String(data.ownerId || uid),
+          title: String(data.title || 'New Chat'),
+          mode: data.mode === 'debate' ? 'debate' : 'normal',
+          outputType:
+            data.outputType === 'image' || data.outputType === 'video' ? data.outputType : 'chat',
+          roleId: String(data.roleId || 'human-companion'),
+          label: isValidThreadLabelId(data.label) ? data.label : '',
+          createdAt: toEpochMs(data.createdAt),
+          updatedAt: toEpochMs(data.updatedAt),
+        };
+      });
+      list.sort((a, b) => b.updatedAt - a.updatedAt);
+      onUpdate(list);
+    },
+    (error) => {
+      handleFirestoreError(error, OperationType.LIST, path);
+    },
+  );
+}
+
+function mapCloudMessageDoc(
+  id: string,
+  threadId: string,
+  uid: string,
+  data: Record<string, unknown>,
+): ChatMessage {
+  const thinkingSteps = Array.isArray(data.thinkingSteps)
+    ? (data.thinkingSteps as ThinkingStep[])
+    : undefined;
+
+  // Hydrate grounded citations from thinkingSteps maps (keeps Firestore document schema 100% rules-compatible)
+  const hydratedCitations: GroundedCitation[] = [];
+  if (thinkingSteps) {
+    const seenUris = new Set<string>();
+    for (const step of thinkingSteps) {
+      for (const c of sanitizeCitationsList(step?.citations)) {
+        if (!seenUris.has(c.uri)) {
+          seenUris.add(c.uri);
+          hydratedCitations.push(c);
+        }
+      }
+    }
+  }
+
+  return {
+    id,
+    threadId,
+    ownerId: String(data.ownerId || uid),
+    sender: data.sender === 'user' ? 'user' : 'assistant',
+    content: String(data.content || ''),
+    mode: data.mode === 'debate' ? 'debate' : 'normal',
+    outputType:
+      data.outputType === 'image' || data.outputType === 'video' ? data.outputType : 'chat',
+    thinkingLabel: typeof data.thinkingLabel === 'string' ? data.thinkingLabel : undefined,
+    thinkingSteps,
+    citations: hydratedCitations.length > 0 ? hydratedCitations.slice(0, 8) : undefined,
+    mediaType: (data.mediaType as ChatMessage['mediaType']) || 'none',
+    mediaBadge: typeof data.mediaBadge === 'string' ? data.mediaBadge : undefined,
+    mediaPayload: typeof data.mediaPayload === 'string' ? data.mediaPayload : undefined,
+    attachmentsMeta: Array.isArray(data.attachmentsMeta) ? data.attachmentsMeta : undefined,
+    pdfRequested: Boolean(data.pdfRequested),
+    usedMemories: Array.isArray(data.memoriesUsed)
+      ? data.memoriesUsed.filter((m): m is string => typeof m === 'string')
+      : undefined,
+    createdAt: toEpochMs(data.createdAt),
+  };
+}
+
+export function subscribeThreadMessages(
+  uid: string,
+  threadId: string,
+  onUpdate: (messages: ChatMessage[]) => void,
+): () => void {
+  const path = `threads/${threadId}/messages`;
+  const q = query(collection(db, 'threads', threadId, 'messages'), where('ownerId', '==', uid));
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const list: ChatMessage[] = snapshot.docs.map((d) =>
+        mapCloudMessageDoc(d.id, threadId, uid, d.data() as Record<string, unknown>),
+      );
+      list.sort((a, b) => a.createdAt - b.createdAt);
+      onUpdate(list);
+    },
+    (error) => {
+      handleFirestoreError(error, OperationType.LIST, path);
+    },
+  );
+}
+
+export async function fetchThreadMessagesOnce(
+  uid: string,
+  threadId: string,
+): Promise<ChatMessage[]> {
+  const path = `threads/${threadId}/messages`;
+  try {
+    const q = query(collection(db, 'threads', threadId, 'messages'), where('ownerId', '==', uid));
+    const snapshot = await getDocs(q);
+    const list: ChatMessage[] = snapshot.docs.map((d) =>
+      mapCloudMessageDoc(d.id, threadId, uid, d.data() as Record<string, unknown>),
+    );
+    list.sort((a, b) => a.createdAt - b.createdAt);
+    return list;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+    return [];
+  }
+}
+
+export async function createCloudThread(params: {
+  id: string;
+  ownerId: string;
+  title: string;
+  mode: ChatMode;
+  outputType: OutputType;
+  roleId: string;
+}): Promise<void> {
+  const path = `threads/${params.id}`;
+  try {
+    await setDoc(doc(db, 'threads', params.id), {
+      ownerId: params.ownerId,
+      title: clampString(params.title.trim() || 'New Conversation', 160),
+      mode: params.mode,
+      outputType: params.outputType,
+      roleId: clampString(params.roleId || 'human-companion', 128),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function updateCloudThread(
+  threadId: string,
+  updates: Partial<{
+    title: string;
+    mode: ChatMode;
+    outputType: OutputType;
+    roleId: string;
+    label: ThreadLabelId | '';
+  }>,
+): Promise<void> {
+  const path = `threads/${threadId}`;
+  const payload: Record<string, unknown> = {
+    updatedAt: serverTimestamp(),
+  };
+  if (updates.title !== undefined) {
+    payload.title = clampString(updates.title.trim() || 'New Conversation', 160);
+  }
+  if (updates.mode !== undefined) payload.mode = updates.mode;
+  if (updates.outputType !== undefined) payload.outputType = updates.outputType;
+  if (updates.roleId !== undefined) payload.roleId = clampString(updates.roleId, 128);
+  if (updates.label !== undefined) {
+    payload.label = isValidThreadLabelId(updates.label) ? updates.label : '';
+  }
+
+  try {
+    await updateDoc(doc(db, 'threads', threadId), payload);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function deleteCloudThread(uid: string, threadId: string): Promise<void> {
+  const msgsPath = `threads/${threadId}/messages`;
+  try {
+    const q = query(collection(db, 'threads', threadId, 'messages'), where('ownerId', '==', uid));
+    const snap = await getDocs(q);
+    for (const d of snap.docs) {
+      await deleteDoc(d.ref);
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, msgsPath);
+  }
+
+  const threadPath = `threads/${threadId}`;
+  try {
+    await deleteDoc(doc(db, 'threads', threadId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, threadPath);
+  }
+}
+
+export async function createCloudMessage(msg: ChatMessage): Promise<void> {
+  const path = `threads/${msg.threadId}/messages/${msg.id}`;
+  const safeMediaPayload =
+    msg.mediaPayload && msg.mediaPayload.length <= 420_000 ? msg.mediaPayload : '';
+
+  const docData: Record<string, unknown> = {
+    ownerId: msg.ownerId,
+    threadId: msg.threadId,
+    sender: msg.sender,
+    content: clampString(msg.content, 100_000),
+    mode: msg.mode,
+    outputType: msg.outputType,
+    createdAt: serverTimestamp(),
+  };
+
+  if (msg.thinkingLabel) {
+    docData.thinkingLabel = clampString(msg.thinkingLabel, 200);
+  }
+  const safeCitations = sanitizeCitationsList(msg.citations);
+  const rawSteps =
+    msg.thinkingSteps && msg.thinkingSteps.length > 0
+      ? msg.thinkingSteps.slice(0, 8)
+      : safeCitations.length > 0
+        ? [
+            {
+              id: 'fast' as const,
+              role: 'Grounded Responder',
+              model: 'gemini-4-hydrogen',
+              summary: `Grounded answer using ${safeCitations.length} verified web sources.`,
+              fallbackUsed: false,
+            },
+          ]
+        : [];
+
+  if (rawSteps.length > 0) {
+    docData.thinkingSteps = rawSteps.map((s, idx) => {
+      const item: Record<string, unknown> = {
+        id: clampString(s.id || 'fast', 32),
+        role: clampString(s.role, 80),
+        model: clampString(s.model, 120),
+        summary: clampString(s.summary, 800),
+        fallbackUsed: Boolean(s.fallbackUsed),
+      };
+      if (s.turnId) item.turnId = clampString(s.turnId, 48);
+      if (s.round === 1 || s.round === 2) item.round = s.round;
+      if (s.replyTo) item.replyTo = clampString(s.replyTo, 64);
+      const stepCitations = sanitizeCitationsList(s.citations);
+      if (stepCitations.length > 0) {
+        item.citations = stepCitations;
+      } else if (idx === rawSteps.length - 1 && safeCitations.length > 0) {
+        item.citations = safeCitations;
+      }
+      return item;
+    });
+  }
+  if (msg.mediaType && msg.mediaType !== 'none') {
+    docData.mediaType = msg.mediaType;
+  }
+  if (msg.mediaBadge) {
+    docData.mediaBadge = clampString(msg.mediaBadge, 100);
+  }
+  if (safeMediaPayload) {
+    docData.mediaPayload = safeMediaPayload;
+  }
+  if (msg.attachmentsMeta && msg.attachmentsMeta.length > 0) {
+    docData.attachmentsMeta = msg.attachmentsMeta.slice(0, 10).map((s) => clampString(s, 160));
+  }
+  if (msg.pdfRequested) {
+    docData.pdfRequested = true;
+  }
+  if (msg.usedMemories && msg.usedMemories.length > 0) {
+    docData.memoriesUsed = msg.usedMemories.slice(0, 12).map((s) => clampString(s, 240));
+  }
+
+  try {
+    await setDoc(doc(db, 'threads', msg.threadId, 'messages', msg.id), docData);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export function subscribeCustomRoles(
+  uid: string,
+  onUpdate: (roles: RoleItem[]) => void,
+): () => void {
+  const path = 'customRoles';
+  const q = query(collection(db, path), where('ownerId', '==', uid));
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const list: RoleItem[] = snapshot.docs.map((d) => {
+        const data = d.data();
+        return {
+          id: d.id,
+          name: String(data.name || 'Custom Role'),
+          description: String(data.description || ''),
+          systemRules: String(data.systemRules || ''),
+          isBuiltIn: false,
+          createdAt: toEpochMs(data.createdAt),
+          updatedAt: toEpochMs(data.updatedAt),
+        };
+      });
+      list.sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
+      onUpdate(list);
+    },
+    (error) => {
+      handleFirestoreError(error, OperationType.LIST, path);
+    },
+  );
+}
+
+export async function saveCloudCustomRole(
+  uid: string,
+  role: { id?: string; name: string; description: string; systemRules: string },
+): Promise<string> {
+  const isEdit = Boolean(role.id);
+  const id = role.id || generateSafeId('role');
+  const path = `customRoles/${id}`;
+
+  try {
+    if (isEdit) {
+      await updateDoc(doc(db, 'customRoles', id), {
+        name: clampString(role.name.trim(), 80),
+        description: clampString(role.description.trim(), 240),
+        systemRules: clampString(role.systemRules.trim(), 8000),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(doc(db, 'customRoles', id), {
+        ownerId: uid,
+        name: clampString(role.name.trim(), 80),
+        description: clampString(role.description.trim(), 240),
+        systemRules: clampString(role.systemRules.trim(), 8000),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    return id;
+  } catch (error) {
+    handleFirestoreError(error, isEdit ? OperationType.UPDATE : OperationType.CREATE, path);
+  }
+}
+
+export async function deleteCloudCustomRole(roleId: string): Promise<void> {
+  const path = `customRoles/${roleId}`;
+  try {
+    await deleteDoc(doc(db, 'customRoles', roleId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export function subscribeSavedSkills(
+  uid: string,
+  onUpdate: (skills: SkillItem[]) => void,
+): () => void {
+  const path = 'savedSkills';
+  const q = query(collection(db, path), where('ownerId', '==', uid));
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const list: SkillItem[] = snapshot.docs.map((d) => {
+        const data = d.data();
+        return {
+          id: d.id,
+          name: String(data.name || 'GitHub Skill'),
+          sourceUrl: String(data.sourceUrl || ''),
+          content: String(data.content || ''),
+          enabled: Boolean(data.enabled),
+          isBuiltIn: false,
+          createdAt: toEpochMs(data.createdAt),
+          updatedAt: toEpochMs(data.updatedAt),
+        };
+      });
+      list.sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
+      onUpdate(list);
+    },
+    (error) => {
+      handleFirestoreError(error, OperationType.LIST, path);
+    },
+  );
+}
+
+export async function createCloudSkill(
+  uid: string,
+  skill: { name: string; sourceUrl: string; content: string; enabled: boolean },
+): Promise<string> {
+  const id = generateSafeId('skill');
+  const path = `savedSkills/${id}`;
+  try {
+    await setDoc(doc(db, 'savedSkills', id), {
+      ownerId: uid,
+      name: clampString(skill.name.trim(), 100),
+      sourceUrl: clampString(skill.sourceUrl.trim(), 500),
+      content: clampString(skill.content.trim(), 24_000),
+      enabled: Boolean(skill.enabled),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    return id;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function toggleCloudSkill(skillId: string, enabled: boolean): Promise<void> {
+  const path = `savedSkills/${skillId}`;
+  try {
+    await updateDoc(doc(db, 'savedSkills', skillId), {
+      enabled,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function deleteCloudSkill(skillId: string): Promise<void> {
+  const path = `savedSkills/${skillId}`;
+  try {
+    await deleteDoc(doc(db, 'savedSkills', skillId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+// --- Public Links Manager (/publicShares/{shareId}) ---
+export function subscribeUserPublicShares(
+  uid: string,
+  onUpdate: (shares: PublicShareSnapshot[]) => void,
+): () => void {
+  const path = 'publicShares';
+  const q = query(collection(db, path), where('ownerId', '==', uid));
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const list: PublicShareSnapshot[] = snapshot.docs.map((d) => {
+        const data = d.data();
+        const messages = Array.isArray(data.messages) ? (data.messages as PublicShareMessage[]) : [];
+        const topLevelExpiry = data.expiresAt ? toEpochMs(data.expiresAt) : undefined;
+        const rawExpiry = topLevelExpiry || messages[0]?.shareExpiresAt;
+        return {
+          id: d.id,
+          ownerId: String(data.ownerId || uid),
+          threadId: String(data.threadId || d.id),
+          title: String(data.title || 'Shared Conversation'),
+          authorName: String(data.authorName || 'Ultron User'),
+          messages,
+          active: Boolean(data.active),
+          expiresAt: typeof rawExpiry === 'number' && rawExpiry > 0 ? rawExpiry : undefined,
+          createdAt: toEpochMs(data.createdAt),
+          updatedAt: toEpochMs(data.updatedAt),
+        };
+      });
+      list.sort((a, b) => b.updatedAt - a.updatedAt);
+      onUpdate(list);
+    },
+    (error) => {
+      handleFirestoreError(error, OperationType.LIST, path);
+    },
+  );
+}
+
+export async function upsertCloudPublicShare(params: {
+  uid: string;
+  threadId: string;
+  title: string;
+  authorName: string;
+  messages: ChatMessage[];
+  active?: boolean;
+  expiresAt?: number;
+}): Promise<void> {
+  const path = `publicShares/${params.threadId}`;
+  const ref = doc(db, 'publicShares', params.threadId);
+  const sanitizedMessages: PublicShareMessage[] = params.messages.slice(-60).map((m, idx) => {
+    const base: PublicShareMessage = {
+      sender: m.sender,
+      content: clampString(m.content, 12_000),
+      mode: m.mode,
+      thinkingLabel: m.thinkingLabel ? clampString(m.thinkingLabel, 120) : undefined,
+      thinkingSteps: m.thinkingSteps?.slice(0, 8).map((s) => ({
+        turnId: s.turnId ? clampString(s.turnId, 48) : undefined,
+        id: s.id,
+        role: clampString(s.role, 80),
+        model: clampString(s.model, 120),
+        summary: clampString(s.summary, 600),
+        round: s.round,
+        replyTo: s.replyTo ? clampString(s.replyTo, 64) : undefined,
+        fallbackUsed: Boolean(s.fallbackUsed),
+      })),
+      createdAt: m.createdAt,
+    };
+    if (idx === 0 && typeof params.expiresAt === 'number' && params.expiresAt > 0) {
+      base.shareExpiresAt = params.expiresAt;
+    }
+    return base;
+  });
+
+  const expiresAtValue =
+    typeof params.expiresAt === 'number' && params.expiresAt > 0
+      ? Timestamp.fromMillis(params.expiresAt)
+      : null;
+
+  try {
+    const snap = await getDoc(ref);
+    if (snap.exists()) {
+      await updateDoc(ref, {
+        title: clampString(params.title || 'Shared Conversation', 160),
+        authorName: clampString(params.authorName || 'Ultron User', 80),
+        messages: sanitizedMessages,
+        active: params.active ?? true,
+        expiresAt: expiresAtValue,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(ref, {
+        ownerId: params.uid,
+        threadId: params.threadId,
+        title: clampString(params.title || 'Shared Conversation', 160),
+        authorName: clampString(params.authorName || 'Ultron User', 80),
+        messages: sanitizedMessages,
+        active: params.active ?? true,
+        expiresAt: expiresAtValue,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function toggleCloudPublicShare(shareId: string, active: boolean): Promise<void> {
+  const path = `publicShares/${shareId}`;
+  try {
+    await updateDoc(doc(db, 'publicShares', shareId), {
+      active,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function deleteCloudPublicShare(shareId: string): Promise<void> {
+  const path = `publicShares/${shareId}`;
+  try {
+    await deleteDoc(doc(db, 'publicShares', shareId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function fetchPublicShareSnapshot(
+  shareId: string,
+): Promise<PublicShareSnapshot | null> {
+  const now = Date.now();
+  // Check Cloud Firestore first
+  try {
+    const snap = await getDoc(doc(db, 'publicShares', shareId));
+    if (snap.exists()) {
+      const data = snap.data();
+      if (data.active) {
+        const messages = Array.isArray(data.messages) ? (data.messages as PublicShareMessage[]) : [];
+        const topLevelExpiry = data.expiresAt ? toEpochMs(data.expiresAt) : undefined;
+        const rawExpiry = topLevelExpiry || messages[0]?.shareExpiresAt;
+        const expiresAt = typeof rawExpiry === 'number' && rawExpiry > 0 ? rawExpiry : undefined;
+        if (expiresAt && expiresAt < now) {
+          return null;
+        }
+        return {
+          id: snap.id,
+          ownerId: String(data.ownerId || ''),
+          threadId: String(data.threadId || snap.id),
+          title: String(data.title || 'Shared Conversation'),
+          authorName: String(data.authorName || 'Ultron User'),
+          messages,
+          active: true,
+          expiresAt,
+          createdAt: toEpochMs(data.createdAt),
+          updatedAt: toEpochMs(data.updatedAt),
+        };
+      }
+    }
+  } catch {
+    // Fall back to local guest shares if unauthenticated/local share
+  }
+
+  const localShares = loadGuestShares();
+  const found = localShares.find((s) => s.threadId === shareId && s.active);
+  if (!found) return null;
+  if (found.expiresAt && found.expiresAt < now) return null;
+  return found;
+}

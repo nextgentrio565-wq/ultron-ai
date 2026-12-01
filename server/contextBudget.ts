@@ -1,0 +1,552 @@
+export interface GroundedCitation {
+  title: string;
+  uri: string;
+  domain: string;
+}
+
+export interface MemorySelectionResult {
+  deduplicatedMemories: string[];
+  formattedLines: string[];
+  usedMemories: string[];
+  estimatedTokens: number;
+}
+
+export interface SkillExcerptItem {
+  name: string;
+  excerpt: string;
+  estimatedTokens: number;
+  truncated: boolean;
+}
+
+export interface ContextBudgetReport {
+  memoriesTotal: number;
+  memoriesSelected: number;
+  skillsTotal: number;
+  skillsSelected: number;
+  historyTurnsIncluded: number;
+  estimatedContextTokens: number;
+}
+
+const PIN_PREFIX = '[PINNED] ';
+const MAX_STORED_MEMORIES = 40;
+const MAX_SELECTED_MEMORIES = 12;
+const MEMORY_TOKEN_BUDGET = 600;
+const SKILLS_TOKEN_BUDGET = 2200;
+const HISTORY_TOKEN_BUDGET = 3500;
+const ATTACHMENTS_TOKEN_BUDGET = 5500;
+
+const STOP_WORDS = new Set([
+  'the', 'and', 'for', 'with', 'that', 'this', 'from', 'have', 'what', 'when',
+  'where', 'which', 'about', 'into', 'your', 'just', 'make', 'like', 'more',
+  'some', 'them', 'then', 'than', 'also', 'please', 'help', 'could', 'would',
+  'should', 'there', 'their', 'these', 'those', 'being', 'been', 'will', 'does',
+]);
+
+export function estimateTokens(text: string): number {
+  if (!text) return 0;
+  return Math.ceil(text.length / 4);
+}
+
+export function stripPinPrefix(memory: string): string {
+  return memory.startsWith(PIN_PREFIX) ? memory.slice(PIN_PREFIX.length).trim() : memory.trim();
+}
+
+function normalizeForDedup(text: string): string {
+  return stripPinPrefix(text)
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function tokenize(text: string): Set<string> {
+  return new Set(
+    text
+      .toLowerCase()
+      .replace(/[^a-z0-9\s]/g, ' ')
+      .split(/\s+/)
+      .filter((t) => (t.length >= 3 || /\d/.test(t)) && !STOP_WORDS.has(t)),
+  );
+}
+
+function extractNumbersKey(text: string): string {
+  return (text.match(/\d+/g) || []).join(',');
+}
+
+function jaccardSimilarity(a: Set<string>, b: Set<string>): number {
+  if (a.size === 0 || b.size === 0) return 0;
+  let intersection = 0;
+  for (const item of a) {
+    if (b.has(item)) intersection += 1;
+  }
+  const union = a.size + b.size - intersection;
+  return union > 0 ? intersection / union : 0;
+}
+
+/**
+ * Deduplicates and consolidates stored memories while preserving [PINNED] priority
+ * and strictly enforcing the 40-item Firestore limit.
+ */
+export function deduplicateMemories(memories: string[] | undefined, maxItems = MAX_STORED_MEMORIES): string[] {
+  if (!memories || memories.length === 0) return [];
+
+  const consolidated: { raw: string; pinned: boolean; norm: string; tokens: Set<string> }[] = [];
+
+  for (const entry of memories) {
+    if (typeof entry !== 'string') continue;
+    const trimmed = entry.trim().slice(0, 240);
+    const body = stripPinPrefix(trimmed);
+    if (!body) continue;
+    const pinned = trimmed.startsWith(PIN_PREFIX);
+    const norm = normalizeForDedup(body);
+    if (!norm) continue;
+    const tokens = tokenize(body);
+    const numKey = extractNumbersKey(norm);
+
+    const existingIdx = consolidated.findIndex((item) => {
+      if (item.norm === norm) return true;
+      if (item.norm.length >= 16 && norm.length >= 16) {
+        if (item.norm.includes(norm) || norm.includes(item.norm)) return true;
+      }
+      if (numKey && extractNumbersKey(item.norm) && numKey !== extractNumbersKey(item.norm)) {
+        return false;
+      }
+      return jaccardSimilarity(item.tokens, tokens) >= 0.8;
+    });
+
+    if (existingIdx >= 0) {
+      const existing = consolidated[existingIdx];
+      const keepPinned = existing.pinned || pinned;
+      const bestBody = body.length > stripPinPrefix(existing.raw).length ? body : stripPinPrefix(existing.raw);
+      consolidated[existingIdx] = {
+        raw: keepPinned ? `${PIN_PREFIX}${bestBody}`.slice(0, 240) : bestBody.slice(0, 240),
+        pinned: keepPinned,
+        norm: normalizeForDedup(bestBody),
+        tokens: tokenize(bestBody),
+      };
+    } else {
+      consolidated.push({
+        raw: pinned ? `${PIN_PREFIX}${body}`.slice(0, 240) : body.slice(0, 240),
+        pinned,
+        norm,
+        tokens,
+      });
+    }
+  }
+
+  const pinnedList = consolidated.filter((m) => m.pinned).map((m) => m.raw);
+  const regularList = consolidated.filter((m) => !m.pinned).map((m) => m.raw);
+  return [...pinnedList, ...regularList].slice(0, maxItems);
+}
+
+/**
+ * Selects only the most relevant deduplicated memories within a clean token budget.
+ */
+export function selectRelevantMemoriesWithBudget(
+  memories: string[] | undefined,
+  prompt: string,
+  recentUserContext = '',
+  tokenBudget = MEMORY_TOKEN_BUDGET,
+): MemorySelectionResult {
+  const visibleOnly = Array.isArray(memories)
+    ? memories.filter((m) => typeof m === 'string' && !m.startsWith('[EVOLVE_V1] '))
+    : [];
+  const deduplicatedMemories = deduplicateMemories(visibleOnly, MAX_STORED_MEMORIES);
+  if (deduplicatedMemories.length === 0) {
+    return {
+      deduplicatedMemories: [],
+      formattedLines: [],
+      usedMemories: [],
+      estimatedTokens: 0,
+    };
+  }
+
+  const pinned = deduplicatedMemories.filter((m) => m.startsWith(PIN_PREFIX));
+  const unpinned = deduplicatedMemories.filter((m) => !m.startsWith(PIN_PREFIX));
+
+  const queryTokens = tokenize(`${prompt} ${recentUserContext}`);
+
+  const scoredUnpinned = unpinned.map((raw, idx) => {
+    const body = stripPinPrefix(raw);
+    const memTokens = tokenize(body);
+    let score = 0;
+    for (const token of queryTokens) {
+      if (memTokens.has(token)) {
+        score += 3;
+      } else if (body.toLowerCase().includes(token)) {
+        score += 1.5;
+      }
+    }
+    return { raw, score, idx };
+  });
+
+  // Sort by relevance score desc, then newest (lowest index in newest-first list)
+  scoredUnpinned.sort((a, b) => b.score - a.score || a.idx - b.idx);
+
+  const orderedCandidates: string[] = [
+    ...pinned.slice(0, 8),
+    ...scoredUnpinned.filter((x) => x.score > 0).map((x) => x.raw),
+    ...scoredUnpinned.filter((x) => x.score === 0).slice(0, 3).map((x) => x.raw),
+  ];
+
+  const selectedRaw: string[] = [];
+  let usedTokens = 0;
+
+  for (const item of orderedCandidates) {
+    if (selectedRaw.length >= MAX_SELECTED_MEMORIES) break;
+    const formatted = item.startsWith(PIN_PREFIX)
+      ? `  * [Pinned Priority] ${stripPinPrefix(item)}`
+      : `  * ${item}`;
+    const cost = estimateTokens(formatted) + 2;
+    if (selectedRaw.length > 0 && usedTokens + cost > tokenBudget) {
+      continue;
+    }
+    selectedRaw.push(item);
+    usedTokens += cost;
+  }
+
+  return {
+    deduplicatedMemories,
+    formattedLines: selectedRaw.map((m) =>
+      m.startsWith(PIN_PREFIX) ? `  * [Pinned Priority] ${stripPinPrefix(m)}` : `  * ${m}`,
+    ),
+    usedMemories: selectedRaw.map((m) => stripPinPrefix(m)),
+    estimatedTokens: usedTokens,
+  };
+}
+
+function escapeUntrustedSkillBody(raw: string): string {
+  return raw.replace(/<\/?untrusted_skill_reference[^>]*>/gi, '[stripped-tag]');
+}
+
+/**
+ * Extracts only the most prompt-relevant sections from enabled SavedSkills within a token budget.
+ */
+export function selectSkillExcerptsWithBudget(
+  skills: { name: string; content: string }[] | undefined,
+  prompt: string,
+  tokenBudget = SKILLS_TOKEN_BUDGET,
+): { items: SkillExcerptItem[]; totalTokens: number } {
+  if (!skills || skills.length === 0) {
+    return { items: [], totalTokens: 0 };
+  }
+
+  const queryTokens = tokenize(prompt);
+  const cappedSkills = skills
+    .filter((s) => typeof s?.name === 'string' && typeof s?.content === 'string' && s.content.trim())
+    .slice(0, 6);
+
+  if (cappedSkills.length === 0) {
+    return { items: [], totalTokens: 0 };
+  }
+
+  const perSkillBudget = Math.max(240, Math.floor(tokenBudget / cappedSkills.length));
+  const items: SkillExcerptItem[] = [];
+  let totalTokens = 0;
+
+  for (const skill of cappedSkills) {
+    if (totalTokens >= tokenBudget) break;
+    const remainingBudget = Math.min(perSkillBudget, tokenBudget - totalTokens);
+    const cleanBody = escapeUntrustedSkillBody(skill.content.trim());
+    const fullTokens = estimateTokens(cleanBody);
+
+    if (fullTokens <= remainingBudget) {
+      items.push({
+        name: skill.name.replace(/["<>]/g, '').slice(0, 80),
+        excerpt: cleanBody,
+        estimatedTokens: fullTokens,
+        truncated: false,
+      });
+      totalTokens += fullTokens;
+      continue;
+    }
+
+    // Split by markdown headings or blank lines and rank sections by prompt relevance
+    const blocks = cleanBody
+      .split(/\n(?=#{1,3}\s)|\n{2,}/)
+      .map((b) => b.trim())
+      .filter(Boolean);
+
+    const scoredBlocks = blocks.map((block, index) => {
+      const lower = block.toLowerCase();
+      let score = index === 0 ? 4 : 0; // Always bias toward opening overview/title
+      for (const token of queryTokens) {
+        if (lower.includes(token)) score += 2.5;
+      }
+      return { block, index, score };
+    });
+
+    scoredBlocks.sort((a, b) => b.score - a.score || a.index - b.index);
+
+    const chosen: { block: string; index: number }[] = [];
+    let skillTokens = 0;
+    for (const candidate of scoredBlocks) {
+      const cost = estimateTokens(candidate.block) + 4;
+      if (chosen.length === 0 && cost > remainingBudget) {
+        const sliced = candidate.block.slice(0, Math.max(160, remainingBudget * 4));
+        chosen.push({ block: `${sliced.trimEnd()}…`, index: candidate.index });
+        skillTokens += estimateTokens(sliced);
+        break;
+      }
+      if (skillTokens + cost > remainingBudget) continue;
+      chosen.push({ block: candidate.block, index: candidate.index });
+      skillTokens += cost;
+    }
+
+    // Preserve original reading order for the selected excerpts
+    chosen.sort((a, b) => a.index - b.index);
+    const excerpt = chosen.map((c) => c.block).join('\n\n');
+    const excerptTokens = estimateTokens(excerpt);
+
+    items.push({
+      name: skill.name.replace(/["<>]/g, '').slice(0, 80),
+      excerpt,
+      estimatedTokens: excerptTokens,
+      truncated: true,
+    });
+    totalTokens += excerptTokens;
+  }
+
+  return { items, totalTokens };
+}
+
+export function budgetConversationHistory<T extends { sender: 'user' | 'assistant'; content: string }>(
+  history: T[],
+  tokenBudget = HISTORY_TOKEN_BUDGET,
+): { items: T[]; totalTokens: number } {
+  if (!history || history.length === 0) {
+    return { items: [], totalTokens: 0 };
+  }
+
+  const selectedReversed: T[] = [];
+  let usedTokens = 0;
+
+  for (let i = history.length - 1; i >= 0 && selectedReversed.length < 12; i -= 1) {
+    const turn = history[i];
+    const trimmedContent = turn.content.trim().slice(0, 4000);
+    if (!trimmedContent) continue;
+    const cost = estimateTokens(trimmedContent) + 6;
+    if (selectedReversed.length > 0 && usedTokens + cost > tokenBudget) {
+      break;
+    }
+    selectedReversed.push({ ...turn, content: trimmedContent });
+    usedTokens += cost;
+  }
+
+  return {
+    items: selectedReversed.reverse(),
+    totalTokens: usedTokens,
+  };
+}
+
+export function budgetAttachments(
+  attachments: { name: string; content: string; type: 'file' | 'url' }[] | undefined,
+  tokenBudget = ATTACHMENTS_TOKEN_BUDGET,
+): { formattedPromptPrefix: string; totalTokens: number } {
+  if (!attachments || attachments.length === 0) {
+    return { formattedPromptPrefix: '', totalTokens: 0 };
+  }
+
+  const capped = attachments.slice(0, 8);
+  const perAttChars = Math.max(1200, Math.floor((tokenBudget * 4) / capped.length));
+  const blocks: string[] = [];
+  let totalTokens = 0;
+
+  for (const att of capped) {
+    const label = att.type === 'url' ? `Web Page Context (${att.name})` : `Attached File (${att.name})`;
+    const body = att.content.slice(0, perAttChars);
+    const block = `[${label}]\n${body}${att.content.length > perAttChars ? '\n…[truncated to fit context budget]' : ''}\n[/${label}]`;
+    const cost = estimateTokens(block);
+    if (blocks.length > 0 && totalTokens + cost > tokenBudget) break;
+    blocks.push(block);
+    totalTokens += cost;
+  }
+
+  return {
+    formattedPromptPrefix: blocks.join('\n\n'),
+    totalTokens,
+  };
+}
+
+/**
+ * Determines whether a prompt benefits from live Google Search web grounding.
+ */
+export function needsWebGrounding(prompt: string): boolean {
+  const trimmed = prompt.trim();
+  if (trimmed.length < 8) return false;
+  // Never force web search on pure interactive canvas / code generation requests unless explicitly asking for live facts
+  const explicitSearchAsk =
+    /\b(search the web|web search|look up|latest news|cite sources|with citations|verify online|fact[- ]?check)\b/i.test(
+      trimmed,
+    );
+  if (explicitSearchAsk) return true;
+
+  if (detectInteractiveCanvasRequest(trimmed)) {
+    return false;
+  }
+
+  return /\b(latest|today|yesterday|this week|this month|this year|currently|right now|recent|news|breaking|price of|stock price|market cap|weather|forecast|score|standings|election|president|prime minister|ceo of|release date|changelog|version of|update on|who won|what happened|2025|2026|2027|benchmark|vs\.?\s+latest|current state of)\b/i.test(
+    trimmed,
+  );
+}
+
+/**
+ * Validates and deduplicates Google Search grounding citations.
+ */
+export function extractSafeCitationsFromChunks(rawChunks: unknown): GroundedCitation[] {
+  if (!Array.isArray(rawChunks)) return [];
+  const seen = new Set<string>();
+  const citations: GroundedCitation[] = [];
+
+  for (const chunk of rawChunks) {
+    const web = (chunk as { web?: { uri?: unknown; title?: unknown } })?.web;
+    if (!web || typeof web.uri !== 'string') continue;
+    const rawUri = web.uri.trim();
+    if (!rawUri) continue;
+
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUri);
+    } catch {
+      continue;
+    }
+
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      continue;
+    }
+
+    const normalizedUri = parsed.toString();
+    if (seen.has(normalizedUri)) continue;
+    seen.add(normalizedUri);
+
+    const domain = parsed.hostname.replace(/^www\./i, '');
+    const title =
+      typeof web.title === 'string' && web.title.trim()
+        ? web.title.trim().slice(0, 140)
+        : domain;
+
+    citations.push({
+      title,
+      uri: normalizedUri,
+      domain,
+    });
+
+    if (citations.length >= 8) break;
+  }
+
+  return citations;
+}
+
+/**
+ * Detects prompts requesting an interactive diagram, simulation, visualizer, or playable HTML widget.
+ */
+export function detectInteractiveCanvasRequest(prompt: string): boolean {
+  const trimmed = prompt.trim();
+  if (trimmed.length < 8) return false;
+  return /\b(interactive\s+(?:diagram|simulation|visualizer|visualisation|visualization|chart|graph|demo|widget|canvas|app|tool|playground|calculator|timer|dashboard|animation|map|explorer|sandbox)|(?:physics|gravity|pendulum|wave|fluid|orbit|orbital|sorting|pathfinding|neural network|solar system|ecosystem|circuit|algorithm)\s+(?:simulation|visualizer|visualisation|visualization|demo|playground)|build\s+(?:a|an)\s+(?:sleek\s+|modern\s+)?interactive\b|live\s+canvas|html\s*\/\s*css\s*\/\s*js\s+(?:widget|app|demo|visualizer|simulation)|interactive\s+preview)\b/i.test(
+    trimmed,
+  );
+}
+
+const CANVAS_CSP_META =
+  '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'unsafe-inline\'; style-src \'unsafe-inline\'; img-src data: blob:; font-src data:; connect-src \'none\';">';
+
+/**
+ * Hardens generated HTML for safe null-origin sandboxed iframe rendering (zero external network access).
+ */
+export function buildSafeCanvasDocument(rawHtml: string): string {
+  const trimmed = rawHtml.trim().slice(0, 410_000);
+  // Strip any base tags or meta refresh redirects that could hijack relative navigation
+  const cleaned = trimmed
+    .replace(/<base\b[^>]*>/gi, '')
+    .replace(/<meta[^>]+http-equiv\s*=\s*["']?refresh["']?[^>]*>/gi, '')
+    .replace(/<meta[^>]+http-equiv\s*=\s*["']?content-security-policy["']?[^>]*>/gi, '');
+
+  const hasHtmlShell = /<html[\s>]/i.test(cleaned) || /<!doctype\s+html/i.test(cleaned);
+  if (hasHtmlShell) {
+    if (/<head[\s>]/i.test(cleaned)) {
+      return cleaned.replace(/<head([^>]*)>/i, `<head$1>\n  ${CANVAS_CSP_META}`);
+    }
+    return cleaned.replace(/<html([^>]*)>/i, `<html$1><head><meta charset="utf-8">${CANVAS_CSP_META}</head>`);
+  }
+
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  ${CANVAS_CSP_META}
+  <style>
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      min-height: 100vh;
+      background: #090B10;
+      color: #F2F5FA;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+  </style>
+</head>
+<body>
+${cleaned}
+</body>
+</html>`;
+}
+
+/**
+ * Extracts a self-contained HTML interactive canvas payload from a model response when appropriate.
+ */
+export function extractInteractiveCanvasPayload(
+  responseText: string,
+  userPrompt: string,
+): { mediaType: 'canvas'; mediaPayload: string; mediaBadge: string } | null {
+  const htmlFenceRegex = /```(?:html|htm)\s*([\s\S]*?)```/gi;
+  let bestCandidate = '';
+  let match: RegExpExecArray | null;
+
+  while ((match = htmlFenceRegex.exec(responseText)) !== null) {
+    const candidate = (match[1] || '').trim();
+    if (candidate.length > bestCandidate.length) {
+      bestCandidate = candidate;
+    }
+  }
+
+  if (!bestCandidate) {
+    const rawHtmlMatch = responseText.match(/<!doctype\s+html[\s\S]*?<\/html>/i);
+    if (rawHtmlMatch && rawHtmlMatch[0]) {
+      bestCandidate = rawHtmlMatch[0].trim();
+    }
+  }
+
+  if (!bestCandidate || bestCandidate.length < 140) {
+    return null;
+  }
+
+  const isRequestedCanvas = detectInteractiveCanvasRequest(userPrompt);
+  const hasInteractiveMarkup =
+    /<(canvas|svg|script|button|input|select|style)\b/i.test(bestCandidate) &&
+    (/<script\b/i.test(bestCandidate) || /<canvas\b/i.test(bestCandidate) || /<svg\b/i.test(bestCandidate));
+
+  if (!isRequestedCanvas && !hasInteractiveMarkup) {
+    return null;
+  }
+
+  const safeDoc = buildSafeCanvasDocument(bestCandidate);
+  if (safeDoc.length > 418_000) {
+    return null;
+  }
+
+  const badge = /simulat|physics|orbit|pendulum|wave|particle/i.test(userPrompt)
+    ? 'Interactive Simulation Canvas'
+    : /diagram|flow|architecture|graph|chart|visual/i.test(userPrompt)
+      ? 'Interactive Visualizer Canvas'
+      : 'Interactive Live Canvas';
+
+  return {
+    mediaType: 'canvas',
+    mediaPayload: safeDoc,
+    mediaBadge: badge,
+  };
+}

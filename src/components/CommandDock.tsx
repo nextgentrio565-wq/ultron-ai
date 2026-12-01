@@ -1,0 +1,1980 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  AnimatePresence,
+  motion,
+  useReducedMotion,
+} from 'motion/react';
+import {
+  ArrowUp,
+  AudioWaveform,
+  BookOpen,
+  Camera,
+  Feather,
+  FileCode2,
+  FileUp,
+  Film,
+  Globe,
+  Image as ImageIcon,
+  Keyboard,
+  Loader2,
+  Mic,
+  Plus,
+  Radio,
+  Scale,
+  SlidersHorizontal,
+  SpellCheck,
+  Square,
+  Undo2,
+  Volume2,
+  VolumeX,
+  Wand2,
+  X,
+  Zap,
+} from 'lucide-react';
+import {
+  AttachmentItem,
+  AutoVoiceMode,
+  ChatMode,
+  DrawerType,
+  ImageAspectRatio,
+  ImageStylePreset,
+  OutputType,
+  VideoAspectRatio,
+  VideoMotionPreset,
+} from '../types/ultron';
+import { sanitizeSpokenTranscript } from '../lib/voiceEngine';
+import { cycleTonePresetId, detectTonePresetId, getTonePreset } from '../lib/cleanText';
+import { MediaStudioBar } from './MediaStudioBar';
+import {
+  EASE_OUT_EXPO,
+  EASE_PANEL,
+  POPOVER_VARIANTS,
+  TAB_SPRING,
+  TACTILE_HOVER,
+  TACTILE_TAP,
+  TACTILE_TRANSITION,
+} from '../lib/motionPresets';
+
+interface CommandDockProps {
+  input: string;
+  onInputChange: (val: string) => void;
+  mode: ChatMode;
+  onModeChange: (mode: ChatMode) => void;
+  outputType: OutputType;
+  onOutputTypeChange: (type: OutputType) => void;
+  preferSvgDiagram?: boolean;
+  onTogglePreferSvgDiagram?: (val: boolean) => void;
+  imageStyle: ImageStylePreset;
+  onImageStyleChange: (style: ImageStylePreset) => void;
+  imageAspectRatio: ImageAspectRatio;
+  onImageAspectRatioChange: (ratio: ImageAspectRatio) => void;
+  videoMotion: VideoMotionPreset;
+  onVideoMotionChange: (motionPreset: VideoMotionPreset) => void;
+  videoAspectRatio: VideoAspectRatio;
+  onVideoAspectRatioChange: (ratio: VideoAspectRatio) => void;
+  autoEnhancePrompt: boolean;
+  onToggleAutoEnhancePrompt: (val: boolean) => void;
+  activeRoleName: string;
+  enabledSkillsCount: number;
+  attachments: AttachmentItem[];
+  onAddAttachment?: (item: AttachmentItem) => void;
+  onRemoveAttachment: (id: string) => void;
+  onOpenDrawer: (drawer: Exclude<DrawerType, null>) => void;
+  onOpenStudyPack?: () => void;
+  isGenerating: boolean;
+  onSend: () => void;
+  onStop: () => void;
+  autoVoiceMode: AutoVoiceMode;
+  onChangeAutoVoiceMode: (mode: AutoVoiceMode) => void;
+  preferredTone?: string;
+  onChangePreferredTone?: (tone: string) => void;
+  isSpeaking: boolean;
+  onStopSpeaking: () => void;
+  onOpenLiveVoiceOrb: () => void;
+  isKeyboardOpen?: boolean;
+  hasActiveChat?: boolean;
+  onComposerFocusChange?: (focused: boolean) => void;
+  onPolishPrompt?: () => Promise<void> | void;
+  isPolishingPrompt?: boolean;
+  canUndoPolish?: boolean;
+  onUndoPolish?: () => void;
+  polishPulseSeq?: number;
+  autoFixOnSend?: boolean;
+  onToggleAutoFixOnSend?: (val: boolean) => void;
+  focusComposerSeq?: number;
+  isAutoFixingBeforeSend?: boolean;
+}
+
+interface SpeechRecognitionEventLike {
+  results: {
+    [index: number]: {
+      [index: number]: { transcript: string };
+      isFinal: boolean;
+    };
+    length: number;
+  };
+}
+
+interface SpeechRecognitionLike {
+  continuous: boolean;
+  interimResults: boolean;
+  lang: string;
+  onstart?: (() => void) | null;
+  onaudiostart?: (() => void) | null;
+  onresult: ((event: SpeechRecognitionEventLike) => void) | null;
+  onerror: ((event: { error?: string }) => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+  abort?: () => void;
+}
+
+type DockModeId = 'normal' | 'debate' | 'image' | 'video';
+
+const DOCK_MODES: {
+  id: DockModeId;
+  label: string;
+  tint: string;
+  icon: React.ReactNode;
+}[] = [
+  { id: 'normal', label: 'Normal', tint: 'var(--accent-primary)', icon: <Zap className="w-3.5 h-3.5" /> },
+  { id: 'debate', label: 'Debate', tint: '#A855F7', icon: <Scale className="w-3.5 h-3.5" /> },
+  { id: 'image', label: 'Image', tint: '#10B981', icon: <ImageIcon className="w-3.5 h-3.5" /> },
+  { id: 'video', label: 'Video', tint: '#F59E0B', icon: <Film className="w-3.5 h-3.5" /> },
+];
+
+function pickSupportedAudioMimeType(): string | undefined {
+  if (typeof MediaRecorder === 'undefined' || typeof MediaRecorder.isTypeSupported !== 'function') {
+    return undefined;
+  }
+  const candidates = [
+    'audio/webm;codecs=opus',
+    'audio/webm',
+    'audio/mp4',
+    'audio/ogg;codecs=opus',
+  ];
+  return candidates.find((type) => MediaRecorder.isTypeSupported(type));
+}
+
+const VOICE_ERROR_MESSAGES: Record<string, string> = {
+  'no-speech': 'No speech detected yet — try speaking closer or use Record & Transcribe.',
+  'audio-capture': 'Microphone hardware unavailable — check your system audio input.',
+  'not-allowed': 'Microphone permission denied — allow mic access in browser settings.',
+  network: 'Browser speech service unavailable — switching to Record & Transcribe backup.',
+};
+
+interface AnimatedMicButtonProps {
+  isMicActive: boolean;
+  isRecordingBackup: boolean;
+  isListening: boolean;
+  isStartingMic: boolean;
+  isTranscribingBackup: boolean;
+  accentColor: string;
+  prefersReducedMotion: boolean;
+  onClick: () => void;
+}
+
+const AnimatedMicButton: React.FC<AnimatedMicButtonProps> = ({
+  isMicActive,
+  isRecordingBackup,
+  isListening,
+  isStartingMic,
+  isTranscribingBackup,
+  accentColor,
+  prefersReducedMotion,
+  onClick,
+}) => {
+  const showWave = isMicActive && !isTranscribingBackup;
+
+  return (
+    <motion.button
+      type="button"
+      onClick={onClick}
+      disabled={isTranscribingBackup}
+      aria-pressed={isMicActive}
+      data-recording={isMicActive ? 'true' : 'false'}
+      whileHover={isTranscribingBackup || prefersReducedMotion ? undefined : TACTILE_HOVER}
+      whileTap={isTranscribingBackup || prefersReducedMotion ? undefined : TACTILE_TAP}
+      transition={TACTILE_TRANSITION}
+      title={
+        isRecordingBackup
+          ? 'Recording audio — click to stop & transcribe'
+          : isListening || isStartingMic
+            ? 'Mic is on — click to stop voice dictation'
+            : 'Voice dictation'
+      }
+      aria-label={isMicActive ? 'Stop voice dictation' : 'Start voice dictation'}
+      className="relative w-9 h-9 rounded-full flex items-center justify-center border transition-colors shrink-0 cursor-pointer disabled:cursor-wait"
+      style={{
+        backgroundColor: showWave ? accentColor : 'transparent',
+        borderColor: showWave ? accentColor : 'var(--border-subtle)',
+        color: showWave ? '#FFFFFF' : 'var(--text-secondary)',
+        boxShadow: showWave ? `0 0 20px -2px ${accentColor}` : 'none',
+        willChange: 'transform',
+      }}
+    >
+      {/* Subtle pulsing theme ring when voice dictation is active */}
+      <AnimatePresence>
+        {showWave && !prefersReducedMotion && (
+          <>
+            <motion.span
+              key="mic-ring-outer"
+              aria-hidden="true"
+              initial={{ opacity: 0, scale: 0.92 }}
+              animate={{ opacity: [0.65, 0], scale: [1, 1.56] }}
+              exit={{ opacity: 0, scale: 1.12 }}
+              transition={{ duration: 1.45, repeat: Infinity, ease: 'easeOut' }}
+              className="pointer-events-none absolute -inset-0.5 rounded-full border-[1.5px]"
+              style={{ borderColor: accentColor, willChange: 'transform, opacity' }}
+            />
+            <motion.span
+              key="mic-ring-inner"
+              aria-hidden="true"
+              initial={{ opacity: 0, scale: 0.94 }}
+              animate={{ opacity: [0.48, 0], scale: [1, 1.34] }}
+              exit={{ opacity: 0, scale: 1.08 }}
+              transition={{ duration: 1.45, delay: 0.65, repeat: Infinity, ease: 'easeOut' }}
+              className="pointer-events-none absolute -inset-0.5 rounded-full border"
+              style={{ borderColor: accentColor, willChange: 'transform, opacity' }}
+            />
+          </>
+        )}
+      </AnimatePresence>
+
+      {/* Smooth morph: Idle Mic -> Live Multi-Bar Equalizer -> Transcribing Spinner */}
+      <span className="relative z-10 flex items-center justify-center">
+        <AnimatePresence mode="wait" initial={false}>
+          {isTranscribingBackup ? (
+            <motion.span
+              key="mic-spin"
+              initial={{ opacity: 0, scale: 0.8 }}
+              animate={{ opacity: 1, scale: 1 }}
+              exit={{ opacity: 0, scale: 0.8 }}
+              transition={{ duration: 0.14 }}
+              className="flex items-center justify-center"
+            >
+              <Loader2 className="w-4 h-4 animate-spin" />
+            </motion.span>
+          ) : showWave ? (
+            <motion.span
+              key="mic-eq"
+              initial={{ opacity: 0, scale: 0.82 }}
+              animate={{ opacity: 1, scale: 1 }}
+              exit={{ opacity: 0, scale: 0.82 }}
+              transition={{ duration: 0.16, ease: EASE_OUT_EXPO }}
+              className="flex items-center justify-center gap-[2.5px] h-4"
+              aria-hidden="true"
+            >
+              {[
+                { peaks: [0.32, 0.95, 0.45, 0.8, 0.32], duration: 0.68, delay: 0 },
+                { peaks: [0.48, 1, 0.35, 0.9, 0.48], duration: 0.62, delay: 0.11 },
+                { peaks: [0.28, 0.88, 0.6, 1, 0.28], duration: 0.72, delay: 0.21 },
+                { peaks: [0.42, 0.82, 0.32, 0.74, 0.42], duration: 0.65, delay: 0.3 },
+              ].map((bar, idx) => (
+                <motion.span
+                  key={idx}
+                  className="w-[2.5px] h-3.5 rounded-full bg-white origin-center"
+                  animate={
+                    prefersReducedMotion
+                      ? { scaleY: idx === 1 || idx === 2 ? 0.86 : 0.52 }
+                      : { scaleY: bar.peaks }
+                  }
+                  transition={
+                    prefersReducedMotion
+                      ? { duration: 0.1 }
+                      : {
+                          duration: bar.duration,
+                          delay: bar.delay,
+                          repeat: Infinity,
+                          ease: 'easeInOut',
+                        }
+                  }
+                  style={{ willChange: 'transform' }}
+                />
+              ))}
+            </motion.span>
+          ) : (
+            <motion.span
+              key="mic-idle"
+              initial={{ opacity: 0, scale: 0.85 }}
+              animate={{ opacity: 1, scale: 1 }}
+              exit={{ opacity: 0, scale: 0.85 }}
+              transition={{ duration: 0.14 }}
+              className="flex items-center justify-center"
+            >
+              <Mic className="w-4 h-4" />
+            </motion.span>
+          )}
+        </AnimatePresence>
+      </span>
+    </motion.button>
+  );
+};
+
+interface LaunchSendButtonProps {
+  isGenerating: boolean;
+  canSend: boolean;
+  isPaidMediaPaused: boolean;
+  accentColor: string;
+  accentGlow: string;
+  prefersReducedMotion: boolean;
+  launchSeq: number;
+  onSend: () => void;
+  onStop: () => void;
+}
+
+const LaunchSendButton: React.FC<LaunchSendButtonProps> = ({
+  isGenerating,
+  canSend,
+  isPaidMediaPaused,
+  accentColor,
+  accentGlow,
+  prefersReducedMotion,
+  launchSeq,
+  onSend,
+  onStop,
+}) => {
+  const isInteractive = isGenerating || canSend;
+
+  const handleClick = () => {
+    if (isGenerating) {
+      onStop();
+    } else if (canSend) {
+      onSend();
+    }
+  };
+
+  return (
+    <motion.button
+      type="button"
+      onClick={handleClick}
+      disabled={!isGenerating && !canSend}
+      whileHover={isInteractive && !prefersReducedMotion ? { y: -1, scale: 1.02 } : undefined}
+      whileTap={isInteractive && !prefersReducedMotion ? TACTILE_TAP : undefined}
+      transition={TACTILE_TRANSITION}
+      title={
+        isGenerating
+          ? 'Stop generation'
+          : isPaidMediaPaused
+            ? 'Coming soon in the next version'
+            : 'Send message (Enter)'
+      }
+      aria-label={
+        isGenerating
+          ? 'Stop generation'
+          : isPaidMediaPaused
+            ? 'Coming soon in the next version'
+            : 'Send message'
+      }
+      className="relative w-9 h-9 rounded-full flex items-center justify-center shrink-0 border transition-[background-color,border-color,color,opacity] duration-200 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed overflow-visible"
+      style={{
+        backgroundColor: isGenerating
+          ? 'var(--bg-elevated)'
+          : canSend
+            ? 'var(--cta-bg)'
+            : 'var(--bg-elevated)',
+        borderColor: isGenerating
+          ? accentColor
+          : canSend
+            ? 'transparent'
+            : 'var(--border-subtle)',
+        color: isGenerating
+          ? accentColor
+          : canSend
+            ? 'var(--cta-text)'
+            : 'var(--text-muted)',
+        boxShadow: isGenerating
+          ? `0 0 18px -2px ${accentGlow}`
+          : canSend
+            ? `0 4px 20px -2px ${accentGlow}`
+            : 'none',
+        willChange: 'transform',
+      }}
+    >
+      {/* Crisp launch ring pulse emitted on send */}
+      <AnimatePresence>
+        {launchSeq > 0 && !prefersReducedMotion && (
+          <motion.span
+            key={`launch-pulse-${launchSeq}`}
+            aria-hidden="true"
+            initial={{ opacity: 0.72, scale: 0.88 }}
+            animate={{ opacity: 0, scale: 1.72 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.44, ease: EASE_OUT_EXPO }}
+            className="pointer-events-none absolute inset-0 rounded-full border-[1.5px]"
+            style={{ borderColor: accentColor, willChange: 'transform, opacity' }}
+          />
+        )}
+      </AnimatePresence>
+
+      {/* Soft pulsing ring while AI is streaming */}
+      <AnimatePresence>
+        {isGenerating && !prefersReducedMotion && (
+          <motion.span
+            key="stop-pulse-ring"
+            aria-hidden="true"
+            initial={{ opacity: 0, scale: 0.94 }}
+            animate={{ opacity: [0.6, 0], scale: [1, 1.44] }}
+            exit={{ opacity: 0, scale: 1.1 }}
+            transition={{ duration: 1.35, repeat: Infinity, ease: 'easeOut' }}
+            className="pointer-events-none absolute -inset-0.5 rounded-full border-[1.5px]"
+            style={{ borderColor: accentColor, willChange: 'transform, opacity' }}
+          />
+        )}
+      </AnimatePresence>
+
+      <span className="relative z-10 flex items-center justify-center overflow-hidden w-5 h-5">
+        <AnimatePresence mode="wait" initial={false}>
+          {isGenerating ? (
+            <motion.span
+              key="stop-icon"
+              initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.65, rotate: -35 }}
+              animate={{ opacity: 1, scale: 1, rotate: 0 }}
+              exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.65, rotate: 35 }}
+              transition={
+                prefersReducedMotion
+                  ? { duration: 0.12 }
+                  : { type: 'spring', stiffness: 420, damping: 28 }
+              }
+              className="flex items-center justify-center"
+            >
+              <Square className="w-3.5 h-3.5 fill-current" />
+            </motion.span>
+          ) : (
+            <motion.span
+              key={canSend ? `send-ready-${launchSeq}` : 'send-muted'}
+              initial={
+                prefersReducedMotion
+                  ? { opacity: 0 }
+                  : launchSeq > 0
+                    ? { opacity: 0, y: 12, scale: 0.72 }
+                    : { opacity: 0.65, scale: 0.9 }
+              }
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={
+                prefersReducedMotion
+                  ? { opacity: 0 }
+                  : { opacity: 0, y: -12, scale: 0.76 }
+              }
+              transition={{ duration: 0.18, ease: EASE_OUT_EXPO }}
+              className="flex items-center justify-center"
+            >
+              <ArrowUp className="w-4 h-4 stroke-[2.4]" />
+            </motion.span>
+          )}
+        </AnimatePresence>
+      </span>
+    </motion.button>
+  );
+};
+
+export const CommandDock: React.FC<CommandDockProps> = ({
+  input,
+  onInputChange,
+  mode,
+  onModeChange,
+  outputType,
+  onOutputTypeChange,
+  preferSvgDiagram = false,
+  onTogglePreferSvgDiagram,
+  imageStyle,
+  onImageStyleChange,
+  imageAspectRatio,
+  onImageAspectRatioChange,
+  videoMotion,
+  onVideoMotionChange,
+  videoAspectRatio,
+  onVideoAspectRatioChange,
+  autoEnhancePrompt,
+  onToggleAutoEnhancePrompt,
+  activeRoleName,
+  enabledSkillsCount,
+  attachments,
+  onAddAttachment,
+  onRemoveAttachment,
+  onOpenDrawer,
+  onOpenStudyPack,
+  isGenerating,
+  onSend,
+  onStop,
+  autoVoiceMode,
+  onChangeAutoVoiceMode,
+  preferredTone = 'Natural & Human',
+  onChangePreferredTone,
+  isSpeaking,
+  onStopSpeaking,
+  onOpenLiveVoiceOrb,
+  isKeyboardOpen = false,
+  onComposerFocusChange,
+  onPolishPrompt,
+  isPolishingPrompt = false,
+  canUndoPolish = false,
+  onUndoPolish,
+  polishPulseSeq = 0,
+  autoFixOnSend = false,
+  onToggleAutoFixOnSend,
+  focusComposerSeq = 0,
+  isAutoFixingBeforeSend = false,
+}) => {
+  const prefersReducedMotion = Boolean(useReducedMotion());
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const plusMenuRef = useRef<HTMLDivElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const imageInputRef = useRef<HTMLInputElement | null>(null);
+  const cameraInputRef = useRef<HTMLInputElement | null>(null);
+
+  const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
+  const baseInputRef = useRef<string>('');
+  const finalTranscriptRef = useRef<string>('');
+  const inputRef = useRef<string>(input);
+  const watchdogRef = useRef<number | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const activeStreamRef = useRef<MediaStream | null>(null);
+  const audioChunksRef = useRef<Blob[]>([]);
+  const micSessionIdRef = useRef<number>(0);
+  const discardBackupRef = useRef<boolean>(false);
+
+  const [isStartingMic, setIsStartingMic] = useState(false);
+  const [isListening, setIsListening] = useState(false);
+  const [isRecordingBackup, setIsRecordingBackup] = useState(false);
+  const [isTranscribingBackup, setIsTranscribingBackup] = useState(false);
+  const [voiceStatus, setVoiceStatus] = useState<string>('');
+  const [showBackupTrigger, setShowBackupTrigger] = useState(false);
+  const [isFocused, setIsFocused] = useState(false);
+  const [focusSweepSeq, setFocusSweepSeq] = useState(0);
+  const [plusMenuOpen, setPlusMenuOpen] = useState(false);
+  const [launchSeq, setLaunchSeq] = useState(0);
+  const [polishAnimating, setPolishAnimating] = useState(false);
+  const [attachNotice, setAttachNotice] = useState('');
+  const [isCompactViewport, setIsCompactViewport] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth < 640 || window.innerHeight < 640 : false,
+  );
+
+  const isMicActive = isListening || isRecordingBackup || isStartingMic;
+
+  const activeDockMode: DockModeId =
+    outputType === 'image'
+      ? 'image'
+      : outputType === 'video'
+        ? 'video'
+        : mode === 'debate'
+          ? 'debate'
+          : 'normal';
+
+  const handleSelectDockMode = useCallback(
+    (next: DockModeId) => {
+      if (next === 'image') {
+        onOutputTypeChange('image');
+        onModeChange('normal');
+      } else if (next === 'video') {
+        onOutputTypeChange('video');
+        onModeChange('normal');
+      } else if (next === 'debate') {
+        onOutputTypeChange('chat');
+        onModeChange('debate');
+      } else {
+        onOutputTypeChange('chat');
+        onModeChange('normal');
+      }
+    },
+    [onModeChange, onOutputTypeChange],
+  );
+
+  useEffect(() => {
+    const updateViewport = () => {
+      setIsCompactViewport(window.innerWidth < 640 || window.innerHeight < 640);
+    };
+    window.addEventListener('resize', updateViewport);
+    return () => window.removeEventListener('resize', updateViewport);
+  }, []);
+
+  // Trigger crisp top-edge border sweep & zero-blur micro-settle whenever a prompt is polished
+  useEffect(() => {
+    if (polishPulseSeq <= 0 || prefersReducedMotion) return;
+    setFocusSweepSeq((s) => s + 1);
+    setPolishAnimating(true);
+    const timer = window.setTimeout(() => setPolishAnimating(false), 90);
+    return () => window.clearTimeout(timer);
+  }, [polishPulseSeq, prefersReducedMotion]);
+
+  // Focus composer textarea and move caret to end when editing a sent prompt or after polishing
+  useEffect(() => {
+    if (focusComposerSeq <= 0) return;
+    const raf = window.requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (!el) return;
+      el.focus();
+      const end = el.value.length;
+      try {
+        el.setSelectionRange(end, end);
+      } catch {
+        // Ignore selection errors on unsupported environments
+      }
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [focusComposerSeq]);
+
+  // Close + popover on outside click or Escape
+  useEffect(() => {
+    if (!plusMenuOpen) return;
+    const handlePointerDown = (e: PointerEvent) => {
+      if (plusMenuRef.current && !plusMenuRef.current.contains(e.target as Node)) {
+        setPlusMenuOpen(false);
+      }
+    };
+    const handleEscape = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setPlusMenuOpen(false);
+    };
+    window.addEventListener('pointerdown', handlePointerDown);
+    window.addEventListener('keydown', handleEscape);
+    return () => {
+      window.removeEventListener('pointerdown', handlePointerDown);
+      window.removeEventListener('keydown', handleEscape);
+    };
+  }, [plusMenuOpen]);
+
+  useEffect(() => {
+    inputRef.current = input;
+  }, [input]);
+
+  // Auto-expanding fluid textarea height (collapses smoothly back to single line on submit)
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    const maxHeight = isKeyboardOpen ? 88 : 168;
+    const nextHeight = input ? Math.min(el.scrollHeight, maxHeight) : 40;
+    el.style.height = `${Math.max(40, nextHeight)}px`;
+  }, [input, isKeyboardOpen]);
+
+  // Direct File / Image / Camera Attachment Handlers
+  const handleAttachFiles = useCallback(
+    async (files: FileList | null, modeHint: 'file' | 'image') => {
+      if (!files || files.length === 0) return;
+      if (!onAddAttachment) {
+        onOpenDrawer('connectors');
+        return;
+      }
+      setAttachNotice('');
+      for (const file of Array.from(files)) {
+        if (modeHint === 'image' || file.type.startsWith('image/')) {
+          if (file.size > 4_000_000) {
+            setAttachNotice(`"${file.name}" exceeds the 4 MB image limit.`);
+            continue;
+          }
+          const dataUrl = await new Promise<string>((resolve) => {
+            const reader = new FileReader();
+            reader.onloadend = () => resolve(String(reader.result || ''));
+            reader.onerror = () => resolve('');
+            reader.readAsDataURL(file);
+          });
+          onAddAttachment({
+            id: `img_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+            name: file.name || 'Camera capture',
+            type: 'file',
+            content: `[Attached image: ${file.name || 'capture.jpg'} (${Math.max(1, Math.round(file.size / 1024))} KB, ${file.type || 'image/jpeg'})]`,
+            meta: `${Math.max(1, Math.round(file.size / 1024))} KB`,
+            previewUrl: dataUrl || undefined,
+          });
+        } else {
+          if (file.size > 400_000) {
+            setAttachNotice(`"${file.name}" exceeds the 400 KB text file limit.`);
+            continue;
+          }
+          const text = await file.text();
+          onAddAttachment({
+            id: `file_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+            name: file.name,
+            type: 'file',
+            content: text.slice(0, 16_000),
+            meta: `${Math.max(1, Math.round(file.size / 1024))} KB`,
+          });
+        }
+      }
+      if (fileInputRef.current) fileInputRef.current.value = '';
+      if (imageInputRef.current) imageInputRef.current.value = '';
+      if (cameraInputRef.current) cameraInputRef.current.value = '';
+      setPlusMenuOpen(false);
+    },
+    [onAddAttachment, onOpenDrawer],
+  );
+
+  // --- Voice Dictation & Gemini Backup Transcription (Preserved 100%) ---
+  const stopSpeechRecognition = useCallback((resetRefs = false) => {
+    if (watchdogRef.current) {
+      window.clearTimeout(watchdogRef.current);
+      watchdogRef.current = null;
+    }
+    const rec = recognitionRef.current;
+    recognitionRef.current = null;
+    if (rec) {
+      rec.onstart = null;
+      rec.onaudiostart = null;
+      rec.onresult = null;
+      rec.onerror = null;
+      rec.onend = null;
+      try {
+        rec.stop();
+      } catch {
+        try {
+          rec.abort?.();
+        } catch {
+          // ignore
+        }
+      }
+    }
+    if (resetRefs) {
+      baseInputRef.current = '';
+      finalTranscriptRef.current = '';
+    }
+    setIsListening(false);
+  }, []);
+
+  const stopBackupAudioRecorder = useCallback((discard = false) => {
+    discardBackupRef.current = discard;
+    const recorder = mediaRecorderRef.current;
+    if (recorder) {
+      if (discard) {
+        recorder.ondataavailable = null;
+        recorder.onstart = null;
+        recorder.onerror = null;
+        recorder.onstop = null;
+        mediaRecorderRef.current = null;
+      }
+      if (recorder.state !== 'inactive') {
+        try {
+          recorder.stop();
+        } catch {
+          // ignore
+        }
+      } else if (discard) {
+        mediaRecorderRef.current = null;
+      }
+    }
+    if (discard && activeStreamRef.current) {
+      activeStreamRef.current.getTracks().forEach((t) => t.stop());
+      activeStreamRef.current = null;
+    }
+    setIsRecordingBackup(false);
+  }, []);
+
+  const stopAllMicInput = useCallback(
+    (discardBackup = true) => {
+      micSessionIdRef.current += 1;
+      setIsStartingMic(false);
+      stopSpeechRecognition(true);
+      stopBackupAudioRecorder(discardBackup);
+    },
+    [stopSpeechRecognition, stopBackupAudioRecorder],
+  );
+
+  useEffect(() => {
+    return () => {
+      stopAllMicInput(true);
+    };
+  }, [stopAllMicInput]);
+
+  const startBackupAudioRecorder = useCallback(async () => {
+    stopSpeechRecognition(false);
+    stopBackupAudioRecorder(true);
+
+    const sessionId = ++micSessionIdRef.current;
+    discardBackupRef.current = false;
+    setShowBackupTrigger(false);
+    setIsStartingMic(true);
+    setVoiceStatus('Starting microphone… click Mic again to transcribe.');
+
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+      if (sessionId === micSessionIdRef.current) {
+        setIsStartingMic(false);
+        setVoiceStatus('Audio recording is not supported in this browser.');
+      }
+      return;
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (sessionId !== micSessionIdRef.current) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+
+      const preferredMime = pickSupportedAudioMimeType();
+      const recorder = preferredMime
+        ? new MediaRecorder(stream, { mimeType: preferredMime })
+        : new MediaRecorder(stream);
+      const resolvedMime = recorder.mimeType || preferredMime || 'audio/webm';
+
+      activeStreamRef.current = stream;
+      audioChunksRef.current = [];
+      const baseSnapshot = inputRef.current.trim();
+
+      recorder.onstart = () => {
+        if (mediaRecorderRef.current !== recorder || sessionId !== micSessionIdRef.current) return;
+        setIsStartingMic(false);
+        setIsRecordingBackup(true);
+        setVoiceStatus('Recording audio… click Mic again to transcribe.');
+      };
+
+      recorder.ondataavailable = (e) => {
+        if (e.data.size > 0) audioChunksRef.current.push(e.data);
+      };
+
+      recorder.onerror = () => {
+        stream.getTracks().forEach((t) => t.stop());
+        if (activeStreamRef.current === stream) activeStreamRef.current = null;
+        if (mediaRecorderRef.current === recorder) {
+          mediaRecorderRef.current = null;
+          setIsStartingMic(false);
+          setIsRecordingBackup(false);
+          setVoiceStatus('Microphone recording interrupted — please try again.');
+        }
+      };
+
+      recorder.onstop = async () => {
+        stream.getTracks().forEach((t) => t.stop());
+        if (activeStreamRef.current === stream) activeStreamRef.current = null;
+
+        const wasActiveRecorder = mediaRecorderRef.current === recorder;
+        if (wasActiveRecorder) {
+          mediaRecorderRef.current = null;
+          setIsStartingMic(false);
+          setIsRecordingBackup(false);
+        }
+
+        if (discardBackupRef.current || !wasActiveRecorder) {
+          audioChunksRef.current = [];
+          return;
+        }
+
+        const blob = new Blob(audioChunksRef.current, { type: resolvedMime });
+        audioChunksRef.current = [];
+        if (blob.size < 200) {
+          setVoiceStatus('Recording was too short. Try again.');
+          return;
+        }
+        setIsTranscribingBackup(true);
+        setVoiceStatus('Transcribing recording…');
+        try {
+          const base64 = await new Promise<string>((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onloadend = () => {
+              const res = String(reader.result || '');
+              resolve(res.includes(',') ? res.split(',')[1] : res);
+            };
+            reader.onerror = () => reject(new Error('Failed to read recorded audio.'));
+            reader.readAsDataURL(blob);
+          });
+
+          const res = await fetch('/api/transcribe', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ audioBase64: base64, mimeType: resolvedMime }),
+          });
+          const data = await res.json();
+          if (!res.ok) throw new Error(data.error || 'Transcription failed.');
+          const text = sanitizeSpokenTranscript(String(data.transcript || ''));
+          if (text) {
+            onInputChange(baseSnapshot ? `${baseSnapshot} ${text}` : text);
+            setVoiceStatus('');
+          } else {
+            setVoiceStatus('No clear speech detected in that clip.');
+          }
+        } catch (err) {
+          setVoiceStatus(err instanceof Error ? err.message : 'Unable to transcribe audio.');
+        } finally {
+          setIsTranscribingBackup(false);
+        }
+      };
+
+      mediaRecorderRef.current = recorder;
+      recorder.start();
+      if (recorder.state === 'recording') {
+        setIsStartingMic(false);
+        setIsRecordingBackup(true);
+        setVoiceStatus('Recording audio… click Mic again to transcribe.');
+      }
+    } catch (err) {
+      if (sessionId === micSessionIdRef.current) {
+        setIsStartingMic(false);
+        setIsRecordingBackup(false);
+        const name = err instanceof DOMException ? err.name : '';
+        if (name === 'NotAllowedError' || name === 'SecurityError') {
+          setVoiceStatus(VOICE_ERROR_MESSAGES['not-allowed']);
+        } else if (name === 'NotFoundError' || name === 'NotReadableError') {
+          setVoiceStatus(VOICE_ERROR_MESSAGES['audio-capture']);
+        } else {
+          setVoiceStatus('Unable to access microphone — check browser permissions.');
+        }
+      }
+    }
+  }, [onInputChange, stopSpeechRecognition, stopBackupAudioRecorder]);
+
+  const startLiveVoiceInput = useCallback(
+    (lang = 'en-IN') => {
+      stopBackupAudioRecorder(true);
+      stopSpeechRecognition(true);
+
+      const sessionId = ++micSessionIdRef.current;
+
+      const win = window as unknown as {
+        SpeechRecognition?: new () => SpeechRecognitionLike;
+        webkitSpeechRecognition?: new () => SpeechRecognitionLike;
+      };
+      const RecognitionCtor = win.SpeechRecognition || win.webkitSpeechRecognition;
+      if (!RecognitionCtor) {
+        setVoiceStatus('Live browser speech unsupported — using Record & Transcribe.');
+        void startBackupAudioRecorder();
+        return;
+      }
+
+      baseInputRef.current = sanitizeSpokenTranscript(inputRef.current);
+      finalTranscriptRef.current = '';
+      setShowBackupTrigger(false);
+
+      const recognition = new RecognitionCtor();
+      recognition.continuous = true;
+      recognition.interimResults = true;
+      recognition.lang = lang;
+
+      let receivedText = false;
+
+      recognition.onstart = () => {
+        if (recognitionRef.current !== recognition || sessionId !== micSessionIdRef.current) return;
+        setIsStartingMic(false);
+        setIsListening(true);
+      };
+
+      recognition.onaudiostart = () => {
+        if (recognitionRef.current !== recognition || sessionId !== micSessionIdRef.current) return;
+        setIsStartingMic(false);
+        setIsListening(true);
+      };
+
+      recognition.onresult = (event) => {
+        if (recognitionRef.current !== recognition || sessionId !== micSessionIdRef.current) return;
+
+        let finalStr = '';
+        let interimStr = '';
+        for (let i = 0; i < event.results.length; i++) {
+          const piece = event.results[i][0]?.transcript || '';
+          if (event.results[i].isFinal) {
+            finalStr += `${piece} `;
+          } else {
+            interimStr += piece;
+          }
+        }
+
+        const cleanFinal = sanitizeSpokenTranscript(finalStr);
+        const cleanInterim = sanitizeSpokenTranscript(interimStr);
+
+        if (cleanFinal || cleanInterim) {
+          receivedText = true;
+          if (watchdogRef.current) {
+            window.clearTimeout(watchdogRef.current);
+            watchdogRef.current = null;
+          }
+          setShowBackupTrigger(false);
+          setIsStartingMic(false);
+          setIsListening(true);
+          setVoiceStatus('Listening live…');
+        }
+
+        finalTranscriptRef.current = cleanFinal;
+        const combined = [baseInputRef.current, cleanFinal, cleanInterim]
+          .filter(Boolean)
+          .join(' ')
+          .trim();
+
+        onInputChange(combined);
+      };
+
+      recognition.onerror = (ev) => {
+        if (recognitionRef.current !== recognition || sessionId !== micSessionIdRef.current) return;
+        if (watchdogRef.current) {
+          window.clearTimeout(watchdogRef.current);
+          watchdogRef.current = null;
+        }
+        const code = ev.error || '';
+        if (code === 'aborted') return;
+        if (code === 'language-not-supported' && lang === 'en-IN') {
+          startLiveVoiceInput('en-US');
+          return;
+        }
+        if (code === 'network') {
+          setVoiceStatus(VOICE_ERROR_MESSAGES.network);
+          void startBackupAudioRecorder();
+          return;
+        }
+        recognitionRef.current = null;
+        setIsStartingMic(false);
+        setIsListening(false);
+        setVoiceStatus(
+          VOICE_ERROR_MESSAGES[code] || 'Voice recognition paused — try Record & Transcribe.',
+        );
+        setShowBackupTrigger(true);
+      };
+
+      recognition.onend = () => {
+        if (recognitionRef.current !== recognition || sessionId !== micSessionIdRef.current) return;
+        recognitionRef.current = null;
+        setIsStartingMic(false);
+        setIsListening(false);
+        if (watchdogRef.current) {
+          window.clearTimeout(watchdogRef.current);
+          watchdogRef.current = null;
+        }
+        const settled = [baseInputRef.current, sanitizeSpokenTranscript(finalTranscriptRef.current)]
+          .filter(Boolean)
+          .join(' ')
+          .trim();
+        onInputChange(settled);
+        finalTranscriptRef.current = '';
+      };
+
+      recognitionRef.current = recognition;
+      setIsStartingMic(true);
+      setIsListening(true);
+      setVoiceStatus('Listening live…');
+
+      try {
+        recognition.start();
+        watchdogRef.current = window.setTimeout(() => {
+          if (
+            !receivedText &&
+            recognitionRef.current === recognition &&
+            sessionId === micSessionIdRef.current
+          ) {
+            setShowBackupTrigger(true);
+            setVoiceStatus('No speech detected — switch to Record & Transcribe.');
+          }
+        }, 5000);
+      } catch {
+        recognitionRef.current = null;
+        setIsStartingMic(false);
+        setIsListening(false);
+        void startBackupAudioRecorder();
+      }
+    },
+    [onInputChange, stopSpeechRecognition, stopBackupAudioRecorder, startBackupAudioRecorder],
+  );
+
+  const handleMicClick = () => {
+    if (isTranscribingBackup) return;
+
+    if (
+      isRecordingBackup ||
+      (mediaRecorderRef.current && mediaRecorderRef.current.state === 'recording')
+    ) {
+      stopBackupAudioRecorder(false);
+      return;
+    }
+
+    if (isListening || recognitionRef.current) {
+      const settled = [baseInputRef.current, sanitizeSpokenTranscript(finalTranscriptRef.current)]
+        .filter(Boolean)
+        .join(' ')
+        .trim();
+      micSessionIdRef.current += 1;
+      setIsStartingMic(false);
+      stopSpeechRecognition(true);
+      onInputChange(settled || sanitizeSpokenTranscript(inputRef.current));
+      setVoiceStatus('');
+      return;
+    }
+
+    if (isStartingMic) {
+      stopAllMicInput(true);
+      setVoiceStatus('');
+      return;
+    }
+
+    startLiveVoiceInput('en-IN');
+  };
+
+  const cycleAutoVoice = () => {
+    const order: AutoVoiceMode[] = ['off', 'judge-only', 'debate-and-judge'];
+    const next = order[(order.indexOf(autoVoiceMode) + 1) % order.length];
+    onChangeAutoVoiceMode(next);
+  };
+
+  const autoVoiceLabel: Record<AutoVoiceMode, string> = {
+    off: 'Off',
+    'judge-only': 'On',
+    'debate-and-judge': 'Debate + Verdict',
+  };
+
+  const activeToneId = detectTonePresetId(preferredTone);
+  const activeTonePreset = getTonePreset(activeToneId);
+  const cycleTone = () => {
+    if (!onChangePreferredTone) return;
+    const nextId = cycleTonePresetId(activeToneId);
+    onChangePreferredTone(getTonePreset(nextId).settingsValue);
+  };
+
+  const isPaidMediaPaused =
+    outputType === 'video' || (outputType === 'image' && imageStyle !== 'diagram' && !preferSvgDiagram);
+  const canSend = Boolean(input.trim() || attachments.length > 0) && !isPaidMediaPaused;
+
+  const handleCleanSend = () => {
+    if (isPaidMediaPaused) return;
+    stopAllMicInput(true);
+    setVoiceStatus('');
+    setAttachNotice('');
+    setPlusMenuOpen(false);
+    const cleaned = sanitizeSpokenTranscript(inputRef.current);
+    if (!cleaned && attachments.length === 0) {
+      onInputChange('');
+      return;
+    }
+    setLaunchSeq((seq) => seq + 1);
+    const isTouchOrCompact =
+      isKeyboardOpen ||
+      (typeof window !== 'undefined' &&
+        (window.innerWidth < 768 || window.matchMedia?.('(pointer: coarse)').matches));
+    if (isTouchOrCompact) {
+      textareaRef.current?.blur();
+    }
+    onSend();
+  };
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      if (!isGenerating && canSend) {
+        handleCleanSend();
+      }
+    }
+  };
+
+  const placeholderText =
+    outputType === 'video'
+      ? 'AI Video — coming soon…'
+      : outputType === 'image'
+        ? imageStyle === 'diagram' || preferSvgDiagram
+          ? 'Describe an SVG diagram…'
+          : 'HD Image — coming soon…'
+        : mode === 'debate'
+          ? 'Ask the Debate council…'
+          : 'Ask Ultron anything…';
+
+  const modeTintColor =
+    activeDockMode === 'image'
+      ? '#10B981'
+      : activeDockMode === 'video'
+        ? '#F59E0B'
+        : activeDockMode === 'debate'
+          ? '#A855F7'
+          : 'var(--accent-primary)';
+
+  const dockBorderColor = isFocused
+    ? activeDockMode === 'image'
+      ? 'rgba(16, 185, 129, 0.58)'
+      : activeDockMode === 'video'
+        ? 'rgba(245, 158, 11, 0.58)'
+        : activeDockMode === 'debate'
+          ? 'rgba(168, 85, 247, 0.6)'
+          : 'var(--accent-border)'
+    : 'var(--border-subtle)';
+
+  const dockUnderGlow =
+    activeDockMode === 'image'
+      ? 'rgba(16, 185, 129, 0.22)'
+      : activeDockMode === 'video'
+        ? 'rgba(245, 158, 11, 0.22)'
+        : activeDockMode === 'debate'
+          ? 'rgba(168, 85, 247, 0.24)'
+          : 'var(--ambient-glow-1)';
+
+  const sendButtonGlow =
+    activeDockMode === 'image'
+      ? 'rgba(16, 185, 129, 0.45)'
+      : activeDockMode === 'video'
+        ? 'rgba(245, 158, 11, 0.45)'
+        : activeDockMode === 'debate'
+          ? 'rgba(168, 85, 247, 0.48)'
+          : 'var(--accent-border)';
+
+  const showKeyboardDismiss = Boolean(isKeyboardOpen || (isFocused && isCompactViewport));
+
+  return (
+    <div
+      className={`w-full max-w-[780px] mx-auto px-2.5 sm:px-4 transition-[padding] duration-150 ${
+        isKeyboardOpen ? 'pb-1.5 pt-1' : 'pb-3 sm:pb-4 pt-1.5'
+      }`}
+      style={{
+        paddingBottom: isKeyboardOpen
+          ? 'max(0.375rem, env(safe-area-inset-bottom))'
+          : 'max(0.75rem, env(safe-area-inset-bottom))',
+      }}
+    >
+      {/* Hidden native inputs for instant file, image & camera capture from the + popover */}
+      <input
+        ref={fileInputRef}
+        type="file"
+        multiple
+        accept=".txt,.md,.json,.csv,.js,.jsx,.ts,.tsx,.py,.html,.css,.sql,.xml,.yaml,.yml,.log"
+        className="hidden"
+        onChange={(e) => void handleAttachFiles(e.target.files, 'file')}
+      />
+      <input
+        ref={imageInputRef}
+        type="file"
+        accept="image/*"
+        className="hidden"
+        onChange={(e) => void handleAttachFiles(e.target.files, 'image')}
+      />
+      <input
+        ref={cameraInputRef}
+        type="file"
+        accept="image/*"
+        capture="environment"
+        className="hidden"
+        onChange={(e) => void handleAttachFiles(e.target.files, 'image')}
+      />
+
+      {/* Spring-Animated Floating Cyber-Glass Capsule */}
+      <motion.div
+        animate={
+          prefersReducedMotion
+            ? { scale: 1 }
+            : { scale: isFocused ? 1.006 : 1 }
+        }
+        transition={
+          prefersReducedMotion
+            ? { duration: 0.1 }
+            : { type: 'spring', stiffness: 380, damping: 28 }
+        }
+        className="relative"
+        style={{ willChange: 'transform' }}
+      >
+        {/* Contextual Ambient Under-Glow (whisper-quiet when idle, illuminates smoothly on focus) */}
+        <motion.div
+          aria-hidden="true"
+          animate={{
+            opacity: isFocused ? 0.92 : 0.24,
+            scale: prefersReducedMotion ? 1 : isFocused ? 1.015 : 0.97,
+          }}
+          transition={{ duration: 0.28, ease: EASE_OUT_EXPO }}
+          className="pointer-events-none absolute -inset-x-4 -bottom-3 top-4 rounded-[30px]"
+          style={{
+            background: `radial-gradient(ellipse 72% 85% at 50% 60%, ${dockUnderGlow}, transparent 74%)`,
+            willChange: 'transform, opacity',
+          }}
+        />
+
+        {/* Beat 4 One-Shot Focus-Ring Invitation Pulse on Mount (GPU transform + opacity only, zero blur) */}
+        {!prefersReducedMotion && (
+          <motion.div
+            aria-hidden="true"
+            initial={{ opacity: 0, scale: 0.992 }}
+            animate={{ opacity: [0, 0.72, 0], scale: [0.992, 1.01, 1.016] }}
+            transition={{ duration: 0.56, delay: 0.44, ease: EASE_OUT_EXPO }}
+            className="pointer-events-none absolute -inset-[2px] rounded-[26px] border-[1.5px]"
+            style={{
+              borderColor: modeTintColor,
+              willChange: 'transform, opacity',
+            }}
+          />
+        )}
+
+        {/* Main Floating Glassmorphic Capsule */}
+        <div
+          className="relative rounded-[24px] border transition-[border-color,box-shadow] duration-200 ultron-dock-glass"
+          style={{
+            borderColor: dockBorderColor,
+            boxShadow: isFocused
+              ? `0 16px 40px -8px rgba(0, 0, 0, 0.28), 0 0 0 1px ${dockBorderColor}, inset 0 1px 0 rgba(255, 255, 255, 0.14)`
+              : undefined,
+          }}
+        >
+          {/* Brief Border Light Sweep on Focus (pure GPU transform + opacity, zero blur) */}
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-x-4 top-0 h-[1.5px] overflow-hidden rounded-t-[24px]"
+          >
+            <motion.div
+              className="w-full h-full"
+              animate={{ opacity: isFocused ? 0.75 : 0 }}
+              transition={{ duration: 0.22 }}
+              style={{
+                background: `linear-gradient(90deg, transparent 5%, ${modeTintColor} 50%, transparent 95%)`,
+              }}
+            />
+            {focusSweepSeq > 0 && !prefersReducedMotion && (
+              <motion.span
+                key={`focus-sweep-${focusSweepSeq}`}
+                initial={{ x: '-110%', opacity: 0 }}
+                animate={{ x: '115%', opacity: [0, 0.95, 0] }}
+                transition={{ duration: 0.55, ease: EASE_OUT_EXPO }}
+                className="absolute inset-y-0 left-0 w-1/2"
+                style={{
+                  background: `linear-gradient(90deg, transparent 0%, ${modeTintColor} 45%, rgba(255,255,255,0.85) 55%, transparent 100%)`,
+                  willChange: 'transform, opacity',
+                }}
+              />
+            )}
+          </div>
+
+          {/* Image / Video Studio Options (only shown when Image or Video mode is active) */}
+          <AnimatePresence initial={false}>
+            {(outputType === 'image' || outputType === 'video') && (
+              <motion.div
+                key="media-studio-tray"
+                initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: -4 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: -4 }}
+                transition={{ duration: 0.18, ease: EASE_OUT_EXPO }}
+                className="overflow-hidden rounded-t-[23px]"
+              >
+                <MediaStudioBar
+                  outputType={outputType}
+                  imageStyle={imageStyle}
+                  onImageStyleChange={(nextStyle) => {
+                    onImageStyleChange(nextStyle);
+                    if (onTogglePreferSvgDiagram) {
+                      onTogglePreferSvgDiagram(nextStyle === 'diagram');
+                    }
+                  }}
+                  imageAspectRatio={imageAspectRatio}
+                  onImageAspectRatioChange={onImageAspectRatioChange}
+                  videoMotion={videoMotion}
+                  onVideoMotionChange={onVideoMotionChange}
+                  videoAspectRatio={videoAspectRatio}
+                  onVideoAspectRatioChange={onVideoAspectRatioChange}
+                  autoEnhancePrompt={autoEnhancePrompt}
+                  onToggleAutoEnhancePrompt={onToggleAutoEnhancePrompt}
+                  onBackToChat={() => onOutputTypeChange('chat')}
+                  onSelectStarterPrompt={(prompt, opts) => {
+                    onInputChange(prompt);
+                    if (outputType === 'image' && opts?.style) {
+                      onImageStyleChange(opts.style);
+                      if (onTogglePreferSvgDiagram) {
+                        onTogglePreferSvgDiagram(opts.style === 'diagram');
+                      }
+                    }
+                    if (outputType === 'video' && opts?.motion) {
+                      onVideoMotionChange(opts.motion);
+                    }
+                  }}
+                />
+              </motion.div>
+            )}
+          </AnimatePresence>
+
+          {/* Compact Removable Attachment Chips Sliding In Above Textarea */}
+          <AnimatePresence initial={false}>
+            {attachments.length > 0 && (
+              <motion.div
+                key="attachment-chip-tray"
+                initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: -6 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: -6 }}
+                transition={{ duration: 0.16, ease: EASE_OUT_EXPO }}
+                className="px-3.5 sm:px-4 pt-3 flex flex-wrap gap-1.5"
+              >
+                <AnimatePresence mode="popLayout" initial={false}>
+                  {attachments.map((att, idx) => (
+                    <motion.span
+                      key={att.id}
+                      layout={!prefersReducedMotion}
+                      initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.88, y: 6 }}
+                      animate={{ opacity: 1, scale: 1, y: 0 }}
+                      exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.84, y: -4 }}
+                      transition={
+                        prefersReducedMotion
+                          ? { duration: 0.1 }
+                          : {
+                              type: 'spring',
+                              stiffness: 420,
+                              damping: 28,
+                              delay: Math.min(idx * 0.03, 0.12),
+                            }
+                      }
+                      className="inline-flex items-center gap-1.5 pl-2 pr-1.5 py-1 rounded-xl border text-xs ultron-glass"
+                      style={{
+                        borderColor: 'var(--border-subtle)',
+                        color: 'var(--text-secondary)',
+                        willChange: 'transform, opacity',
+                      }}
+                    >
+                      {att.previewUrl ? (
+                        <img
+                          src={att.previewUrl}
+                          alt={att.name}
+                          className="w-5 h-5 rounded-md object-cover shrink-0 border"
+                          style={{ borderColor: 'var(--border-subtle)' }}
+                        />
+                      ) : att.type === 'url' ? (
+                        <Globe
+                          className="w-3.5 h-3.5 shrink-0"
+                          style={{ color: modeTintColor }}
+                        />
+                      ) : (
+                        <FileCode2
+                          className="w-3.5 h-3.5 shrink-0"
+                          style={{ color: modeTintColor }}
+                        />
+                      )}
+                      <span className="truncate max-w-[160px]">{att.name}</span>
+                      <button
+                        type="button"
+                        onClick={() => onRemoveAttachment(att.id)}
+                        aria-label={`Remove ${att.name}`}
+                        className="p-0.5 rounded-full hover:bg-white/10 hover:text-rose-400 transition-colors cursor-pointer"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </motion.span>
+                  ))}
+                </AnimatePresence>
+              </motion.div>
+            )}
+          </AnimatePresence>
+
+          {/* Auto-Expanding Fluid Textarea */}
+          <div className="relative px-4 sm:px-5 pt-3 sm:pt-3.5 pb-1">
+            {/* Crisp Zero-Blur Polish Highlight Flash */}
+            {polishPulseSeq > 0 && !prefersReducedMotion && (
+              <motion.div
+                key={`polish-flash-${polishPulseSeq}`}
+                aria-hidden="true"
+                initial={{ opacity: 0.22 }}
+                animate={{ opacity: 0 }}
+                transition={{ duration: 0.42, ease: EASE_OUT_EXPO }}
+                className="pointer-events-none absolute inset-x-3 top-2 bottom-0.5 rounded-2xl"
+                style={{
+                  backgroundColor: 'var(--accent-soft)',
+                  willChange: 'opacity',
+                }}
+              />
+            )}
+            {!input && (
+              <div className="pointer-events-none absolute inset-x-4 sm:inset-x-5 top-3 sm:top-3.5 h-[40px] flex items-center overflow-hidden">
+                <AnimatePresence mode="wait" initial={false}>
+                  <motion.span
+                    key={placeholderText}
+                    initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: 4 }}
+                    animate={{ opacity: isFocused ? 0.56 : 0.78, y: 0 }}
+                    exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: -4 }}
+                    transition={{ duration: 0.16, ease: EASE_OUT_EXPO }}
+                    className="text-[15px] leading-relaxed truncate"
+                    style={{ color: 'var(--text-muted)' }}
+                  >
+                    {placeholderText}
+                  </motion.span>
+                </AnimatePresence>
+              </div>
+            )}
+            <motion.div
+              animate={
+                polishAnimating && !prefersReducedMotion
+                  ? { opacity: 0.78, y: 2 }
+                  : { opacity: 1, y: 0 }
+              }
+              transition={{ duration: 0.18, ease: EASE_OUT_EXPO }}
+            >
+              <textarea
+                ref={textareaRef}
+                rows={1}
+                value={input}
+                onFocus={() => {
+                  setIsFocused(true);
+                  if (!prefersReducedMotion) {
+                    setFocusSweepSeq((s) => s + 1);
+                  }
+                  onComposerFocusChange?.(true);
+                }}
+                onBlur={() => {
+                  setIsFocused(false);
+                  onComposerFocusChange?.(false);
+                }}
+                onChange={(e) => onInputChange(e.target.value)}
+                onKeyDown={handleKeyDown}
+                aria-label={placeholderText}
+                className="ultron-composer-input relative z-10 w-full bg-transparent text-[15px] leading-relaxed border-0 outline-none focus:outline-none focus-visible:outline-none focus:ring-0 resize-none py-2 ultron-composer-scroll"
+                style={{
+                  color: 'var(--text-primary)',
+                  caretColor: modeTintColor,
+                  maxHeight: isKeyboardOpen ? 88 : 168,
+                }}
+              />
+            </motion.div>
+          </div>
+
+          {/* Clean Single-Row Bottom Action Bar */}
+          <div className="px-3 sm:px-3.5 pb-2.5 sm:pb-3 pt-1 flex items-center justify-between gap-2">
+            {/* Left Side: Compact + Attachment/Tools Trigger + Single-Row Mode Selector */}
+            <div className="flex items-center gap-1.5 min-w-0">
+              <div ref={plusMenuRef} className="relative shrink-0">
+                <motion.button
+                  type="button"
+                  whileHover={prefersReducedMotion ? undefined : TACTILE_HOVER}
+                  whileTap={prefersReducedMotion ? undefined : TACTILE_TAP}
+                  transition={TACTILE_TRANSITION}
+                  onClick={() => setPlusMenuOpen((prev) => !prev)}
+                  aria-expanded={plusMenuOpen}
+                  aria-haspopup="menu"
+                  aria-label="Attachments and options"
+                  title="Attach files, images, camera, or tools"
+                  className="w-9 h-9 rounded-full border flex items-center justify-center transition-colors hover:bg-white/10 cursor-pointer"
+                  style={{
+                    backgroundColor: plusMenuOpen ? 'var(--accent-soft)' : 'transparent',
+                    borderColor: plusMenuOpen ? 'var(--accent-border)' : 'var(--border-subtle)',
+                    color: plusMenuOpen ? 'var(--accent-primary)' : 'var(--text-secondary)',
+                    willChange: 'transform',
+                  }}
+                >
+                  <motion.span
+                    animate={{ rotate: plusMenuOpen && !prefersReducedMotion ? 45 : 0 }}
+                    transition={TACTILE_TRANSITION}
+                    className="flex items-center justify-center"
+                  >
+                    <Plus className="w-4 h-4" />
+                  </motion.span>
+                </motion.button>
+
+                {/* Crisp Glassmorphic + Attachment & Secondary Controls Popover */}
+                <AnimatePresence>
+                  {plusMenuOpen && (
+                    <motion.div
+                      role="menu"
+                      variants={POPOVER_VARIANTS}
+                      initial="hidden"
+                      animate="visible"
+                      exit="exit"
+                      className="absolute bottom-11 left-0 z-40 w-60 rounded-2xl border p-1.5 shadow-2xl ultron-dock-glass"
+                      style={{
+                        borderColor: 'var(--border-strong)',
+                        willChange: 'transform, opacity',
+                      }}
+                    >
+                      <div className="space-y-0.5">
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => fileInputRef.current?.click()}
+                          className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-xs font-medium transition-colors hover:bg-white/10 cursor-pointer text-left"
+                          style={{ color: 'var(--text-primary)' }}
+                        >
+                          <FileUp className="w-3.5 h-3.5 shrink-0" style={{ color: modeTintColor }} />
+                          <span>Upload file</span>
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => imageInputRef.current?.click()}
+                          className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-xs font-medium transition-colors hover:bg-white/10 cursor-pointer text-left"
+                          style={{ color: 'var(--text-primary)' }}
+                        >
+                          <ImageIcon className="w-3.5 h-3.5 shrink-0" style={{ color: modeTintColor }} />
+                          <span>Upload image</span>
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => cameraInputRef.current?.click()}
+                          className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-xs font-medium transition-colors hover:bg-white/10 cursor-pointer text-left"
+                          style={{ color: 'var(--text-primary)' }}
+                        >
+                          <Camera className="w-3.5 h-3.5 shrink-0" style={{ color: modeTintColor }} />
+                          <span>Camera photo</span>
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setPlusMenuOpen(false);
+                            onOpenDrawer('connectors');
+                          }}
+                          className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-xs font-medium transition-colors hover:bg-white/10 cursor-pointer text-left"
+                          style={{ color: 'var(--text-primary)' }}
+                        >
+                          <Globe className="w-3.5 h-3.5 shrink-0" style={{ color: modeTintColor }} />
+                          <span>Attach web URL</span>
+                        </button>
+                      </div>
+
+                      <div
+                        className="my-1.5 border-t"
+                        style={{ borderColor: 'var(--border-subtle)' }}
+                      />
+
+                      {/* Secondary Workspace Controls Tucked Cleanly Out of Sight */}
+                      <div className="space-y-0.5">
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setPlusMenuOpen(false);
+                            onOpenDrawer('roles');
+                          }}
+                          className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl text-xs transition-colors hover:bg-white/10 cursor-pointer text-left"
+                          style={{ color: 'var(--text-secondary)' }}
+                        >
+                          <span className="inline-flex items-center gap-2.5 min-w-0">
+                            <SlidersHorizontal className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--text-muted)' }} />
+                            <span className="truncate">{activeRoleName}</span>
+                          </span>
+                          {enabledSkillsCount > 0 && (
+                            <span className="text-[11px] font-mono shrink-0" style={{ color: modeTintColor }}>
+                              +{enabledSkillsCount}
+                            </span>
+                          )}
+                        </button>
+
+                        {onOpenStudyPack && (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                              setPlusMenuOpen(false);
+                              onOpenStudyPack();
+                            }}
+                            className="w-full flex items-center gap-2.5 px-2.5 py-1.5 rounded-xl text-xs transition-colors hover:bg-white/10 cursor-pointer text-left"
+                            style={{ color: 'var(--text-secondary)' }}
+                          >
+                            <BookOpen className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--text-muted)' }} />
+                            <span>Study Pack</span>
+                          </button>
+                        )}
+
+                        {onChangePreferredTone && (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={cycleTone}
+                            className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl text-xs transition-colors hover:bg-white/10 cursor-pointer text-left"
+                            style={{ color: 'var(--text-secondary)' }}
+                          >
+                            <span className="inline-flex items-center gap-2.5">
+                              <Feather className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--text-muted)' }} />
+                              <span>Tone</span>
+                            </span>
+                            <span className="text-[11px]" style={{ color: modeTintColor }}>
+                              {activeTonePreset.shortLabel}
+                            </span>
+                          </button>
+                        )}
+
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={cycleAutoVoice}
+                          className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl text-xs transition-colors hover:bg-white/10 cursor-pointer text-left"
+                          style={{ color: 'var(--text-secondary)' }}
+                        >
+                          <span className="inline-flex items-center gap-2.5">
+                            {autoVoiceMode === 'off' ? (
+                              <VolumeX className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--text-muted)' }} />
+                            ) : (
+                              <Volume2 className="w-3.5 h-3.5 shrink-0" style={{ color: modeTintColor }} />
+                            )}
+                            <span>Auto-read</span>
+                          </span>
+                          <span className="text-[11px]" style={{ color: autoVoiceMode !== 'off' ? modeTintColor : 'var(--text-muted)' }}>
+                            {autoVoiceLabel[autoVoiceMode]}
+                          </span>
+                        </button>
+
+                        {onToggleAutoFixOnSend && (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => onToggleAutoFixOnSend(!autoFixOnSend)}
+                            className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl text-xs transition-colors hover:bg-white/10 cursor-pointer text-left"
+                            style={{ color: 'var(--text-secondary)' }}
+                          >
+                            <span className="inline-flex items-center gap-2.5">
+                              <SpellCheck
+                                className="w-3.5 h-3.5 shrink-0"
+                                style={{ color: autoFixOnSend ? modeTintColor : 'var(--text-muted)' }}
+                              />
+                              <span>Auto-fix on send</span>
+                            </span>
+                            <span
+                              className="text-[11px]"
+                              style={{ color: autoFixOnSend ? modeTintColor : 'var(--text-muted)' }}
+                            >
+                              {autoFixOnSend ? 'On' : 'Off'}
+                            </span>
+                          </button>
+                        )}
+
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => onToggleAutoEnhancePrompt(!autoEnhancePrompt)}
+                          className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl text-xs transition-colors hover:bg-white/10 cursor-pointer text-left"
+                          style={{ color: 'var(--text-secondary)' }}
+                        >
+                          <span className="inline-flex items-center gap-2.5">
+                            <Wand2 className="w-3.5 h-3.5 shrink-0" style={{ color: autoEnhancePrompt ? modeTintColor : 'var(--text-muted)' }} />
+                            <span>Auto-enhance</span>
+                          </span>
+                          <span className="text-[11px]" style={{ color: autoEnhancePrompt ? modeTintColor : 'var(--text-muted)' }}>
+                            {autoEnhancePrompt ? 'On' : 'Off'}
+                          </span>
+                        </button>
+
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setPlusMenuOpen(false);
+                            stopAllMicInput(true);
+                            setVoiceStatus('');
+                            onOpenLiveVoiceOrb();
+                          }}
+                          className="w-full flex items-center gap-2.5 px-2.5 py-1.5 rounded-xl text-xs transition-colors hover:bg-white/10 cursor-pointer text-left"
+                          style={{ color: 'var(--text-secondary)' }}
+                        >
+                          <AudioWaveform className="w-3.5 h-3.5 shrink-0" style={{ color: modeTintColor }} />
+                          <span>Live voice mode</span>
+                        </button>
+                      </div>
+                    </motion.div>
+                  )}
+                </AnimatePresence>
+              </div>
+
+              {/* Clean Single-Row Mode / Output Pill Selector with layoutId Spring Indicator */}
+              <div
+                role="tablist"
+                aria-label="Composer mode"
+                className="flex items-center gap-0.5 p-0.5 rounded-full border overflow-x-auto no-scrollbar min-w-0"
+                style={{
+                  backgroundColor: 'var(--bg-input)',
+                  borderColor: 'var(--border-subtle)',
+                }}
+              >
+                {DOCK_MODES.map((opt) => {
+                  const active = activeDockMode === opt.id;
+                  return (
+                    <motion.button
+                      key={opt.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={active}
+                      onClick={() => handleSelectDockMode(opt.id)}
+                      whileHover={prefersReducedMotion ? undefined : TACTILE_HOVER}
+                      whileTap={prefersReducedMotion ? undefined : TACTILE_TAP}
+                      transition={TACTILE_TRANSITION}
+                      className="relative px-2.5 sm:px-3 py-1.5 rounded-full text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+                      style={{
+                        color: active ? 'var(--text-primary)' : 'var(--text-muted)',
+                        willChange: 'transform',
+                      }}
+                    >
+                      {active && (
+                        <motion.span
+                          layoutId="dock-mode-selector"
+                          transition={prefersReducedMotion ? { duration: 0.1 } : TAB_SPRING}
+                          className="absolute inset-0 rounded-full border"
+                          style={{
+                            backgroundColor: 'var(--bg-elevated)',
+                            borderColor:
+                              opt.id === 'normal' ? 'var(--accent-border)' : `${opt.tint}66`,
+                            boxShadow: `0 2px 12px -4px ${opt.id === 'normal' ? 'var(--accent-border)' : opt.tint}`,
+                          }}
+                        />
+                      )}
+                      <span className="relative z-10 inline-flex items-center gap-1.5">
+                        <span style={{ color: active ? opt.tint : undefined }}>{opt.icon}</span>
+                        <span className={isCompactViewport && !active ? 'hidden sm:inline' : ''}>
+                          {opt.label}
+                        </span>
+                      </span>
+                    </motion.button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Right Side: Compact Keyboard Dismiss (Mobile), Stop Voice (when speaking), Voice Mic, Primary Send/Stop */}
+            <div className="flex items-center gap-1.5 shrink-0">
+              {showKeyboardDismiss && (
+                <button
+                  type="button"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => textareaRef.current?.blur()}
+                  title="Dismiss keyboard"
+                  aria-label="Dismiss keyboard"
+                  className="w-9 h-9 rounded-full border flex items-center justify-center ultron-press hover:bg-white/10 shrink-0 cursor-pointer"
+                  style={{
+                    borderColor: 'var(--border-subtle)',
+                    color: 'var(--text-muted)',
+                  }}
+                >
+                  <Keyboard className="w-4 h-4" />
+                </button>
+              )}
+
+              {isSpeaking && (
+                <motion.button
+                  type="button"
+                  whileHover={prefersReducedMotion ? undefined : TACTILE_HOVER}
+                  whileTap={prefersReducedMotion ? undefined : TACTILE_TAP}
+                  transition={TACTILE_TRANSITION}
+                  onClick={onStopSpeaking}
+                  title="Stop voice playback"
+                  aria-label="Stop voice playback"
+                  className="w-9 h-9 rounded-full flex items-center justify-center bg-rose-500/15 border border-rose-500/35 text-rose-400 shrink-0 cursor-pointer"
+                  style={{ willChange: 'transform' }}
+                >
+                  <Square className="w-3.5 h-3.5 fill-current" />
+                </motion.button>
+              )}
+
+              {/* Compact One-Tap Polish / Undo Prompt Controls (shown cleanly only when draft text is present) */}
+              <AnimatePresence initial={false}>
+                {onPolishPrompt && input.trim().length >= 3 && !isGenerating && (
+                  <motion.div
+                    key="composer-polish-controls"
+                    initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.92, x: 4 }}
+                    animate={{ opacity: 1, scale: 1, x: 0 }}
+                    exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.92, x: 4 }}
+                    transition={{ duration: 0.18, ease: EASE_PANEL }}
+                    className="flex items-center gap-1 shrink-0"
+                    style={{ willChange: 'transform, opacity' }}
+                  >
+                    {canUndoPolish && onUndoPolish && !isPolishingPrompt && (
+                      <motion.button
+                        type="button"
+                        whileHover={prefersReducedMotion ? undefined : TACTILE_HOVER}
+                        whileTap={prefersReducedMotion ? undefined : TACTILE_TAP}
+                        transition={TACTILE_TRANSITION}
+                        onClick={onUndoPolish}
+                        title="Undo polish and restore original draft"
+                        aria-label="Undo polish"
+                        className="w-8 h-8 rounded-full border flex items-center justify-center transition-colors hover:bg-white/10 cursor-pointer shrink-0"
+                        style={{
+                          borderColor: 'var(--border-subtle)',
+                          color: 'var(--text-secondary)',
+                          willChange: 'transform',
+                        }}
+                      >
+                        <Undo2 className="w-3.5 h-3.5" />
+                      </motion.button>
+                    )}
+
+                    <motion.button
+                      type="button"
+                      disabled={isPolishingPrompt || isAutoFixingBeforeSend}
+                      whileHover={
+                        prefersReducedMotion || isPolishingPrompt ? undefined : TACTILE_HOVER
+                      }
+                      whileTap={
+                        prefersReducedMotion || isPolishingPrompt ? undefined : TACTILE_TAP
+                      }
+                      transition={TACTILE_TRANSITION}
+                      onClick={() => void onPolishPrompt()}
+                      title={
+                        isPolishingPrompt
+                          ? 'Polishing prompt...'
+                          : 'Polish & fix typos before sending'
+                      }
+                      aria-label="Polish prompt"
+                      className="h-9 px-2.5 rounded-full border inline-flex items-center gap-1.5 text-xs font-medium transition-colors hover:bg-white/10 disabled:opacity-60 cursor-pointer shrink-0"
+                      style={{
+                        backgroundColor: isPolishingPrompt ? 'var(--accent-soft)' : 'transparent',
+                        borderColor: isPolishingPrompt
+                          ? 'var(--accent-border)'
+                          : 'var(--border-subtle)',
+                        color: isPolishingPrompt ? 'var(--accent-primary)' : 'var(--text-secondary)',
+                        willChange: 'transform',
+                      }}
+                    >
+                      {isPolishingPrompt ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                      ) : (
+                        <Wand2 className="w-3.5 h-3.5 shrink-0" style={{ color: modeTintColor }} />
+                      )}
+                      <span className="hidden sm:inline">
+                        {isPolishingPrompt ? 'Fixing...' : 'Polish'}
+                      </span>
+                    </motion.button>
+                  </motion.div>
+                )}
+              </AnimatePresence>
+
+              <AnimatedMicButton
+                isMicActive={isMicActive}
+                isRecordingBackup={isRecordingBackup}
+                isListening={isListening}
+                isStartingMic={isStartingMic}
+                isTranscribingBackup={isTranscribingBackup}
+                accentColor={modeTintColor}
+                prefersReducedMotion={prefersReducedMotion}
+                onClick={handleMicClick}
+              />
+
+              <LaunchSendButton
+                isGenerating={isGenerating}
+                canSend={canSend && !isPolishingPrompt && !isAutoFixingBeforeSend}
+                isPaidMediaPaused={isPaidMediaPaused}
+                accentColor={modeTintColor}
+                accentGlow={sendButtonGlow}
+                prefersReducedMotion={prefersReducedMotion}
+                launchSeq={launchSeq}
+                onSend={handleCleanSend}
+                onStop={onStop}
+              />
+            </div>
+          </div>
+        </div>
+      </motion.div>
+
+      {/* Transient Voice Dictation or Attachment Limit Notice */}
+      <AnimatePresence>
+        {(voiceStatus || showBackupTrigger || attachNotice) && (
+          <motion.div
+            key="dock-status-notice"
+            initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: 4 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: 4 }}
+            transition={{ duration: 0.16, ease: EASE_OUT_EXPO }}
+            className="mt-2 flex flex-wrap items-center justify-between gap-2 px-3.5 py-1.5 rounded-full border text-xs ultron-glass"
+            style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
+          >
+            <span className="flex items-center gap-2 min-w-0">
+              <Radio
+                className="w-3.5 h-3.5 shrink-0"
+                style={{ color: isMicActive ? modeTintColor : 'var(--text-muted)' }}
+              />
+              <span className="truncate">{attachNotice || voiceStatus}</span>
+            </span>
+            <div className="flex items-center gap-2 shrink-0">
+              {showBackupTrigger && !isRecordingBackup && !isStartingMic && !isTranscribingBackup && (
+                <button
+                  type="button"
+                  onClick={() => void startBackupAudioRecorder()}
+                  className="px-2.5 py-0.5 rounded-full font-medium text-[11px] transition-colors whitespace-nowrap cursor-pointer"
+                  style={{
+                    backgroundColor: 'var(--accent-soft)',
+                    color: 'var(--accent-primary)',
+                  }}
+                >
+                  Record & Transcribe
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  setVoiceStatus('');
+                  setAttachNotice('');
+                  setShowBackupTrigger(false);
+                }}
+                aria-label="Dismiss notice"
+                className="p-0.5 hover:opacity-80 cursor-pointer"
+                style={{ color: 'var(--text-muted)' }}
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+    </div>
+  );
+};
