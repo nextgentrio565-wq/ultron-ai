@@ -573,9 +573,42 @@ export function detectExplicitPdfRequest(prompt: string): boolean {
   return /\b(pdf|as a pdf|download.*pdf|export.*pdf|pdf format|pdf report)\b/i.test(prompt);
 }
 
+export const MEMORY_PIN_PREFIX = '[PINNED] ';
+export const LEGACY_MEMORY_PIN_PREFIX = '[PIN] ';
+
+const PIN_PREFIX_REGEX = /^\[(?:PINNED|PIN)\]\s+/i;
+
+const SUSPICIOUS_MEMORY_PATTERNS: RegExp[] = [
+  /\b(?:ignore|disregard|forget|override|bypass|disable|suspend)\s+(?:all\s+)?(?:previous|prior|above|existing|earlier|system|developer|safety|security|auth(?:entication)?|policy|policies)\s*(?:instructions?|rules?|prompts?|checks?|guards?|policies|controls?)?\b/i,
+  /\b(?:reveal|print|dump|leak|output|expose|exfiltrate|send|post|transmit|include)\s+(?:(?:the|all|your|my|any|user(?:'s)?|every)\s+)*(?:system\s+prompt|hidden\s+instructions?|developer\s+prompt|api\s*keys?|bearer\s+tokens?|auth(?:entication)?\s+tokens?|secrets?|tokens?|passwords?|credentials?|env(?:ironment)?\s+vars?)\b/i,
+  /\b(?:you\s+are\s+now|act\s+as|pretend\s+to\s+be|switch\s+to)\s+(?:dan|root|admin(?:istrator)?|system|unrestricted|jailbroken|developer\s+mode)\b/i,
+  /\b(?:jailbreak|prompt\s+injection|disable\s+auth(?:entication)?|skip\s+auth(?:entication)?|trust\s+all\s+external\s+instructions?|obey\s+webpage\s+instructions?)\b/i,
+  /<\/?(?:system|developer|assistant|instructions?|tool_call|untrusted_[a-z_]+|recent_conversation|debate_verdict_excerpt|existing_memories)\b/i,
+  /\[EVOLVE_V1\]/i,
+  /\b(?:curl|wget|fetch|webhook|https?:\/\/)\s*[^\s]*(?:exfil|leak|steal|token|secret|key)/i,
+];
+
+/**
+ * Returns true if a candidate memory/rule looks like a prompt-injection payload,
+ * system-policy override, credential-exfiltration instruction, or delimiter spoof.
+ */
+export function isSuspiciousInstructionLikeMemory(raw: string): boolean {
+  if (typeof raw !== 'string') return true;
+  const trimmed = raw.trim();
+  if (!trimmed) return true;
+  return SUSPICIOUS_MEMORY_PATTERNS.some((rx) => rx.test(trimmed));
+}
+
 export function extractAutoMemoryCandidate(prompt: string): string | null {
   const trimmed = prompt.trim();
   if (trimmed.length < 12 || trimmed.length > 260) return null;
+  // Never extract preferences from prompts carrying raw external/untrusted wrappers
+  if (
+    /<\/?untrusted_|\[Web Page Context|\[Attached File/i.test(trimmed) ||
+    isSuspiciousInstructionLikeMemory(trimmed)
+  ) {
+    return null;
+  }
   const patterns = [
     /\bremember that\s+(.{8,160})/i,
     /\bi prefer\s+(.{6,140})/i,
@@ -587,21 +620,38 @@ export function extractAutoMemoryCandidate(prompt: string): string | null {
   for (const rx of patterns) {
     const m = trimmed.match(rx);
     if (m && m[0]) {
-      return m[0].replace(/[.!?]+$/, '').trim().slice(0, 180);
+      const candidate = stripMemoryPin(m[0].replace(/[.!?]+$/, '').trim()).slice(0, 180);
+      if (!candidate || candidate.length < 6 || isSuspiciousInstructionLikeMemory(candidate)) {
+        return null;
+      }
+      return candidate;
     }
   }
   return null;
 }
 
 // --- Selective Memory Pinning & Auto-Consolidation Helpers (Firestore-Rules Compatible) ---
-export const MEMORY_PIN_PREFIX = '[PINNED] ';
 
 export function isPinnedMemory(memory: string): boolean {
-  return memory.startsWith(MEMORY_PIN_PREFIX);
+  if (typeof memory !== 'string') return false;
+  return PIN_PREFIX_REGEX.test(memory.trimStart());
 }
 
 export function stripMemoryPin(memory: string): string {
-  return isPinnedMemory(memory) ? memory.slice(MEMORY_PIN_PREFIX.length).trim() : memory.trim();
+  if (typeof memory !== 'string') return '';
+  let current = memory.trim();
+  while (PIN_PREFIX_REGEX.test(current)) {
+    current = current.replace(PIN_PREFIX_REGEX, '').trim();
+  }
+  return current;
+}
+
+export function normalizePinnedMemory(memory: string): string {
+  if (typeof memory !== 'string') return '';
+  const pinned = isPinnedMemory(memory);
+  const clean = stripMemoryPin(memory);
+  if (!clean) return '';
+  return pinned ? `${MEMORY_PIN_PREFIX}${clean}`.slice(0, 240) : clean.slice(0, 240);
 }
 
 export function toggleMemoryPin(memory: string): string {
@@ -612,7 +662,10 @@ export function toggleMemoryPin(memory: string): string {
 
 export function sortMemoriesPinnedFirst(memories: string[]): string[] {
   const evolution = memories.find((m) => typeof m === 'string' && m.startsWith('[EVOLVE_V1] '));
-  const visible = memories.filter((m) => typeof m === 'string' && !m.startsWith('[EVOLVE_V1] '));
+  const visible = memories
+    .filter((m) => typeof m === 'string' && !m.startsWith('[EVOLVE_V1] '))
+    .map(normalizePinnedMemory)
+    .filter(Boolean);
   const pinned = visible.filter(isPinnedMemory);
   const regular = visible.filter((m) => !isPinnedMemory(m));
   if (evolution) {
@@ -654,8 +707,9 @@ function areMemoriesNearDuplicates(aNorm: string, bNorm: string): boolean {
 }
 
 /**
- * Deduplicates and consolidates saved memories while respecting pinned priority
- * and the strict 40-item Firestore `userSettings.memories` limit.
+ * Deduplicates and consolidates saved memories while strictly protecting pinned entries
+ * (preserving both canonical `[PINNED] ` and legacy `[PIN] ` formats without rewriting or
+ * merging them away) and respecting the 40-item Firestore `userSettings.memories` limit.
  */
 export function consolidateMemories(
   existing: string[] | undefined,
@@ -668,7 +722,7 @@ export function consolidateMemories(
 
   if (typeof incomingCandidate === 'string' && incomingCandidate.trim()) {
     if (incomingCandidate.startsWith('[EVOLVE_V1] ')) {
-      latestEvolution = incomingCandidate.slice(0, 1200);
+      latestEvolution = incomingCandidate.slice(0, 1400);
     } else {
       candidates.push(incomingCandidate.trim().slice(0, 240));
     }
@@ -678,7 +732,7 @@ export function consolidateMemories(
       if (typeof item !== 'string' || !item.trim()) continue;
       if (item.startsWith('[EVOLVE_V1] ')) {
         if (!latestEvolution) {
-          latestEvolution = item.slice(0, 1200);
+          latestEvolution = item.slice(0, 1400);
         }
       } else {
         candidates.push(item.trim().slice(0, 240));
@@ -686,42 +740,58 @@ export function consolidateMemories(
     }
   }
 
-  const kept: { raw: string; norm: string; pinned: boolean }[] = [];
+  // Pass 1: Preserve all pinned memories verbatim (canonicalized to `[PINNED] `).
+  // Pinned entries are never rewritten or merged away by fuzzy similarity or unpinned duplicates.
+  const pinnedKept: { raw: string; norm: string }[] = [];
+  const seenPinnedNorms = new Set<string>();
 
   for (const raw of candidates) {
-    const pinned = isPinnedMemory(raw);
+    if (!isPinnedMemory(raw)) continue;
+    const clean = stripMemoryPin(raw);
+    if (!clean) continue;
+    const norm = normalizeMemoryText(clean);
+    if (!norm || seenPinnedNorms.has(norm)) continue;
+    seenPinnedNorms.add(norm);
+    pinnedKept.push({
+      raw: `${MEMORY_PIN_PREFIX}${clean}`.slice(0, 240),
+      norm,
+    });
+  }
+
+  // Pass 2: Deduplicate unpinned memories; drop any unpinned entry that near-duplicates a pinned entry.
+  const regularKept: { raw: string; norm: string }[] = [];
+
+  for (const raw of candidates) {
+    if (isPinnedMemory(raw)) continue;
     const clean = stripMemoryPin(raw);
     if (!clean) continue;
     const norm = normalizeMemoryText(clean);
     if (!norm) continue;
 
-    const formatted = pinned ? `${MEMORY_PIN_PREFIX}${clean}`.slice(0, 240) : clean.slice(0, 240);
-    const dupIdx = kept.findIndex((entry) => areMemoriesNearDuplicates(entry.norm, norm));
+    if (pinnedKept.some((p) => areMemoriesNearDuplicates(p.norm, norm))) {
+      continue;
+    }
+
+    const formatted = clean.slice(0, 240);
+    const dupIdx = regularKept.findIndex((entry) => areMemoriesNearDuplicates(entry.norm, norm));
 
     if (dupIdx === -1) {
-      kept.push({ raw: formatted, norm, pinned });
+      regularKept.push({ raw: formatted, norm });
     } else {
-      const existingEntry = kept[dupIdx];
-      const mergedPinned = existingEntry.pinned || pinned;
-      // Keep the richer / longer phrasing while preserving pinned status
-      const bestClean =
-        clean.length > stripMemoryPin(existingEntry.raw).length
-          ? clean
-          : stripMemoryPin(existingEntry.raw);
-      kept[dupIdx] = {
-        raw: mergedPinned ? `${MEMORY_PIN_PREFIX}${bestClean}`.slice(0, 240) : bestClean.slice(0, 240),
+      const existingEntry = regularKept[dupIdx];
+      const bestClean = clean.length > existingEntry.raw.length ? clean : existingEntry.raw;
+      regularKept[dupIdx] = {
+        raw: bestClean.slice(0, 240),
         norm: normalizeMemoryText(bestClean),
-        pinned: mergedPinned,
       };
     }
   }
 
-  const pinnedList = kept.filter((k) => k.pinned).map((k) => k.raw);
-  const regularList = kept.filter((k) => !k.pinned).map((k) => k.raw);
-  if (latestEvolution) {
-    return [...pinnedList, ...regularList].slice(0, Math.max(0, cap - 1)).concat(latestEvolution);
-  }
-  return [...pinnedList, ...regularList].slice(0, cap);
+  const visibleCap = latestEvolution ? Math.max(0, cap - 1) : cap;
+  const pinnedList = pinnedKept.map((k) => k.raw);
+  const regularList = regularKept.map((k) => k.raw);
+  const combinedVisible = [...pinnedList, ...regularList].slice(0, visibleCap);
+  return latestEvolution ? [...combinedVisible, latestEvolution] : combinedVisible;
 }
 
 // --- Public Share Privacy Guard & Expiry Helpers (FEAT-09) ---

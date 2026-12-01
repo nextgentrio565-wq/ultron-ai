@@ -7,6 +7,14 @@
  * signals, and quick response feedback (`Sharp / Savage` vs. `Weak / Missed`).
  */
 
+import {
+  isPinnedMemory,
+  isSuspiciousInstructionLikeMemory,
+  MEMORY_PIN_PREFIX,
+  normalizePinnedMemory,
+  stripMemoryPin,
+} from '../types/ultron.ts';
+
 export const EVOLUTION_MEMORY_PREFIX = '[EVOLVE_V1] ';
 
 export type ResponseFeedbackKind = 'sharp' | 'missed';
@@ -294,7 +302,12 @@ export function upsertEvolutionInMemories(
   maxItems = 40,
 ): string[] {
   const cap = Math.max(2, Math.min(40, maxItems));
-  const visible = filterVisibleMemories(memories).slice(0, cap - 1);
+  const rawVisible = filterVisibleMemories(memories)
+    .map(normalizePinnedMemory)
+    .filter(Boolean);
+  const pinned = rawVisible.filter(isPinnedMemory);
+  const regular = rawVisible.filter((m) => !isPinnedMemory(m));
+  const visible = [...pinned, ...regular].slice(0, cap - 1);
   return [...visible, serializeEvolutionProfile(profile)];
 }
 
@@ -683,7 +696,6 @@ export function saveFeedbackRatings(
 export const EVOLUTION_REFLECTION_INTERVAL = 5;
 export const MEMORY_CONSOLIDATION_THRESHOLD = 30;
 export const MEMORY_CONSOLIDATION_TARGET = 28;
-const PIN_MEMORY_PREFIX = '[PIN] ';
 
 export interface MemoryReflectionResult {
   newMemories: string[];
@@ -694,16 +706,8 @@ export interface MemoryReflectionResult {
   modelUsed: string;
 }
 
-function isPinnedEntry(raw: string): boolean {
-  return raw.trim().startsWith(PIN_MEMORY_PREFIX);
-}
-
-function stripPinPrefix(raw: string): string {
-  return isPinnedEntry(raw) ? raw.trim().slice(PIN_MEMORY_PREFIX.length).trim() : raw.trim();
-}
-
 function normalizeForDedupe(raw: string): string {
-  return stripPinPrefix(raw)
+  return stripMemoryPin(raw)
     .toLowerCase()
     .replace(/[^\p{L}\p{N}\s]/gu, ' ')
     .replace(/\s+/g, ' ')
@@ -773,8 +777,9 @@ function isContradictoryPreference(newerNorm: string, olderNorm: string): boolea
 
 /**
  * Deterministically merges duplicates, resolves contradictory unpinned preference rules
- * (favoring newer entries), and prunes stale items whenever stored memories exceed 30,
- * keeping the profile sharp and strictly under Firestore's 40-item cap.
+ * (favoring newer entries), and prunes stale unpinned items whenever stored memories exceed 30,
+ * while strictly guaranteeing pinned memories (`[PINNED] ` or legacy `[PIN] `) are never removed,
+ * rewritten, merged away, or truncated.
  */
 export function consolidateAndPruneMemories(
   memories: string[] | undefined,
@@ -786,15 +791,45 @@ export function consolidateAndPruneMemories(
 
   const rawList = Array.isArray(memories) ? memories : [];
   const evolutionEntry = rawList.find(isEvolutionMemoryEntry) || null;
-  const visibleRaw = rawList.filter((m): m is string => typeof m === 'string' && m.trim().length > 0 && !isEvolutionMemoryEntry(m));
+  const visibleRaw = rawList.filter(
+    (m): m is string => typeof m === 'string' && m.trim().length > 0 && !isEvolutionMemoryEntry(m),
+  );
 
-  const kept: Array<{ raw: string; norm: string; pinned: boolean }> = [];
+  // Pass 1: Lock all pinned entries verbatim (migrating legacy `[PIN] ` to canonical `[PINNED] `).
+  // Pinned items are never rewritten, fuzzy-merged away, contradiction-pruned, or truncated below visibleMax.
+  const pinnedKept: Array<{ raw: string; norm: string }> = [];
+  const seenPinnedNorms = new Set<string>();
   let removedCount = 0;
 
-  // Iterate in priority order (newest/pinned first) so fresher preferences supersede stale contradictions
   for (const item of visibleRaw) {
-    const pinned = isPinnedEntry(item);
-    const clean = stripPinPrefix(item).replace(/\s+/g, ' ').trim().slice(0, 220);
+    if (!isPinnedMemory(item)) continue;
+    const clean = stripMemoryPin(item).replace(/\s+/g, ' ').trim();
+    if (!clean) {
+      removedCount += 1;
+      continue;
+    }
+    const norm = normalizeForDedupe(clean);
+    if (!norm) {
+      removedCount += 1;
+      continue;
+    }
+    if (seenPinnedNorms.has(norm)) {
+      removedCount += 1;
+      continue;
+    }
+    seenPinnedNorms.add(norm);
+    pinnedKept.push({
+      raw: `${MEMORY_PIN_PREFIX}${clean}`.slice(0, 240),
+      norm,
+    });
+  }
+
+  // Pass 2: Process unpinned entries (dedupe against pinned & each other, resolve contradictions)
+  const regularKept: Array<{ raw: string; norm: string }> = [];
+
+  for (const item of visibleRaw) {
+    if (isPinnedMemory(item)) continue;
+    const clean = stripMemoryPin(item).replace(/\s+/g, ' ').trim().slice(0, 220);
     if (!clean || clean.length < 4) {
       removedCount += 1;
       continue;
@@ -805,35 +840,39 @@ export function consolidateAndPruneMemories(
       continue;
     }
 
-    const formatted = pinned ? `${PIN_MEMORY_PREFIX}${clean}`.slice(0, 240) : clean.slice(0, 240);
+    // If an unpinned entry near-duplicates a pinned entry, drop the unpinned entry and leave pinned intact
+    if (pinnedKept.some((p) => isNearDuplicateMemory(p.norm, norm))) {
+      removedCount += 1;
+      continue;
+    }
 
-    // Merge near-duplicates
-    const dupIdx = kept.findIndex((entry) => isNearDuplicateMemory(entry.norm, norm));
+    // Merge near-duplicates among unpinned entries
+    const dupIdx = regularKept.findIndex((entry) => isNearDuplicateMemory(entry.norm, norm));
     if (dupIdx !== -1) {
-      const existing = kept[dupIdx];
-      const mergedPinned = existing.pinned || pinned;
-      const existingClean = stripPinPrefix(existing.raw);
-      const bestClean = clean.length > existingClean.length ? clean : existingClean;
-      kept[dupIdx] = {
-        raw: mergedPinned ? `${PIN_MEMORY_PREFIX}${bestClean}`.slice(0, 240) : bestClean.slice(0, 240),
+      const existing = regularKept[dupIdx];
+      const bestClean = clean.length > existing.raw.length ? clean : existing.raw;
+      regularKept[dupIdx] = {
+        raw: bestClean.slice(0, 240),
         norm: normalizeForDedupe(bestClean),
-        pinned: mergedPinned,
       };
       removedCount += 1;
       continue;
     }
 
-    // Prune older unpinned rule if it directly contradicts a fresher entry already kept
-    if (!pinned && kept.some((entry) => isContradictoryPreference(entry.norm, norm))) {
+    // Prune older unpinned rule if it directly contradicts a fresher kept entry (pinned or newer unpinned)
+    if (
+      pinnedKept.some((entry) => isContradictoryPreference(entry.norm, norm)) ||
+      regularKept.some((entry) => isContradictoryPreference(entry.norm, norm))
+    ) {
       removedCount += 1;
       continue;
     }
 
-    kept.push({ raw: formatted, norm, pinned });
+    regularKept.push({ raw: clean.slice(0, 240), norm });
   }
 
-  const pinnedItems = kept.filter((k) => k.pinned).map((k) => k.raw);
-  let regularItems = kept.filter((k) => !k.pinned).map((k) => k.raw);
+  const pinnedItems = pinnedKept.map((k) => k.raw);
+  let regularItems = regularKept.map((k) => k.raw);
   let didConsolidate = removedCount > 0;
 
   const visibleMax = evolutionEntry ? maxItems - 1 : maxItems;
@@ -871,8 +910,9 @@ export function shouldTriggerMemoryReflection(
 
 /**
  * Safely merges a background `/api/evolve-memory` reflection payload into the user's
- * persisted `memories` array (updating `[EVOLVE_V1]` blind spots & style rules, preserving
- * pinned memories, and consolidating whenever >30 items).
+ * persisted `memories` array (updating `[EVOLVE_V1]` blind spots & style rules, rejecting
+ * untrusted instruction-like model outputs, preserving pinned memories verbatim, and
+ * consolidating whenever >30 items).
  */
 export function applyReflectionToMemories(
   currentMemories: string[] | undefined,
@@ -888,7 +928,7 @@ export function applyReflectionToMemories(
     typeof reflection.blindSpot === 'string'
       ? reflection.blindSpot.replace(/\s+/g, ' ').trim().slice(0, 115)
       : '';
-  if (blindSpot && blindSpot.length >= 8) {
+  if (blindSpot && blindSpot.length >= 8 && !isSuspiciousInstructionLikeMemory(blindSpot)) {
     const nextMisses = cleanNoteList([blindSpot, ...profile.misses], MAX_LEARNED_NOTES, 115);
     if (JSON.stringify(nextMisses) !== JSON.stringify(profile.misses)) {
       profile = { ...profile, misses: nextMisses, lastDay: getLocalDateKey(now) };
@@ -900,7 +940,7 @@ export function applyReflectionToMemories(
     typeof reflection.styleRule === 'string'
       ? reflection.styleRule.replace(/\s+/g, ' ').trim().slice(0, 120)
       : '';
-  if (styleRule && styleRule.length >= 10) {
+  if (styleRule && styleRule.length >= 10 && !isSuspiciousInstructionLikeMemory(styleRule)) {
     const dupRule = profile.trainedRules.some((r) =>
       isNearDuplicateMemory(normalizeForDedupe(r), normalizeForDedupe(styleRule)),
     );
@@ -914,13 +954,21 @@ export function applyReflectionToMemories(
   }
 
   const existingVisible = filterVisibleMemories(baseList);
-  const existingPinned = existingVisible.filter(isPinnedEntry);
+  // Preserve every existing user-pinned memory verbatim (canonicalized to `[PINNED] `)
+  const existingPinned = existingVisible.filter(isPinnedMemory).map(normalizePinnedMemory).filter(Boolean);
+  const existingUnpinned = existingVisible.filter((m) => !isPinnedMemory(m));
 
+  // Model-generated new memories can never self-pin and must pass injection-guard validation
   const sanitizedNew = Array.isArray(reflection.newMemories)
     ? reflection.newMemories
         .filter((m): m is string => typeof m === 'string')
-        .map((m) => m.replace(/^\[EVOLVE_V1\]\s*/i, '').replace(/\s+/g, ' ').trim().slice(0, 200))
-        .filter((m) => m.length >= 6)
+        .map((m) =>
+          stripMemoryPin(m.replace(/^\[EVOLVE_V1\]\s*/i, ''))
+            .replace(/\s+/g, ' ')
+            .trim()
+            .slice(0, 200),
+        )
+        .filter((m) => m.length >= 6 && !isSuspiciousInstructionLikeMemory(m))
         .slice(0, 2)
     : [];
 
@@ -932,16 +980,22 @@ export function applyReflectionToMemories(
     Array.isArray(reflection.consolidatedMemories) &&
     reflection.consolidatedMemories.length > 0
   ) {
+    // Strip any model-emitted pin prefixes so the LLM cannot forge pins or overwrite user pins
     const cleanedConsolidated = reflection.consolidatedMemories
       .filter((m): m is string => typeof m === 'string')
-      .map((m) => m.replace(/^\[EVOLVE_V1\]\s*/i, '').replace(/\s+/g, ' ').trim().slice(0, 220))
-      .filter((m) => m.length >= 5)
+      .map((m) =>
+        stripMemoryPin(m.replace(/^\[EVOLVE_V1\]\s*/i, ''))
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 220),
+      )
+      .filter((m) => m.length >= 5 && !isSuspiciousInstructionLikeMemory(m))
       .slice(0, MEMORY_CONSOLIDATION_TARGET);
-    // Always guarantee user-pinned memories survive LLM consolidation
+    // Always guarantee user-pinned memories survive LLM consolidation verbatim
     candidateVisible = [...existingPinned, ...sanitizedNew, ...cleanedConsolidated];
     usedLlmConsolidation = true;
   } else {
-    candidateVisible = [...sanitizedNew, ...existingVisible];
+    candidateVisible = [...existingPinned, ...sanitizedNew, ...existingUnpinned];
   }
 
   const withProfile = upsertEvolutionInMemories(candidateVisible, profile, maxItems);

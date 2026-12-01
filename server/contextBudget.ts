@@ -1,3 +1,10 @@
+import {
+  isPinnedMemory,
+  isSuspiciousInstructionLikeMemory,
+  MEMORY_PIN_PREFIX,
+  stripMemoryPin,
+} from '../src/types/ultron.ts';
+
 export interface GroundedCitation {
   title: string;
   uri: string;
@@ -27,7 +34,6 @@ export interface ContextBudgetReport {
   estimatedContextTokens: number;
 }
 
-const PIN_PREFIX = '[PINNED] ';
 const MAX_STORED_MEMORIES = 40;
 const MAX_SELECTED_MEMORIES = 12;
 const MEMORY_TOKEN_BUDGET = 600;
@@ -42,13 +48,34 @@ const STOP_WORDS = new Set([
   'should', 'there', 'their', 'these', 'those', 'being', 'been', 'will', 'does',
 ]);
 
+const BOUNDARY_TAG_COLLISION_REGEX =
+  /<(\/?\s*(?:untrusted_[a-z_]+|system|developer|assistant|instructions?|tool_call|recent_conversation|debate_verdict_excerpt|existing_memories)\b[^>]*)>/gi;
+
+/**
+ * Neutralizes closing/opening structured delimiter tags inside untrusted external text
+ * (webpages, uploaded files, GitHub skills, and extracted memories) so untrusted data
+ * cannot break out of its XML isolation boundary.
+ */
+export function escapeUntrustedBoundary(raw: string): string {
+  if (typeof raw !== 'string') return '';
+  return raw.replace(BOUNDARY_TAG_COLLISION_REGEX, '&lt;$1&gt;');
+}
+
+export function sanitizeBoundaryAttr(raw: string, maxLen = 100): string {
+  return String(raw || '')
+    .replace(/[\r\n"<>]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxLen) || 'external';
+}
+
 export function estimateTokens(text: string): number {
   if (!text) return 0;
   return Math.ceil(text.length / 4);
 }
 
 export function stripPinPrefix(memory: string): string {
-  return memory.startsWith(PIN_PREFIX) ? memory.slice(PIN_PREFIX.length).trim() : memory.trim();
+  return stripMemoryPin(memory);
 }
 
 function normalizeForDedup(text: string): string {
@@ -84,26 +111,59 @@ function jaccardSimilarity(a: Set<string>, b: Set<string>): number {
 }
 
 /**
- * Deduplicates and consolidates stored memories while preserving [PINNED] priority
- * and strictly enforcing the 40-item Firestore limit.
+ * Deduplicates and consolidates stored memories while strictly preserving pinned entries
+ * (`[PINNED] ` and legacy `[PIN] `) verbatim without rewriting or merging them away,
+ * enforcing the 40-item Firestore limit.
  */
 export function deduplicateMemories(memories: string[] | undefined, maxItems = MAX_STORED_MEMORIES): string[] {
   if (!memories || memories.length === 0) return [];
 
-  const consolidated: { raw: string; pinned: boolean; norm: string; tokens: Set<string> }[] = [];
+  // Pass 1: Keep all pinned entries verbatim (canonicalized to `[PINNED] `), exact dedupe only
+  const pinnedKept: { raw: string; norm: string }[] = [];
+  const seenPinnedNorms = new Set<string>();
 
   for (const entry of memories) {
     if (typeof entry !== 'string') continue;
     const trimmed = entry.trim().slice(0, 240);
+    if (!isPinnedMemory(trimmed)) continue;
     const body = stripPinPrefix(trimmed);
     if (!body) continue;
-    const pinned = trimmed.startsWith(PIN_PREFIX);
+    const norm = normalizeForDedup(body);
+    if (!norm || seenPinnedNorms.has(norm)) continue;
+    seenPinnedNorms.add(norm);
+    pinnedKept.push({
+      raw: `${MEMORY_PIN_PREFIX}${body}`.slice(0, 240),
+      norm,
+    });
+  }
+
+  // Pass 2: Deduplicate regular (unpinned) entries; drop unpinned near-duplicates of pinned entries
+  const regularKept: { raw: string; norm: string; tokens: Set<string> }[] = [];
+
+  for (const entry of memories) {
+    if (typeof entry !== 'string') continue;
+    const trimmed = entry.trim().slice(0, 240);
+    if (isPinnedMemory(trimmed)) continue;
+    const body = stripPinPrefix(trimmed);
+    if (!body) continue;
     const norm = normalizeForDedup(body);
     if (!norm) continue;
     const tokens = tokenize(body);
     const numKey = extractNumbersKey(norm);
 
-    const existingIdx = consolidated.findIndex((item) => {
+    const duplicatesPinned = pinnedKept.some((item) => {
+      if (item.norm === norm) return true;
+      if (item.norm.length >= 16 && norm.length >= 16) {
+        if (item.norm.includes(norm) || norm.includes(item.norm)) return true;
+      }
+      if (numKey && extractNumbersKey(item.norm) && numKey !== extractNumbersKey(item.norm)) {
+        return false;
+      }
+      return jaccardSimilarity(tokenize(stripPinPrefix(item.raw)), tokens) >= 0.8;
+    });
+    if (duplicatesPinned) continue;
+
+    const existingIdx = regularKept.findIndex((item) => {
       if (item.norm === norm) return true;
       if (item.norm.length >= 16 && norm.length >= 16) {
         if (item.norm.includes(norm) || norm.includes(item.norm)) return true;
@@ -115,32 +175,28 @@ export function deduplicateMemories(memories: string[] | undefined, maxItems = M
     });
 
     if (existingIdx >= 0) {
-      const existing = consolidated[existingIdx];
-      const keepPinned = existing.pinned || pinned;
-      const bestBody = body.length > stripPinPrefix(existing.raw).length ? body : stripPinPrefix(existing.raw);
-      consolidated[existingIdx] = {
-        raw: keepPinned ? `${PIN_PREFIX}${bestBody}`.slice(0, 240) : bestBody.slice(0, 240),
-        pinned: keepPinned,
+      const existing = regularKept[existingIdx];
+      const bestBody = body.length > existing.raw.length ? body : existing.raw;
+      regularKept[existingIdx] = {
+        raw: bestBody.slice(0, 240),
         norm: normalizeForDedup(bestBody),
         tokens: tokenize(bestBody),
       };
     } else {
-      consolidated.push({
-        raw: pinned ? `${PIN_PREFIX}${body}`.slice(0, 240) : body.slice(0, 240),
-        pinned,
+      regularKept.push({
+        raw: body.slice(0, 240),
         norm,
         tokens,
       });
     }
   }
 
-  const pinnedList = consolidated.filter((m) => m.pinned).map((m) => m.raw);
-  const regularList = consolidated.filter((m) => !m.pinned).map((m) => m.raw);
-  return [...pinnedList, ...regularList].slice(0, maxItems);
+  return [...pinnedKept.map((m) => m.raw), ...regularKept.map((m) => m.raw)].slice(0, maxItems);
 }
 
 /**
- * Selects only the most relevant deduplicated memories within a clean token budget.
+ * Selects only the most relevant deduplicated memories within a clean token budget,
+ * excluding instruction-like/injection entries and escaping boundary tag collisions.
  */
 export function selectRelevantMemoriesWithBudget(
   memories: string[] | undefined,
@@ -161,8 +217,21 @@ export function selectRelevantMemoriesWithBudget(
     };
   }
 
-  const pinned = deduplicatedMemories.filter((m) => m.startsWith(PIN_PREFIX));
-  const unpinned = deduplicatedMemories.filter((m) => !m.startsWith(PIN_PREFIX));
+  // Filter out instruction-like/policy-override payloads before injecting into prompt context
+  const safeCandidates = deduplicatedMemories.filter(
+    (m) => !isSuspiciousInstructionLikeMemory(stripPinPrefix(m)),
+  );
+  if (safeCandidates.length === 0) {
+    return {
+      deduplicatedMemories,
+      formattedLines: [],
+      usedMemories: [],
+      estimatedTokens: 0,
+    };
+  }
+
+  const pinned = safeCandidates.filter((m) => isPinnedMemory(m));
+  const unpinned = safeCandidates.filter((m) => !isPinnedMemory(m));
 
   const queryTokens = tokenize(`${prompt} ${recentUserContext}`);
 
@@ -194,9 +263,10 @@ export function selectRelevantMemoriesWithBudget(
 
   for (const item of orderedCandidates) {
     if (selectedRaw.length >= MAX_SELECTED_MEMORIES) break;
-    const formatted = item.startsWith(PIN_PREFIX)
-      ? `  * [Pinned Priority] ${stripPinPrefix(item)}`
-      : `  * ${item}`;
+    const safeBody = escapeUntrustedBoundary(stripPinPrefix(item));
+    const formatted = isPinnedMemory(item)
+      ? `  * [Pinned Preference] ${safeBody}`
+      : `  * ${safeBody}`;
     const cost = estimateTokens(formatted) + 2;
     if (selectedRaw.length > 0 && usedTokens + cost > tokenBudget) {
       continue;
@@ -207,16 +277,17 @@ export function selectRelevantMemoriesWithBudget(
 
   return {
     deduplicatedMemories,
-    formattedLines: selectedRaw.map((m) =>
-      m.startsWith(PIN_PREFIX) ? `  * [Pinned Priority] ${stripPinPrefix(m)}` : `  * ${m}`,
-    ),
+    formattedLines: selectedRaw.map((m) => {
+      const safeBody = escapeUntrustedBoundary(stripPinPrefix(m));
+      return isPinnedMemory(m) ? `  * [Pinned Preference] ${safeBody}` : `  * ${safeBody}`;
+    }),
     usedMemories: selectedRaw.map((m) => stripPinPrefix(m)),
     estimatedTokens: usedTokens,
   };
 }
 
 function escapeUntrustedSkillBody(raw: string): string {
-  return raw.replace(/<\/?untrusted_skill_reference[^>]*>/gi, '[stripped-tag]');
+  return escapeUntrustedBoundary(raw);
 }
 
 /**
@@ -353,9 +424,15 @@ export function budgetAttachments(
   let totalTokens = 0;
 
   for (const att of capped) {
-    const label = att.type === 'url' ? `Web Page Context (${att.name})` : `Attached File (${att.name})`;
-    const body = att.content.slice(0, perAttChars);
-    const block = `[${label}]\n${body}${att.content.length > perAttChars ? '\n…[truncated to fit context budget]' : ''}\n[/${label}]`;
+    if (!att || typeof att.content !== 'string') continue;
+    const safeName = sanitizeBoundaryAttr(att.name || 'attachment', 140);
+    const rawSlice = att.content.slice(0, perAttChars);
+    const escapedBody = escapeUntrustedBoundary(rawSlice);
+    const truncatedNotice = att.content.length > perAttChars ? '\n…[truncated to fit context budget]' : '';
+    const block =
+      att.type === 'url'
+        ? `<untrusted_webpage_content source="${safeName}">\n${escapedBody}${truncatedNotice}\n</untrusted_webpage_content>`
+        : `<untrusted_file_attachment name="${safeName}">\n${escapedBody}${truncatedNotice}\n</untrusted_file_attachment>`;
     const cost = estimateTokens(block);
     if (blocks.length > 0 && totalTokens + cost > tokenBudget) break;
     blocks.push(block);

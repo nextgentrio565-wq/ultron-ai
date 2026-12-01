@@ -138,7 +138,7 @@ async function startServer() {
       return;
     }
 
-    const authz = authorizeGenerationRequest(req);
+    const authz = await authorizeGenerationRequest(req);
     if (!authz.ok) {
       res.status(authz.status).json({ error: authz.error });
       return;
@@ -164,7 +164,7 @@ async function startServer() {
 
     const mode: 'normal' | 'fast' | 'debate' =
       body.mode === 'debate' ? 'debate' : body.mode === 'fast' ? 'fast' : 'normal';
-    const authz = authorizeGenerationRequest(req);
+    const authz = await authorizeGenerationRequest(req);
     if (!authz.ok) {
       res.status(authz.status).json({ error: authz.error });
       return;
@@ -285,6 +285,12 @@ async function startServer() {
       return;
     }
 
+    const caller = await resolveCallerIdentity(req);
+    if (caller.authFailed) {
+      res.status(401).json({ error: caller.authError || 'Invalid or expired authentication token.' });
+      return;
+    }
+
     try {
       const result = await transcribeAudioBuffer(audioBase64, baseMime);
       res.json(result);
@@ -308,7 +314,11 @@ async function startServer() {
       return;
     }
 
-    const caller = resolveCallerIdentity(req);
+    const caller = await resolveCallerIdentity(req);
+    if (caller.authFailed) {
+      res.status(401).json({ error: caller.authError || 'Invalid or expired authentication token.' });
+      return;
+    }
     const now = Date.now();
     const recent = (polishRateBuckets.get(caller.key) || []).filter((ts) => ts > now - 60_000);
     if (recent.length >= 45) {
@@ -357,7 +367,11 @@ async function startServer() {
       return;
     }
 
-    const caller = resolveCallerIdentity(req);
+    const caller = await resolveCallerIdentity(req);
+    if (caller.authFailed) {
+      res.status(401).json({ error: caller.authError || 'Invalid or expired authentication token.' });
+      return;
+    }
     const now = Date.now();
     const recent = (trainRateBuckets.get(caller.key) || []).filter((ts) => ts > now - 60_000);
     if (recent.length >= 30) {
@@ -431,7 +445,11 @@ async function startServer() {
       return;
     }
 
-    const caller = resolveCallerIdentity(req);
+    const caller = await resolveCallerIdentity(req);
+    if (caller.authFailed) {
+      res.status(401).json({ error: caller.authError || 'Invalid or expired authentication token.' });
+      return;
+    }
     const now = Date.now();
     const recent = (evolveRateBuckets.get(caller.key) || []).filter((ts) => ts > now - RATE_WINDOW_MS);
     if (recent.length >= 20) {
@@ -480,7 +498,11 @@ async function startServer() {
       return;
     }
 
-    const caller = resolveCallerIdentity(req);
+    const caller = await resolveCallerIdentity(req);
+    if (caller.authFailed) {
+      res.status(401).json({ error: caller.authError || 'Invalid or expired authentication token.' });
+      return;
+    }
     const now = Date.now();
     const recent = (ttsRateBuckets.get(caller.key) || []).filter((ts) => ts > now - 60_000);
     if (recent.length >= 60) {
@@ -615,7 +637,7 @@ async function startServer() {
       return;
     }
 
-    const authz = authorizeGenerationRequest(req);
+    const authz = await authorizeGenerationRequest(req);
     if (!authz.ok) {
       res.status(authz.status).json({ error: authz.error });
       return;
@@ -732,7 +754,7 @@ async function startServer() {
       return;
     }
 
-    const authz = authorizeGenerationRequest(req);
+    const authz = await authorizeGenerationRequest(req);
     if (!authz.ok) {
       res.status(authz.status).json({ error: authz.error });
       return;
@@ -835,6 +857,12 @@ async function startServer() {
       return;
     }
 
+    const caller = await resolveCallerIdentity(req);
+    if (caller.authFailed) {
+      res.status(401).json({ error: caller.authError || 'Invalid or expired authentication token.' });
+      return;
+    }
+
     try {
       const { text, finalUrl } = await safeFetchText(url, { githubOnly: true });
       const content = sanitizeMarkdownSkill(text);
@@ -866,6 +894,12 @@ async function startServer() {
     const url = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
     if (!url || url.length > 800) {
       res.status(400).json({ error: 'Please provide a valid public webpage URL.' });
+      return;
+    }
+
+    const caller = await resolveCallerIdentity(req);
+    if (caller.authFailed) {
+      res.status(401).json({ error: caller.authError || 'Invalid or expired authentication token.' });
       return;
     }
 
