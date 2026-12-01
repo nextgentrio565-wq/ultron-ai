@@ -14,6 +14,7 @@ import {
   FileUp,
   Film,
   Globe,
+  HardDrive,
   Image as ImageIcon,
   Keyboard,
   Loader2,
@@ -1652,6 +1653,19 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
                         >
                           <Globe className="w-3.5 h-3.5 shrink-0" style={{ color: modeTintColor }} />
                           <span>Attach web URL</span>
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setPlusMenuOpen(false);
+                            onOpenDrawer('drive');
+                          }}
+                          className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-xs font-medium transition-colors hover:bg-white/10 cursor-pointer text-left"
+                          style={{ color: 'var(--text-primary)' }}
+                        >
+                          <HardDrive className="w-3.5 h-3.5 shrink-0" style={{ color: modeTintColor }} />
+                          <span>Attach from Google Drive</span>
                         </button>
                       </div>
 

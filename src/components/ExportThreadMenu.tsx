@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
-import { Check, ChevronDown, Download, FileJson, FileText } from 'lucide-react';
+import { Check, ChevronDown, Download, FileJson, FileText, HardDrive } from 'lucide-react';
 import type { ChatMessage, ChatThread } from '../types/ultron';
 import { downloadThreadExport, type ThreadExportFormat } from '../lib/exportThread';
 import { EASE_OUT_EXPO } from '../lib/motionPresets';
@@ -8,9 +8,14 @@ import { EASE_OUT_EXPO } from '../lib/motionPresets';
 interface ExportThreadMenuProps {
   thread: ChatThread | null | undefined;
   messages: ChatMessage[];
+  onOpenDrive?: () => void;
 }
 
-export const ExportThreadMenu: React.FC<ExportThreadMenuProps> = ({ thread, messages }) => {
+export const ExportThreadMenu: React.FC<ExportThreadMenuProps> = ({
+  thread,
+  messages,
+  onOpenDrive,
+}) => {
   const [open, setOpen] = useState(false);
   const [exportedFormat, setExportedFormat] = useState<ThreadExportFormat | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -178,6 +183,40 @@ export const ExportThreadMenu: React.FC<ExportThreadMenuProps> = ({ thread, mess
                 </p>
               </div>
             </button>
+
+            {onOpenDrive && (
+              <>
+                <div
+                  className="my-1 border-t"
+                  style={{ borderColor: 'var(--border-subtle)' }}
+                />
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setOpen(false);
+                    onOpenDrive();
+                  }}
+                  className="w-full flex items-start gap-2.5 px-2.5 py-2 rounded-lg text-left transition-colors hover:bg-white/[0.06] cursor-pointer"
+                >
+                  <HardDrive
+                    className="w-4 h-4 mt-0.5 shrink-0"
+                    style={{ color: 'var(--accent-primary)' }}
+                  />
+                  <div className="min-w-0">
+                    <div
+                      className="text-xs font-medium"
+                      style={{ color: 'var(--text-primary)' }}
+                    >
+                      Google Drive
+                    </div>
+                    <p className="text-[11px] leading-snug" style={{ color: 'var(--text-muted)' }}>
+                      Save transcript or browse Drive files
+                    </p>
+                  </div>
+                </button>
+              </>
+            )}
           </motion.div>
         )}
       </AnimatePresence>

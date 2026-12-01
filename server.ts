@@ -13,6 +13,7 @@ import {
   generateStudioImage,
   generateStudioVideo,
   generateStudyPack,
+  getProvidersHealthMap,
   HumanVoiceName,
   ImageAspectRatio,
   ImageStylePreset,
@@ -118,11 +119,7 @@ async function startServer() {
   app.get('/api/health', (_req, res) => {
     res.json({
       ok: true,
-      providers: {
-        gemini: Boolean(process.env.GEMINI_API_KEY),
-        groq: Boolean(process.env.GROQ_API_KEY),
-        openrouter: Boolean(process.env.OPENROUTER_API_KEY),
-      },
+      providers: getProvidersHealthMap(),
     });
   });
 

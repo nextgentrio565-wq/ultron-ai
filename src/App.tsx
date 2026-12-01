@@ -33,7 +33,14 @@ import {
   X,
 } from 'lucide-react';
 import { AnimatePresence, LayoutGroup, motion, MotionConfig, useReducedMotion } from 'motion/react';
-import { auth, signInWithGoogle, signOutUser } from './lib/firebase';
+import {
+  auth,
+  clearGoogleDriveAccessToken,
+  connectGoogleDrive,
+  signInWithGoogle,
+  signOutUser,
+  subscribeGoogleDriveToken,
+} from './lib/firebase';
 import {
   buildAuthApiHeaders,
   createCloudMessage,
@@ -258,6 +265,11 @@ export default function App() {
     }
   });
   const [authError, setAuthError] = useState('');
+  const [driveAccessToken, setDriveAccessToken] = useState<string | null>(null);
+
+  useEffect(() => {
+    return subscribeGoogleDriveToken(setDriveAccessToken);
+  }, []);
 
   // Layout, Drawers & Modals (sidebar starts collapsed on first open so 85%+ of viewport breathes)
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(false);
@@ -1166,6 +1178,13 @@ export default function App() {
       }
     }
   };
+
+  const handleConnectGoogleDrive = useCallback(async (): Promise<string | null> => {
+    setAuthError('');
+    const { accessToken } = await connectGoogleDrive();
+    setDriveAccessToken(accessToken);
+    return accessToken;
+  }, []);
 
   const handleContinueAsGuest = () => {
     setGuestConfirmed(true);
@@ -3178,7 +3197,7 @@ export default function App() {
   const handleRemoveDockAttachment = useCallback((id: string) => {
     setAttachments((prev) => prev.filter((a) => a.id !== id));
   }, []);
-  const handleOpenDockDrawer = useCallback((d: 'roles' | 'skills' | 'connectors') => {
+  const handleOpenDockDrawer = useCallback((d: Exclude<DrawerType, null>) => {
     setOpenDrawer(d);
   }, []);
   const handleOpenDockStudyPack = useCallback(() => {
@@ -4317,6 +4336,7 @@ export default function App() {
             activeRoleName={activeRole.name}
             enabledSkillsCount={enabledSkills.length}
             attachmentsCount={attachments.length}
+            driveConnected={Boolean(driveAccessToken)}
             user={user}
             settings={settings}
             logoLayoutId={sidebarOpen ? 'ultron-core-emblem' : undefined}
@@ -4418,7 +4438,11 @@ export default function App() {
 
             {activeThreadId && activeMessages.length > 0 && (
               <>
-                <ExportThreadMenu thread={activeThread} messages={activeMessages} />
+                <ExportThreadMenu
+                  thread={activeThread}
+                  messages={activeMessages}
+                  onOpenDrive={() => setOpenDrawer('drive')}
+                />
                 <button
                   type="button"
                   onClick={() => setShareGuardOpen(true)}
@@ -5201,6 +5225,7 @@ export default function App() {
       {/* Studio Slide-Over Drawers */}
       <Drawers
         openDrawer={openDrawer}
+        onOpenDrawer={(d) => setOpenDrawer(d)}
         onClose={() => setOpenDrawer(null)}
         roles={allRoles}
         activeRoleId={activeRole.id}
@@ -5219,6 +5244,12 @@ export default function App() {
         onRemoveAttachment={(id) =>
           setAttachments((prev) => prev.filter((a) => a.id !== id))
         }
+        user={user}
+        driveAccessToken={driveAccessToken}
+        onConnectDrive={handleConnectGoogleDrive}
+        onDriveTokenExpired={clearGoogleDriveAccessToken}
+        activeThread={activeThread}
+        activeMessages={activeMessages}
       />
 
       {/* Settings Studio Modal (5 Themes, Avatar & Voice, Personal Intelligence, Public Links, Help) */}

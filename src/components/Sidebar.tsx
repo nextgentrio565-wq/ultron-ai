@@ -7,6 +7,7 @@ import {
   ChevronDown,
   ChevronRight,
   GraduationCap,
+  HardDrive,
   Loader2,
   LogIn,
   LogOut,
@@ -71,6 +72,7 @@ interface SidebarProps {
   activeRoleName: string;
   enabledSkillsCount: number;
   attachmentsCount: number;
+  driveConnected?: boolean;
   user: User | null;
   settings: UserSettings;
   logoLayoutId?: string;
@@ -172,6 +174,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   activeRoleName,
   enabledSkillsCount,
   attachmentsCount,
+  driveConnected = false,
   user,
   settings,
   logoLayoutId,
@@ -1480,6 +1483,28 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 style={{ color: 'var(--text-muted)' }}
               >
                 {attachmentsCount > 0 ? `${attachmentsCount} attached` : 'Ready'}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => onOpenDrawer('drive')}
+              className="w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-xs transition-colors hover:bg-white/[0.04] cursor-pointer"
+              style={{ color: 'var(--text-secondary)' }}
+            >
+              <span className="flex items-center gap-2.5 whitespace-nowrap">
+                <HardDrive
+                  className="w-3.5 h-3.5"
+                  style={{ color: driveConnected ? '#34D399' : 'var(--text-muted)' }}
+                />
+                Google Drive
+              </span>
+              <span
+                className="inline-flex items-center gap-1.5 text-[11px] font-mono tabular-nums"
+                style={{ color: driveConnected ? '#34D399' : 'var(--text-muted)' }}
+              >
+                {driveConnected && <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />}
+                {driveConnected ? 'Connected' : 'Connect'}
               </span>
             </button>
 

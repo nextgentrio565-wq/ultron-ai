@@ -627,3 +627,207 @@ export function extractInteractiveCanvasPayload(
     mediaBadge: badge,
   };
 }
+
+export interface ConversationTurnInput {
+  sender: 'user' | 'assistant';
+  content: string;
+}
+
+export interface OpenAICompatibleMessage {
+  role: 'system' | 'user' | 'assistant';
+  content: string;
+}
+
+export interface AnthropicMessage {
+  role: 'user' | 'assistant';
+  content: string;
+}
+
+export interface AnthropicFormattedPayload {
+  system: string;
+  messages: AnthropicMessage[];
+}
+
+export interface GeminiContentItem {
+  role: 'user' | 'model';
+  parts: Array<{ text: string }>;
+}
+
+/**
+ * Formats a shared Ultron system prompt, budgeted conversation history, and current user prompt
+ * into OpenAI-compatible chat completion messages (used by OpenAI, Perplexity, DeepSeek, Grok,
+ * Groq, and OpenRouter).
+ */
+export function formatMessagesForOpenAI(
+  systemPrompt: string,
+  history: ConversationTurnInput[],
+  currentPrompt: string,
+): OpenAICompatibleMessage[] {
+  const messages: OpenAICompatibleMessage[] = [];
+  const trimmedSystem = systemPrompt.trim();
+  if (trimmedSystem) {
+    messages.push({ role: 'system', content: trimmedSystem });
+  }
+
+  for (const turn of history.slice(-10)) {
+    const content = turn.content.trim().slice(0, 4000);
+    if (!content) continue;
+    messages.push({
+      role: turn.sender === 'assistant' ? 'assistant' : 'user',
+      content,
+    });
+  }
+
+  messages.push({ role: 'user', content: currentPrompt });
+  return messages;
+}
+
+/**
+ * Formats a shared Ultron conversation into Anthropic Messages API shape:
+ * top-level `system` string plus strictly alternating `user`/`assistant` turns starting with `user`.
+ */
+export function formatMessagesForAnthropic(
+  systemPrompt: string,
+  history: ConversationTurnInput[],
+  currentPrompt: string,
+): AnthropicFormattedPayload {
+  const rawTurns: AnthropicMessage[] = [];
+
+  for (const turn of history.slice(-10)) {
+    const content = turn.content.trim().slice(0, 4000);
+    if (!content) continue;
+    rawTurns.push({
+      role: turn.sender === 'assistant' ? 'assistant' : 'user',
+      content,
+    });
+  }
+
+  const trimmedPrompt = currentPrompt.trim();
+  rawTurns.push({ role: 'user', content: trimmedPrompt || 'Continue.' });
+
+  // Drop leading assistant turns (Anthropic requires the first message to be `user`)
+  while (rawTurns.length > 1 && rawTurns[0].role === 'assistant') {
+    rawTurns.shift();
+  }
+
+  // Merge consecutive messages of the same role to satisfy strict alternation
+  const normalized: AnthropicMessage[] = [];
+  for (const msg of rawTurns) {
+    const last = normalized[normalized.length - 1];
+    if (last && last.role === msg.role) {
+      last.content = `${last.content}\n\n${msg.content}`;
+    } else {
+      normalized.push({ role: msg.role, content: msg.content });
+    }
+  }
+
+  return {
+    system: systemPrompt.trim(),
+    messages: normalized,
+  };
+}
+
+/**
+ * Formats a shared Ultron conversation history and current user prompt into Google Gemini `contents`.
+ */
+export function formatContentsForGemini(
+  history: ConversationTurnInput[],
+  currentPrompt: string,
+): GeminiContentItem[] {
+  const contents: GeminiContentItem[] = [];
+
+  for (const turn of history.slice(-10)) {
+    const content = turn.content.trim().slice(0, 4000);
+    if (!content) continue;
+    contents.push({
+      role: turn.sender === 'assistant' ? 'model' : 'user',
+      parts: [{ text: content }],
+    });
+  }
+
+  contents.push({
+    role: 'user',
+    parts: [{ text: currentPrompt }],
+  });
+
+  return contents;
+}
+
+/**
+ * Deduplicates and caps grounded web citations to a maximum of 8 unique URIs.
+ */
+export function mergeUniqueCitations(
+  existing: GroundedCitation[],
+  incoming: GroundedCitation[],
+  maxItems = 8,
+): GroundedCitation[] {
+  const seen = new Set(existing.map((c) => c.uri));
+  const merged = [...existing];
+  for (const item of incoming) {
+    if (!item?.uri || seen.has(item.uri)) continue;
+    seen.add(item.uri);
+    merged.push(item);
+    if (merged.length >= maxItems) break;
+  }
+  return merged;
+}
+
+/**
+ * Sanitizes raw citation URLs or `{ title, url }` search result objects (e.g., from Perplexity)
+ * into safe `GroundedCitation[]` records restricted to `http:` / `https:` URLs.
+ */
+export function extractSafeCitationsFromUrlList(
+  rawItems: unknown,
+  maxItems = 8,
+): GroundedCitation[] {
+  if (!Array.isArray(rawItems)) return [];
+  const seen = new Set<string>();
+  const citations: GroundedCitation[] = [];
+
+  for (const entry of rawItems) {
+    let rawUrl = '';
+    let rawTitle = '';
+
+    if (typeof entry === 'string') {
+      rawUrl = entry.trim();
+    } else if (entry && typeof entry === 'object') {
+      const obj = entry as { url?: unknown; uri?: unknown; title?: unknown };
+      rawUrl =
+        typeof obj.url === 'string'
+          ? obj.url.trim()
+          : typeof obj.uri === 'string'
+            ? obj.uri.trim()
+            : '';
+      rawTitle = typeof obj.title === 'string' ? obj.title.trim() : '';
+    }
+
+    if (!rawUrl) continue;
+
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      continue;
+    }
+
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      continue;
+    }
+
+    const normalizedUri = parsed.toString();
+    if (seen.has(normalizedUri)) continue;
+    seen.add(normalizedUri);
+
+    const domain = parsed.hostname.replace(/^www\./i, '');
+    citations.push({
+      title: rawTitle ? rawTitle.slice(0, 140) : domain,
+      uri: normalizedUri,
+      domain,
+    });
+
+    if (citations.length >= maxItems) break;
+  }
+
+  return citations;
+}
+

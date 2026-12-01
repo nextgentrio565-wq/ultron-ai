@@ -16,10 +16,20 @@ import {
   X,
 } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
-import type { AttachmentItem, DrawerType, RoleItem, SkillItem } from '../types/ultron';
+import type { User } from 'firebase/auth';
+import type {
+  AttachmentItem,
+  ChatMessage,
+  ChatThread,
+  DrawerType,
+  RoleItem,
+  SkillItem,
+} from '../types/ultron';
+import { GoogleDrivePanel } from './GoogleDrivePanel';
 
 interface DrawersProps {
   openDrawer: DrawerType;
+  onOpenDrawer?: (drawer: Exclude<DrawerType, null>) => void;
   onClose: () => void;
   // Roles
   roles: RoleItem[];
@@ -41,12 +51,20 @@ interface DrawersProps {
   attachments: AttachmentItem[];
   onAddAttachment: (item: AttachmentItem) => void;
   onRemoveAttachment: (id: string) => void;
+  // Google Drive
+  user?: User | null;
+  driveAccessToken?: string | null;
+  onConnectDrive?: () => Promise<string | null>;
+  onDriveTokenExpired?: () => void;
+  activeThread?: ChatThread | null;
+  activeMessages?: ChatMessage[];
 }
 
 const ACCEPTED_FILE_EXTENSIONS = '.txt,.md,.js,.ts,.tsx,.jsx,.py,.html,.css,.json,.csv';
 
 export const Drawers: React.FC<DrawersProps> = ({
   openDrawer,
+  onOpenDrawer,
   onClose,
   roles,
   activeRoleId,
@@ -60,6 +78,12 @@ export const Drawers: React.FC<DrawersProps> = ({
   attachments,
   onAddAttachment,
   onRemoveAttachment,
+  user = null,
+  driveAccessToken = null,
+  onConnectDrive,
+  onDriveTokenExpired,
+  activeThread = null,
+  activeMessages = [],
 }) => {
   // Roles form state
   const [editingRoleId, setEditingRoleId] = useState<string | undefined>(undefined);
@@ -234,6 +258,7 @@ export const Drawers: React.FC<DrawersProps> = ({
     roles: 'Roles & Rules Studio',
     skills: 'GitHub Skills Loader',
     connectors: 'Context & Connectors',
+    drive: 'Google Drive',
   };
 
   return (
@@ -924,39 +949,59 @@ export const Drawers: React.FC<DrawersProps> = ({
                       </span>
                     </div>
 
-                    <div
-                      className="p-4 rounded-xl border flex items-center justify-between gap-3"
+                    <button
+                      type="button"
+                      onClick={() => onOpenDrawer?.('drive')}
+                      className="w-full p-4 rounded-xl border flex items-center justify-between gap-3 text-left transition-colors hover:bg-white/[0.04] cursor-pointer"
                       style={{
-                        backgroundColor: 'var(--bg-elevated)',
-                        borderColor: 'var(--border-subtle)',
+                        backgroundColor: driveAccessToken ? 'var(--accent-soft)' : 'var(--bg-elevated)',
+                        borderColor: driveAccessToken ? 'var(--accent-border)' : 'var(--border-subtle)',
                       }}
                     >
                       <div className="flex items-center gap-3 min-w-0">
-                        <HardDrive className="w-4 h-4 shrink-0" style={{ color: 'var(--text-muted)' }} />
+                        <HardDrive
+                          className="w-4 h-4 shrink-0"
+                          style={{ color: driveAccessToken ? 'var(--accent-primary)' : 'var(--text-secondary)' }}
+                        />
                         <div className="min-w-0">
                           <div
                             className="text-sm font-medium truncate"
                             style={{ color: 'var(--text-primary)' }}
                           >
-                            Google Drive & Docs
+                            Google Drive &amp; Docs
                           </div>
                           <div
                             className="text-xs truncate"
                             style={{ color: 'var(--text-muted)' }}
                           >
-                            Direct document search & live synthesis
+                            Browse, attach, edit &amp; save Drive files
                           </div>
                         </div>
                       </div>
                       <span
-                        className="text-[11px] font-medium whitespace-nowrap shrink-0"
-                        style={{ color: 'var(--text-muted)' }}
+                        className="inline-flex items-center gap-1.5 text-[11px] font-semibold whitespace-nowrap shrink-0"
+                        style={{ color: driveAccessToken ? '#34D399' : 'var(--accent-primary)' }}
                       >
-                        Connect in V2
+                        {driveAccessToken && <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />}
+                        {driveAccessToken ? 'Open Drive' : 'Connect'}
                       </span>
-                    </div>
+                    </button>
                   </div>
                 </>
+              )}
+
+              {/* GOOGLE DRIVE DRAWER */}
+              {openDrawer === 'drive' && (
+                <GoogleDrivePanel
+                  user={user}
+                  accessToken={driveAccessToken}
+                  onConnectDrive={onConnectDrive || (async () => null)}
+                  onTokenExpired={onDriveTokenExpired || (() => {})}
+                  attachments={attachments}
+                  onAddAttachment={onAddAttachment}
+                  activeThread={activeThread}
+                  activeMessages={activeMessages}
+                />
               )}
             </div>
           </motion.aside>

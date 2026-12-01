@@ -1,7 +1,7 @@
 export type ChatMode = 'normal' | 'debate';
 export type OutputType = 'chat' | 'image' | 'video';
 export type MediaType = 'none' | 'image' | 'svg' | 'video' | 'canvas';
-export type DrawerType = 'roles' | 'skills' | 'connectors' | null;
+export type DrawerType = 'roles' | 'skills' | 'connectors' | 'drive' | null;
 export type CouncilMemberId = 'logic' | 'challenger' | 'verifier' | 'judge' | 'fast';
 
 export type ThemeId =
