@@ -10,6 +10,7 @@ import {
   selectRelevantMemoriesWithBudget,
   selectSkillExcerptsWithBudget,
 } from './contextBudget.ts';
+import { redactSensitiveSecrets } from './ledger.ts';
 import { saveMediaBuffer } from './mediaStore.ts';
 import { sanitizeSvgMarkup } from './urlSafety.ts';
 import {
@@ -141,7 +142,7 @@ function isRetryableError(err: unknown): boolean {
 }
 
 export function sanitizeFriendlyError(err: unknown): string {
-  const raw = err instanceof Error ? err.message : String(err);
+  const raw = redactSensitiveSecrets(err instanceof Error ? err.message : String(err));
   const lower = raw.toLowerCase();
   if (lower.includes('api_key_invalid') || lower.includes('permission_denied') || lower.includes('403')) {
     return 'AI provider access was declined. Please check your API keys in Settings > Secrets.';
@@ -880,6 +881,7 @@ export async function runStrongDebateMode(
 export async function transcribeAudioBuffer(
   audioBase64: string,
   mimeType: string,
+  signal?: AbortSignal,
 ): Promise<{ transcript: string; modelUsed: string }> {
   const ai = getGeminiClient();
   const audioPart = {
@@ -931,23 +933,27 @@ export async function transcribeAudioBuffer(
     }
   };
 
-  const { result, label } = await callWithRetryAndFallback<string>([
-    {
-      label: 'gemini-4-hydrogen',
-      isFallback: false,
-      execute: () => runTranscribeModel('gemini-4-hydrogen', false, true),
-    },
-    {
-      label: 'gemini-3.5-transcribe',
-      isFallback: true,
-      execute: () => runTranscribeModel('gemini-3.5-transcribe', true, false),
-    },
-    {
-      label: 'gemini-3.1-flash-lite',
-      isFallback: true,
-      execute: () => runTranscribeModel('gemini-3.1-flash-lite', true, false),
-    },
-  ]);
+  const { result, label } = await callWithRetryAndFallback<string>(
+    [
+      {
+        label: 'gemini-4-hydrogen',
+        isFallback: false,
+        execute: () => runTranscribeModel('gemini-4-hydrogen', false, true),
+      },
+      {
+        label: 'gemini-3.5-transcribe',
+        isFallback: true,
+        execute: () => runTranscribeModel('gemini-3.5-transcribe', true, false),
+      },
+      {
+        label: 'gemini-3.1-flash-lite',
+        isFallback: true,
+        execute: () => runTranscribeModel('gemini-3.1-flash-lite', true, false),
+      },
+    ],
+    ATTEMPT_TIMEOUT_MS,
+    signal,
+  );
 
   void startedAt;
   return { transcript: result, modelUsed: label };
@@ -977,6 +983,7 @@ export async function generateStudyPack(params: {
   topic: string;
   level: string;
   sourceContext?: string;
+  signal?: AbortSignal;
 }): Promise<StudyPackResult> {
   const ai = getGeminiClient();
   const safeTopic = params.topic.trim().slice(0, 500);
@@ -1093,6 +1100,7 @@ export async function generateStudyPack(params: {
       },
     ],
     28_000,
+    params.signal,
   );
 
   recordDedicatedOperationOutcome({
@@ -1336,6 +1344,7 @@ export interface GenerateStudioImageOptions {
   aspectRatio?: ImageAspectRatio;
   stylePreset?: ImageStylePreset;
   autoEnhance?: boolean;
+  signal?: AbortSignal;
   onProgress?: (ev: MediaProgressEvent) => void;
 }
 
@@ -1430,6 +1439,7 @@ export async function generateStudioImage(
         },
       ],
       28_000,
+      options?.signal,
     );
 
     recordDedicatedOperationOutcome({
@@ -1650,6 +1660,7 @@ export interface GenerateStudioVideoOptions {
   aspectRatio?: VideoAspectRatio;
   motionPreset?: VideoMotionPreset;
   autoEnhance?: boolean;
+  signal?: AbortSignal;
   onProgress?: (ev: MediaProgressEvent) => void;
 }
 
@@ -1779,6 +1790,9 @@ export async function generateStudioVideo(
       interaction.status !== 'failed' &&
       interaction.status !== 'cancelled'
     ) {
+      if (options?.signal?.aborted) {
+        throw new Error('Request aborted by client');
+      }
       const elapsedMs = Date.now() - startedAt;
       if (elapsedMs >= MAX_POLL_WAIT_MS) {
         throw new Error('Video rendering timed out after 3 minutes.');
@@ -1792,7 +1806,21 @@ export async function generateStudioVideo(
         enhancedPrompt,
       });
 
-      await new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS));
+      await new Promise<void>((resolve, reject) => {
+        if (options?.signal?.aborted) {
+          reject(new Error('Request aborted by client'));
+          return;
+        }
+        const onAbort = () => {
+          clearTimeout(pollTimer);
+          reject(new Error('Request aborted by client'));
+        };
+        const pollTimer = setTimeout(() => {
+          options?.signal?.removeEventListener('abort', onAbort);
+          resolve();
+        }, POLL_INTERVAL_MS);
+        options?.signal?.addEventListener('abort', onAbort, { once: true });
+      });
 
       interaction = (await ai.interactions.get(
         interaction.id,
@@ -1839,6 +1867,7 @@ export async function generateStudioVideo(
       const apiKey = process.env.GEMINI_API_KEY?.trim() || '';
       const dlRes = await fetch(videoPart.uri, {
         headers: apiKey ? { 'x-goog-api-key': apiKey } : undefined,
+        signal: options?.signal,
       });
       if (!dlRes.ok) {
         throw new Error(`Failed to fetch generated video asset (HTTP ${dlRes.status}).`);
@@ -1962,6 +1991,7 @@ export interface SynthesizeSpeechParams {
   voiceName?: HumanVoiceName;
   stylePreset?: VoiceStylePreset;
   pitchOffset?: number;
+  signal?: AbortSignal;
 }
 
 export interface SynthesizeSpeechResult {
@@ -2092,6 +2122,9 @@ export async function synthesizeHumanSpeech(
   let lastError: unknown = null;
 
   for (let i = 0; i < attempts.length; i++) {
+    if (params.signal?.aborted) {
+      throw new Error('Request aborted by client');
+    }
     const attempt = attempts[i];
     const attemptStart = Date.now();
     try {
@@ -2126,6 +2159,7 @@ export async function synthesizeHumanSpeech(
             },
           }),
         22_000,
+        params.signal,
       );
 
       const inlineData = response.candidates?.[0]?.content?.parts?.find(
@@ -2166,6 +2200,9 @@ export async function synthesizeHumanSpeech(
       };
     } catch (err) {
       lastError = err;
+      if (params.signal?.aborted) {
+        throw err;
+      }
       recordDedicatedOperationOutcome({
         provider: 'gemini',
         modelId: attempt.model,
@@ -2175,7 +2212,7 @@ export async function synthesizeHumanSpeech(
         fallbackUsed: i > 0,
         err,
       });
-      const msg = err instanceof Error ? err.message : String(err);
+      const msg = redactSensitiveSecrets(err instanceof Error ? err.message : String(err));
       console.error(
         `[TTS] ${attempt.model} (meta=${attempt.useSpeechMetadata}) failed:`,
         msg.slice(0, 260),

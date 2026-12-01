@@ -7,6 +7,17 @@ export const MIN_PLAYBACK_SPEED = 0.6;
 export const MAX_PLAYBACK_SPEED = 1.4;
 export const DEFAULT_PLAYBACK_SPEED = 1.0;
 
+type VoiceAuthHeadersProvider = () => Promise<Record<string, string>>;
+let voiceAuthHeadersProvider: VoiceAuthHeadersProvider | null = null;
+
+/**
+ * Registers an optional async provider that returns auth/session headers for `/api/tts`.
+ * Kept decoupled from Firebase so `voiceEngine.ts` remains safely importable in Node tests.
+ */
+export function setVoiceAuthHeadersProvider(provider: VoiceAuthHeadersProvider | null): void {
+  voiceAuthHeadersProvider = provider;
+}
+
 export type HumanVoiceName = 'Zephyr' | 'Kore' | 'Puck' | 'Charon' | 'Fenrir';
 export type VoiceStylePreset = 'conversational' | 'warm-calm' | 'expressive' | 'studio';
 export type VoiceEngineMode = 'neural' | 'browser';
@@ -744,11 +755,15 @@ async function fetchNeuralAudioBlob(
   activeAbortControllers.add(controller);
 
   try {
+    const authHeaders = voiceAuthHeadersProvider
+      ? await voiceAuthHeadersProvider().catch(() => ({} as Record<string, string>))
+      : {};
     const res = await fetch('/api/tts', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         'x-ultron-session': getOrCreateTtsSessionHeader(),
+        ...authHeaders,
       },
       signal: controller.signal,
       body: JSON.stringify({

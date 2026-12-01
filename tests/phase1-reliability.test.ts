@@ -350,7 +350,8 @@ test('Firebase Auth', 'resolveCallerIdentity & authorizeGenerationRequest fail c
   assert.equal(guestAuth.caller.isAuthenticated, false);
   assert.equal(guestAuth.caller.authFailed, false);
   assert.equal(guestAuth.caller.uid, null);
-  assert.equal(guestAuth.caller.key, 'guest:guest_sess_abc123');
+  assert.equal(guestAuth.caller.key, 'guest:ip:203.0.113.10');
+  assert.equal(guestAuth.caller.sessionId, 'guest_sess_abc123');
 
   // 2. Malformed Authorization header fails closed with HTTP 401 (never downgrades to guest)
   const badHeaderReq = makeMockRequest({

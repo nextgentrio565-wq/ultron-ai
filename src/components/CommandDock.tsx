@@ -45,6 +45,8 @@ import {
 } from '../types/ultron';
 import { sanitizeSpokenTranscript } from '../lib/voiceEngine';
 import { cycleTonePresetId, detectTonePresetId, getTonePreset } from '../lib/cleanText';
+import { auth } from '../lib/firebase';
+import { buildAuthApiHeaders } from '../lib/storage';
 import { MediaStudioBar } from './MediaStudioBar';
 import {
   EASE_OUT_EXPO,
@@ -877,9 +879,10 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
             reader.readAsDataURL(blob);
           });
 
+          const headers = await buildAuthApiHeaders(auth.currentUser);
           const res = await fetch('/api/transcribe', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers,
             body: JSON.stringify({ audioBase64: base64, mimeType: resolvedMime }),
           });
           const data = await res.json();

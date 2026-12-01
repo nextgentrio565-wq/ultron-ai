@@ -5,7 +5,23 @@ import net from 'node:net';
 
 const MAX_RESPONSE_BYTES = 512 * 1024; // 512KB limit
 const FETCH_TIMEOUT_MS = 10_000;
+const DNS_TIMEOUT_MS = 4_000;
 const MAX_REDIRECTS = 3;
+
+const ALLOWED_WEB_PORTS = new Set(['', '80', '443']);
+
+const BLOCKED_BINARY_MIME_PREFIXES = ['image/', 'video/', 'audio/', 'font/'];
+const BLOCKED_BINARY_MIME_TYPES = new Set([
+  'application/pdf',
+  'application/zip',
+  'application/gzip',
+  'application/x-gzip',
+  'application/octet-stream',
+  'application/x-tar',
+  'application/x-7z-compressed',
+  'application/x-rar-compressed',
+  'application/wasm',
+]);
 
 const GITHUB_ALLOWED_HOSTS = new Set([
   'github.com',
@@ -31,6 +47,12 @@ export type DnsAllLookupFn = (
 
 export interface SafeFetchOptions {
   githubOnly?: boolean;
+  /** Optional abort signal for client disconnect or request wall-clock timeout. */
+  signal?: AbortSignal;
+  /** Optional per-hop request timeout override in milliseconds. */
+  timeoutMs?: number;
+  /** Optional DNS lookup timeout override in milliseconds. */
+  dnsTimeoutMs?: number;
   /** Optional DNS resolver override for deterministic testing. */
   lookupAll?: DnsAllLookupFn;
   /** Optional low-level transport hook for deterministic unit tests (receives pinnedAddress). */
@@ -38,6 +60,7 @@ export interface SafeFetchOptions {
     url: URL,
     pinnedAddress: ResolvedPublicAddress,
     timeoutMs: number,
+    signal?: AbortSignal,
   ) => Promise<PinnedHttpResponse>;
 }
 
@@ -195,11 +218,59 @@ export function isBlockedIp(ip: string): boolean {
 
 const defaultLookupAll: DnsAllLookupFn = (hostname) => dns.lookup(hostname, { all: true });
 
+export function isBlockedBinaryContentType(rawContentType: string | string[] | undefined): boolean {
+  const value = Array.isArray(rawContentType) ? rawContentType[0] : rawContentType;
+  if (!value) return false;
+  const mime = value.split(';')[0]?.trim().toLowerCase() || '';
+  if (!mime) return false;
+  if (BLOCKED_BINARY_MIME_TYPES.has(mime)) return true;
+  return BLOCKED_BINARY_MIME_PREFIXES.some((prefix) => mime.startsWith(prefix));
+}
+
+async function lookupWithTimeout(
+  hostname: string,
+  lookupAll: DnsAllLookupFn,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<Array<{ address: string; family: number }>> {
+  if (signal?.aborted) {
+    throw new Error('Request aborted while resolving URL.');
+  }
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
+
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error('DNS lookup timed out while validating URL.'));
+    }, timeoutMs);
+    if (signal) {
+      onAbort = () => reject(new Error('Request aborted while resolving URL.'));
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+  });
+
+  try {
+    return await Promise.race([lookupAll(hostname), timeoutPromise]);
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (signal && onAbort) {
+      signal.removeEventListener('abort', onAbort);
+    }
+  }
+}
+
 export async function resolveAndValidatePublicUrl(
   rawUrl: string,
   githubOnly = false,
   lookupAll: DnsAllLookupFn = defaultLookupAll,
+  signal?: AbortSignal,
+  dnsTimeoutMs = DNS_TIMEOUT_MS,
 ): Promise<ValidatedPublicUrl> {
+  if (signal?.aborted) {
+    throw new Error('Request aborted while validating URL.');
+  }
+
   let parsed: URL;
   try {
     parsed = new URL(rawUrl.trim());
@@ -215,6 +286,15 @@ export async function resolveAndValidatePublicUrl(
   }
   if (parsed.username || parsed.password) {
     throw new Error('URLs with embedded credentials are not permitted.');
+  }
+
+  // Restrict outbound requests to standard web ports (prevent internal service port scanning)
+  if (githubOnly) {
+    if (parsed.port && parsed.port !== '443') {
+      throw new Error('GitHub skill URLs must use standard HTTPS port 443.');
+    }
+  } else if (parsed.port && !ALLOWED_WEB_PORTS.has(parsed.port)) {
+    throw new Error('Only standard HTTP (80) and HTTPS (443) ports are permitted.');
   }
 
   const rawHost = stripIpv6Brackets(parsed.hostname.toLowerCase());
@@ -251,8 +331,14 @@ export async function resolveAndValidatePublicUrl(
 
   let addresses: { address: string; family: number }[];
   try {
-    addresses = await lookupAll(normalizedHost);
-  } catch {
+    addresses = await lookupWithTimeout(normalizedHost, lookupAll, dnsTimeoutMs, signal);
+  } catch (err) {
+    if (
+      err instanceof Error &&
+      (err.message.includes('timed out') || err.message.includes('aborted'))
+    ) {
+      throw err;
+    }
     throw new Error(`Could not resolve hostname: ${normalizedHost}`);
   }
 
@@ -282,14 +368,20 @@ export async function assertSafePublicUrl(
   rawUrl: string,
   githubOnly = false,
   lookupAll?: DnsAllLookupFn,
+  signal?: AbortSignal,
 ): Promise<URL> {
-  const { url } = await resolveAndValidatePublicUrl(rawUrl, githubOnly, lookupAll);
+  const { url } = await resolveAndValidatePublicUrl(rawUrl, githubOnly, lookupAll, signal);
   return url;
 }
 
 export function normalizeGitHubRawUrl(inputUrl: string): string {
   const trimmed = inputUrl.trim();
-  const parsed = new URL(trimmed);
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error('Please enter a valid http(s) URL.');
+  }
   const host = parsed.hostname.toLowerCase();
 
   if (host === 'github.com' || host === 'www.github.com') {
@@ -318,7 +410,12 @@ function executePinnedHttpRequest(
   targetUrl: URL,
   pinnedAddress: ResolvedPublicAddress,
   timeoutMs: number,
+  signal?: AbortSignal,
 ): Promise<PinnedHttpResponse> {
+  if (signal?.aborted) {
+    return Promise.reject(new Error('Request aborted while fetching URL.'));
+  }
+
   return new Promise<PinnedHttpResponse>((resolve, reject) => {
     const isHttps = targetUrl.protocol === 'https:';
     const cleanHost = stripIpv6Brackets(targetUrl.hostname);
@@ -326,16 +423,23 @@ function executePinnedHttpRequest(
     const port = targetUrl.port ? Number.parseInt(targetUrl.port, 10) : defaultPort;
 
     let settled = false;
+    let onAbort: (() => void) | undefined;
+    const cleanup = () => {
+      clearTimeout(deadlineTimer);
+      if (signal && onAbort) {
+        signal.removeEventListener('abort', onAbort);
+      }
+    };
     const finishError = (err: Error) => {
       if (settled) return;
       settled = true;
-      clearTimeout(deadlineTimer);
+      cleanup();
       reject(err);
     };
     const finishOk = (resp: PinnedHttpResponse) => {
       if (settled) return;
       settled = true;
-      clearTimeout(deadlineTimer);
+      cleanup();
       resolve(resp);
     };
 
@@ -387,6 +491,13 @@ function executePinnedHttpRequest(
       req.destroy(new Error('Request timed out while fetching URL.'));
     }, timeoutMs);
 
+    if (signal) {
+      onAbort = () => {
+        req.destroy(new Error('Request aborted while fetching URL.'));
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
     // Defense-in-depth: confirm connected socket peer matches our validated public IP
     req.on('socket', (socket) => {
       socket.on('connect', () => {
@@ -412,6 +523,15 @@ function executePinnedHttpRequest(
           headers: res.headers,
           body: Buffer.alloc(0),
         });
+        return;
+      }
+
+      // Reject binary MIME payloads early before buffering up to MAX_RESPONSE_BYTES
+      if (statusCode >= 200 && statusCode < 300 && isBlockedBinaryContentType(res.headers['content-type'])) {
+        res.destroy();
+        finishError(
+          new Error('Unsupported binary content type. Only text, HTML, Markdown, and JSON pages can be read.'),
+        );
         return;
       }
 
@@ -461,18 +581,30 @@ export async function safeFetchText(
   rawUrl: string,
   options: SafeFetchOptions = {},
 ): Promise<{ text: string; finalUrl: string; contentType: string }> {
+  if (options.signal?.aborted) {
+    throw new Error('Request aborted while fetching URL.');
+  }
+
   let currentUrl = options.githubOnly ? normalizeGitHubRawUrl(rawUrl) : rawUrl.trim();
   const lookupAll = options.lookupAll ?? defaultLookupAll;
   const requestImpl = options.requestImpl ?? executePinnedHttpRequest;
+  const timeoutMs = options.timeoutMs ?? FETCH_TIMEOUT_MS;
+  const dnsTimeoutMs = options.dnsTimeoutMs ?? DNS_TIMEOUT_MS;
 
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+    if (options.signal?.aborted) {
+      throw new Error('Request aborted while fetching URL.');
+    }
+
     const { url: validated, pinnedAddress } = await resolveAndValidatePublicUrl(
       currentUrl,
       options.githubOnly,
       lookupAll,
+      options.signal,
+      dnsTimeoutMs,
     );
 
-    const res = await requestImpl(validated, pinnedAddress, FETCH_TIMEOUT_MS);
+    const res = await requestImpl(validated, pinnedAddress, timeoutMs, options.signal);
 
     if (res.statusCode >= 300 && res.statusCode < 400) {
       const rawLocation = res.headers.location;
@@ -502,6 +634,9 @@ export async function safeFetchText(
     }
 
     const rawContentType = res.headers['content-type'];
+    if (isBlockedBinaryContentType(rawContentType)) {
+      throw new Error('Unsupported binary content type. Only text, HTML, Markdown, and JSON pages can be read.');
+    }
     const contentType =
       (Array.isArray(rawContentType) ? rawContentType[0] : rawContentType) || 'text/plain';
     const decoder = new TextDecoder('utf-8', { fatal: false });

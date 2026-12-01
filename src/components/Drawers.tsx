@@ -25,6 +25,8 @@ import type {
   RoleItem,
   SkillItem,
 } from '../types/ultron';
+import { auth } from '../lib/firebase';
+import { buildAuthApiHeaders } from '../lib/storage';
 import { GoogleDrivePanel } from './GoogleDrivePanel';
 
 interface DrawersProps {
@@ -168,9 +170,10 @@ export const Drawers: React.FC<DrawersProps> = ({
     setSkillError('');
     setPreviewSkill(null);
     try {
+      const headers = await buildAuthApiHeaders(user ?? auth.currentUser);
       const res = await fetch('/api/fetch-skill', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({ url: skillUrl.trim() }),
       });
       const data = await res.json();
@@ -209,9 +212,10 @@ export const Drawers: React.FC<DrawersProps> = ({
     setLoadingUrl(true);
     setUrlError('');
     try {
+      const headers = await buildAuthApiHeaders(user ?? auth.currentUser);
       const res = await fetch('/api/fetch-url', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({ url: webUrl.trim() }),
       });
       const data = await res.json();

@@ -2,6 +2,8 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Loader2, Mic, MicOff, Send, Volume2, VolumeX, X } from 'lucide-react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { cleanTextForSpeech, sanitizeSpokenTranscript, stopAllSpeech } from '../lib/voiceEngine';
+import { auth } from '../lib/firebase';
+import { buildAuthApiHeaders } from '../lib/storage';
 import {
   EASE_PANEL,
   TACTILE_HOVER,
@@ -369,9 +371,10 @@ export const LiveVoiceOrb: React.FC<LiveVoiceOrbProps> = ({
             reader.onerror = () => reject(new Error('Could not read audio'));
             reader.readAsDataURL(blob);
           });
+          const headers = await buildAuthApiHeaders(auth.currentUser);
           const res = await fetch('/api/transcribe', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers,
             body: JSON.stringify({ audioBase64: base64, mimeType }),
           });
           const data = await res.json();

@@ -33,7 +33,7 @@ service cloud.firestore {
     }
 
     function isValidMode(val) {
-      return val is string && (val == 'normal' || val == 'debate');
+      return val is string && (val == 'normal' || val == 'fast' || val == 'debate');
     }
 
     function isValidOutputType(val) {
@@ -60,6 +60,17 @@ service cloud.firestore {
 
     function isValidAutoVoiceMode(val) {
       return val is string && (val == 'off' || val == 'judge-only' || val == 'debate-and-judge');
+    }
+
+    function isValidThreadLabel(val) {
+      return val is string && val.size() <= 32 && (
+        val == '' ||
+        val == 'work' ||
+        val == 'research' ||
+        val == 'personal' ||
+        val == 'code' ||
+        val == 'ideas'
+      );
     }
 
     // --- Validation Blueprints (Pillar 2: Anti-Update-Gap) ---
@@ -106,13 +117,14 @@ service cloud.firestore {
 
     function isValidChatThread(data) {
       return data.keys().hasAll(['ownerId', 'title', 'mode', 'outputType', 'roleId', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['ownerId', 'title', 'mode', 'outputType', 'roleId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'title', 'mode', 'outputType', 'roleId', 'label', 'createdAt', 'updatedAt'])
         && isValidId(data.ownerId)
         && data.ownerId == request.auth.uid
         && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
         && isValidMode(data.mode)
         && isValidOutputType(data.outputType)
         && isValidId(data.roleId)
+        && (!('label' in data) || isValidThreadLabel(data.label))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -186,7 +198,7 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
-    // --- Collection: /users/{userId} (Pillar 6: Private PII Isolation, No List) ---
+    // --- Collection: /users/{userId} (Pillar 6: Private PII Isolation, No List, Immutable Financial Fields) ---
     match /users/{userId} {
       allow get: if isSignedIn() && isValidId(userId) && isOwner(userId);
       allow list: if false;
@@ -194,6 +206,7 @@ service cloud.firestore {
         && isValidId(userId)
         && isOwner(userId)
         && isValidUserProfile(incoming(), userId)
+        && incoming().creditsRemaining == 25
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
       allow update: if isVerifiedUser()
@@ -201,13 +214,15 @@ service cloud.firestore {
         && isValidUserProfile(incoming(), userId)
         && isOwner(userId)
         && incoming().uid == existing().uid
+        && incoming().creditsRemaining == existing().creditsRemaining
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          // Action: UpdateProfileOrCredits
-          incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'creditsRemaining', 'updatedAt'])
+          // Action: UpdateProfileOnly (creditsRemaining is protected and server-managed)
+          incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'updatedAt'])
         );
-      allow delete: if isVerifiedUser() && isValidId(userId) && isOwner(userId);
+      // Disallow client deletion of user profile documents to prevent delete-and-recreate credit resets
+      allow delete: if false;
     }
 
     // --- Collection: /userSettings/{userId} (Private Preferences & Personal Intelligence) ---
@@ -257,7 +272,7 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && (
           // Action: UpdateThreadMetadata
-          incoming().diff(existing()).affectedKeys().hasOnly(['title', 'mode', 'outputType', 'roleId', 'updatedAt'])
+          incoming().diff(existing()).affectedKeys().hasOnly(['title', 'mode', 'outputType', 'roleId', 'label', 'updatedAt'])
         );
       allow delete: if isVerifiedUser() && isValidId(threadId) && existing().ownerId == request.auth.uid;
 

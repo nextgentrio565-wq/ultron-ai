@@ -42,20 +42,52 @@ function escapeDriveQueryLiteral(value: string): string {
 
 async function parseDriveError(res: Response, fallback: string): Promise<Error> {
   let detail = fallback;
+  let reason = '';
   try {
-    const json = (await res.json()) as { error?: { message?: string } };
+    const json = (await res.json()) as {
+      error?: { message?: string; errors?: Array<{ reason?: string }> };
+    };
     if (json?.error?.message) {
       detail = json.error.message;
+    }
+    if (json?.error?.errors?.[0]?.reason) {
+      reason = String(json.error.errors[0].reason);
     }
   } catch {
     // Ignore parse failures
   }
-  if (res.status === 401 || (res.status === 403 && /insufficient|scope|auth|credential/i.test(detail))) {
+
+  if (res.status === 401) {
     return new DriveAuthError(
-      'Your Google Drive session expired or needs permission. Please sign in with Google again.',
+      'Your Google Drive session expired. Please reconnect Google Drive.',
       res.status,
     );
   }
+
+  if (res.status === 403) {
+    const isFileLevelScopeLimit =
+      reason === 'appNotAuthorizedToFile' ||
+      reason === 'insufficientFilePermissions' ||
+      reason === 'cannotModify' ||
+      /not authorized to access this file|insufficient permissions for this file|does not have write access/i.test(
+        detail,
+      );
+    if (isFileLevelScopeLimit) {
+      return new Error(
+        'Under least-privilege Google Drive permissions, Ultron can only edit, rename, or delete files created or uploaded through Ultron. Existing Drive files remain readable and attachable.',
+      );
+    }
+    if (
+      reason === 'insufficientPermissions' ||
+      /insufficient|scope|auth|credential/i.test(detail)
+    ) {
+      return new DriveAuthError(
+        'Your Google Drive session expired or needs permission. Please reconnect Google Drive.',
+        res.status,
+      );
+    }
+  }
+
   return new Error(detail);
 }
 

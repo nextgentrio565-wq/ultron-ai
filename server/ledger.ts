@@ -7,10 +7,16 @@ import { getAuth, type DecodedIdToken } from 'firebase-admin/auth';
 const RATE_WINDOW_MS = 60_000;
 const RATE_MAX_REQUESTS = 30;
 const RATE_CLEANUP_INTERVAL_MS = 5 * 60_000;
+const MAX_BUCKETS_PER_ENDPOINT = 10_000;
 
 interface RateLimitRecord {
   updatedAt: number;
   requestTimestamps: number[];
+}
+
+interface EndpointRateStore {
+  windowMs: number;
+  buckets: Map<string, RateLimitRecord>;
 }
 
 export interface CallerIdentity {
@@ -19,6 +25,8 @@ export interface CallerIdentity {
   isAuthenticated: boolean;
   authFailed?: boolean;
   authError?: string;
+  /** Optional sanitized client session correlation ID (never used as a security/rate-limit identity). */
+  sessionId?: string;
 }
 
 export interface RateCheckResult {
@@ -28,6 +36,7 @@ export interface RateCheckResult {
   caller: CallerIdentity;
   rateLimitRemaining: number;
   rateLimitMax: number;
+  retryAfterSec?: number;
 }
 
 export type FirebaseIdTokenVerifier = (
@@ -35,15 +44,81 @@ export type FirebaseIdTokenVerifier = (
   checkRevoked: boolean,
 ) => Promise<DecodedIdToken>;
 
-const rateStore = new Map<string, RateLimitRecord>();
+export interface CallerVerificationOptions {
+  checkRevoked?: boolean;
+  expectedProjectId?: string;
+  verifier?: FirebaseIdTokenVerifier;
+}
 
-// Periodically evict stale rate-limit buckets without changing rate-limit rules
+export interface EndpointRateLimitOptions extends CallerVerificationOptions {
+  maxRequests: number;
+  windowMs?: number;
+  errorMessage?: string;
+  /** Optional custom clock for deterministic tests. */
+  nowMs?: number;
+}
+
+/**
+ * Redacts API keys, bearer tokens, and secret query/header values from logs and error strings.
+ */
+export function redactSensitiveSecrets(input: unknown): string {
+  const text = typeof input === 'string' ? input : String(input ?? '');
+  if (!text) return '';
+  return text
+    .replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, '[REDACTED_KEY]')
+    .replace(/\bsk-(?:proj-|or-v1-|ant-)?[0-9A-Za-z_-]{16,}\b/g, '[REDACTED_KEY]')
+    .replace(/\bgsk_[0-9A-Za-z_-]{16,}\b/g, '[REDACTED_KEY]')
+    .replace(/\bhf_[0-9A-Za-z_-]{16,}\b/g, '[REDACTED_KEY]')
+    .replace(/\bgh[pousr]_[0-9A-Za-z_-]{16,}\b/g, '[REDACTED_KEY]')
+    .replace(/\bxai-[0-9A-Za-z_-]{16,}\b/g, '[REDACTED_KEY]')
+    .replace(/(\bBearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1[REDACTED_TOKEN]')
+    .replace(
+      /(\b(?:api[_-]?key|x-api-key|x-goog-api-key|access[_-]?token|refresh[_-]?token|client[_-]?secret|key|token)\s*[=:]\s*["']?)[^\s&"',;}\])]{6,}/gi,
+      '$1[REDACTED]',
+    );
+}
+
+/**
+ * Extracts and normalizes the server-observed client IP address from Express.
+ * Never trusts spoofable client session headers.
+ */
+export function extractNormalizedClientIp(req: Request): string {
+  const raw = (req.ip || req.socket?.remoteAddress || '').trim();
+  const unwrapped = raw.replace(/^::ffff:/i, '');
+  const sanitized = unwrapped.replace(/[^a-zA-Z0-9_.:-]/g, '').slice(0, 64);
+  return sanitized || 'unknown';
+}
+
+const endpointRateStores = new Map<string, EndpointRateStore>();
+
+function getOrCreateEndpointStore(bucketName: string, windowMs: number): EndpointRateStore {
+  const existing = endpointRateStores.get(bucketName);
+  if (existing) {
+    existing.windowMs = windowMs;
+    return existing;
+  }
+  const created: EndpointRateStore = {
+    windowMs,
+    buckets: new Map<string, RateLimitRecord>(),
+  };
+  endpointRateStores.set(bucketName, created);
+  return created;
+}
+
+export function resetRateLimitStoresForTesting(): void {
+  endpointRateStores.clear();
+}
+
+// Periodically evict stale rate-limit buckets across all endpoints to bound memory growth
 const rateStoreCleanupTimer = setInterval(() => {
-  const cutoff = Date.now() - RATE_WINDOW_MS;
-  for (const [key, record] of rateStore.entries()) {
-    record.requestTimestamps = record.requestTimestamps.filter((ts) => ts > cutoff);
-    if (record.requestTimestamps.length === 0 && record.updatedAt < cutoff) {
-      rateStore.delete(key);
+  const now = Date.now();
+  for (const store of endpointRateStores.values()) {
+    const cutoff = now - store.windowMs;
+    for (const [key, record] of store.buckets.entries()) {
+      record.requestTimestamps = record.requestTimestamps.filter((ts) => ts > cutoff);
+      if (record.requestTimestamps.length === 0 && record.updatedAt < cutoff) {
+        store.buckets.delete(key);
+      }
     }
   }
 }, RATE_CLEANUP_INTERVAL_MS);
@@ -106,11 +181,7 @@ export function getConfiguredFirebaseProjectId(): string {
  */
 export async function verifyFirebaseIdToken(
   token: string,
-  options?: {
-    checkRevoked?: boolean;
-    expectedProjectId?: string;
-    verifier?: FirebaseIdTokenVerifier;
-  },
+  options?: CallerVerificationOptions,
 ): Promise<{ uid: string; decoded: DecodedIdToken }> {
   const trimmed = typeof token === 'string' ? token.trim() : '';
   if (!trimmed || trimmed.split('.').length !== 3 || trimmed.length > 16_384) {
@@ -165,19 +236,15 @@ export async function verifyFirebaseIdToken(
 
 /**
  * Resolves caller identity using genuine Firebase ID-token verification when an
- * `Authorization` header is presented, or a scoped guest session key when unauthenticated.
+ * `Authorization` header is presented, or a server-observed IP-bound guest key when unauthenticated.
  *
  * Fails closed (`authFailed: true`) whenever an `Authorization` header is present but
  * malformed, expired, wrong-project, revoked, or fails cryptographic signature verification.
- * Never trusts client-supplied UID values.
+ * Never trusts client-supplied UID values or spoofable `X-Ultron-Session` headers for rate limiting.
  */
 export async function resolveCallerIdentity(
   req: Request,
-  options?: {
-    checkRevoked?: boolean;
-    expectedProjectId?: string;
-    verifier?: FirebaseIdTokenVerifier;
-  },
+  options?: CallerVerificationOptions,
 ): Promise<CallerIdentity> {
   const authHeader = (req.header('authorization') || '').trim();
   if (authHeader) {
@@ -212,48 +279,69 @@ export async function resolveCallerIdentity(
     }
   }
 
+  const clientIp = extractNormalizedClientIp(req);
   const rawSession = (req.header('x-ultron-session') || '').trim();
   const safeSession =
-    rawSession && /^[a-zA-Z0-9_-]{6,80}$/.test(rawSession)
-      ? rawSession
-      : (req.ip || 'local').replace(/[^a-zA-Z0-9_.:-]/g, '').slice(0, 64) || 'guest';
+    rawSession && /^[a-zA-Z0-9_-]{6,80}$/.test(rawSession) ? rawSession : undefined;
 
   return {
-    key: `guest:${safeSession}`,
+    key: `guest:ip:${clientIp}`,
     uid: null,
     isAuthenticated: false,
     authFailed: false,
+    ...(safeSession ? { sessionId: safeSession } : {}),
   };
 }
 
-function getOrCreateRecord(key: string): RateLimitRecord {
-  const existing = rateStore.get(key);
-  if (existing) return existing;
+function getOrCreateRecord(store: EndpointRateStore, key: string, now: number): RateLimitRecord {
+  const existing = store.buckets.get(key);
+  if (existing) {
+    // Refresh insertion order for O(1) oldest-entry eviction under cap
+    store.buckets.delete(key);
+    store.buckets.set(key, existing);
+    return existing;
+  }
+
+  if (store.buckets.size >= MAX_BUCKETS_PER_ENDPOINT) {
+    const cutoff = now - store.windowMs;
+    for (const [candidateKey, record] of store.buckets.entries()) {
+      record.requestTimestamps = record.requestTimestamps.filter((ts) => ts > cutoff);
+      if (record.requestTimestamps.length === 0 && record.updatedAt < cutoff) {
+        store.buckets.delete(candidateKey);
+      }
+      if (store.buckets.size < MAX_BUCKETS_PER_ENDPOINT) break;
+    }
+    while (store.buckets.size >= MAX_BUCKETS_PER_ENDPOINT) {
+      const oldestKey = store.buckets.keys().next().value;
+      if (oldestKey === undefined) break;
+      store.buckets.delete(oldestKey);
+    }
+  }
+
   const fresh: RateLimitRecord = {
-    updatedAt: Date.now(),
+    updatedAt: now,
     requestTimestamps: [],
   };
-  rateStore.set(key, fresh);
+  store.buckets.set(key, fresh);
   return fresh;
 }
 
-function pruneWindow(record: RateLimitRecord, now: number): void {
-  const cutoff = now - RATE_WINDOW_MS;
+function pruneWindow(record: RateLimitRecord, now: number, windowMs: number): void {
+  const cutoff = now - windowMs;
   record.requestTimestamps = record.requestTimestamps.filter((ts) => ts > cutoff);
 }
 
 /**
- * Verifies caller identity (failing closed on invalid Bearer tokens) and validates
- * sliding-window rate limits server-side before generation starts.
+ * Verifies caller identity (failing closed on invalid Bearer tokens) and enforces a
+ * bounded sliding-window rate limit for the specified endpoint bucket.
  */
-export async function authorizeGenerationRequest(
+export async function consumeEndpointRateLimit(
+  bucketName: string,
   req: Request,
-  options?: {
-    checkRevoked?: boolean;
-    expectedProjectId?: string;
-    verifier?: FirebaseIdTokenVerifier;
-  },
+  options: EndpointRateLimitOptions,
 ): Promise<RateCheckResult> {
+  const windowMs = options.windowMs ?? RATE_WINDOW_MS;
+  const maxRequests = Math.max(1, Math.trunc(options.maxRequests));
   const caller = await resolveCallerIdentity(req, options);
   if (caller.authFailed) {
     return {
@@ -262,22 +350,28 @@ export async function authorizeGenerationRequest(
       error: caller.authError || 'Invalid or expired authentication token.',
       caller,
       rateLimitRemaining: 0,
-      rateLimitMax: RATE_MAX_REQUESTS,
+      rateLimitMax: maxRequests,
     };
   }
 
-  const record = getOrCreateRecord(caller.key);
-  const now = Date.now();
-  pruneWindow(record, now);
+  const now = options.nowMs ?? Date.now();
+  const store = getOrCreateEndpointStore(bucketName, windowMs);
+  const record = getOrCreateRecord(store, caller.key, now);
+  pruneWindow(record, now, windowMs);
 
-  if (record.requestTimestamps.length >= RATE_MAX_REQUESTS) {
+  if (record.requestTimestamps.length >= maxRequests) {
+    const oldestInWindow = record.requestTimestamps[0] ?? now;
+    const retryAfterSec = Math.max(1, Math.ceil((oldestInWindow + windowMs - now) / 1000));
     return {
       ok: false,
       status: 429,
-      error: 'Too many requests in the past minute. Please wait a few seconds before trying again.',
+      error:
+        options.errorMessage ||
+        'Too many requests in the past minute. Please wait a few seconds before trying again.',
       caller,
       rateLimitRemaining: 0,
-      rateLimitMax: RATE_MAX_REQUESTS,
+      rateLimitMax: maxRequests,
+      retryAfterSec,
     };
   }
 
@@ -288,7 +382,24 @@ export async function authorizeGenerationRequest(
     ok: true,
     status: 200,
     caller,
-    rateLimitRemaining: Math.max(0, RATE_MAX_REQUESTS - record.requestTimestamps.length),
-    rateLimitMax: RATE_MAX_REQUESTS,
+    rateLimitRemaining: Math.max(0, maxRequests - record.requestTimestamps.length),
+    rateLimitMax: maxRequests,
   };
+}
+
+/**
+ * Verifies caller identity (failing closed on invalid Bearer tokens) and validates
+ * sliding-window rate limits server-side before generation starts.
+ */
+export async function authorizeGenerationRequest(
+  req: Request,
+  options?: CallerVerificationOptions,
+): Promise<RateCheckResult> {
+  return consumeEndpointRateLimit('generation', req, {
+    ...options,
+    maxRequests: RATE_MAX_REQUESTS,
+    windowMs: RATE_WINDOW_MS,
+    errorMessage:
+      'Too many requests in the past minute. Please wait a few seconds before trying again.',
+  });
 }

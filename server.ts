@@ -33,7 +33,12 @@ import {
   VideoMotionPreset,
   VoiceStylePreset,
 } from './server/aiEngine.ts';
-import { authorizeGenerationRequest, resolveCallerIdentity } from './server/ledger.ts';
+import {
+  CallerVerificationOptions,
+  consumeEndpointRateLimit,
+  RateCheckResult,
+  redactSensitiveSecrets,
+} from './server/ledger.ts';
 import { resolveMediaAssetPath } from './server/mediaStore.ts';
 import {
   analyzeSkillInjectionRisk,
@@ -57,8 +62,54 @@ const ALLOWED_AUDIO_MIMES = new Set([
 ]);
 
 const SSE_KEEPALIVE_INTERVAL_MS = 15_000;
-const RATE_BUCKET_CLEANUP_INTERVAL_MS = 5 * 60_000;
 const RATE_WINDOW_MS = 60_000;
+
+export interface ApiRouteTimeouts {
+  chatNormalMs: number;
+  chatDebateMs: number;
+  studyPackMs: number;
+  transcribeMs: number;
+  polishMs: number;
+  trainMs: number;
+  evolveMs: number;
+  ttsMs: number;
+  fetchSkillMs: number;
+  fetchUrlMs: number;
+  mediaImageMs: number;
+  mediaVideoMs: number;
+}
+
+const DEFAULT_ROUTE_TIMEOUTS: ApiRouteTimeouts = {
+  chatNormalMs: 90_000,
+  chatDebateMs: 180_000,
+  studyPackMs: 45_000,
+  transcribeMs: 30_000,
+  polishMs: 20_000,
+  trainMs: 25_000,
+  evolveMs: 25_000,
+  ttsMs: 25_000,
+  fetchSkillMs: 15_000,
+  fetchUrlMs: 15_000,
+  mediaImageMs: 60_000,
+  mediaVideoMs: 180_000,
+};
+
+export interface ApiAppDeps {
+  callerVerificationOptions?: CallerVerificationOptions;
+  timeouts?: Partial<ApiRouteTimeouts>;
+  runNormalMode: typeof runNormalMode;
+  runStrongDebateMode: typeof runStrongDebateMode;
+  transcribeAudioBuffer: typeof transcribeAudioBuffer;
+  generateStudyPack: typeof generateStudyPack;
+  polishUserPrompt: typeof polishUserPrompt;
+  distillTrainingRule: typeof distillTrainingRule;
+  reflectAndEvolveMemory: typeof reflectAndEvolveMemory;
+  synthesizeHumanSpeech: typeof synthesizeHumanSpeech;
+  generateStudioImage: typeof generateStudioImage;
+  generateStudioVideo: typeof generateStudioVideo;
+  safeFetchText: typeof safeFetchText;
+  resolveMediaAssetPath: typeof resolveMediaAssetPath;
+}
 
 function attachSseKeepalive(
   res: express.Response,
@@ -88,35 +139,118 @@ function attachSseKeepalive(
   return cleanup;
 }
 
-async function startServer() {
-  const app = express();
-  app.use(express.json({ limit: '8mb' }));
+interface RequestAbortGuard {
+  signal: AbortSignal;
+  timedOut: () => boolean;
+  clientAborted: () => boolean;
+  cleanup: () => void;
+}
 
-  const polishRateBuckets = new Map<string, number[]>();
-  const trainRateBuckets = new Map<string, number[]>();
-  const ttsRateBuckets = new Map<string, number[]>();
-  const evolveRateBuckets = new Map<string, number[]>();
+function createRequestAbortGuard(res: express.Response, timeoutMs: number): RequestAbortGuard {
+  const controller = new AbortController();
+  let didTimeout = false;
+  let didClientAbort = false;
+  let cleaned = false;
 
-  // Periodically prune stale caller keys every 5 minutes to prevent unbounded memory growth
-  const rateCleanupTimer = setInterval(() => {
-    const cutoff = Date.now() - RATE_WINDOW_MS;
-    for (const bucketMap of [
-      polishRateBuckets,
-      trainRateBuckets,
-      ttsRateBuckets,
-      evolveRateBuckets,
-    ]) {
-      for (const [key, timestamps] of bucketMap.entries()) {
-        const fresh = timestamps.filter((ts) => ts > cutoff);
-        if (fresh.length === 0) {
-          bucketMap.delete(key);
-        } else if (fresh.length !== timestamps.length) {
-          bucketMap.set(key, fresh);
-        }
-      }
+  const timer = setTimeout(() => {
+    didTimeout = true;
+    controller.abort();
+  }, timeoutMs);
+  timer.unref?.();
+
+  const onClose = () => {
+    if (!res.writableEnded && !didTimeout) {
+      didClientAbort = true;
+      controller.abort();
     }
-  }, RATE_BUCKET_CLEANUP_INTERVAL_MS);
-  rateCleanupTimer.unref?.();
+    cleanup();
+  };
+
+  res.on('close', onClose);
+
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    clearTimeout(timer);
+    res.off('close', onClose);
+  };
+
+  return {
+    signal: controller.signal,
+    timedOut: () => didTimeout,
+    clientAborted: () => didClientAbort,
+    cleanup,
+  };
+}
+
+function applyRateLimitHeaders(res: express.Response, check: RateCheckResult): void {
+  res.setHeader('X-RateLimit-Limit', String(check.rateLimitMax));
+  res.setHeader('X-RateLimit-Remaining', String(check.rateLimitRemaining));
+  if (check.status === 429) {
+    res.setHeader('Retry-After', String(check.retryAfterSec ?? 60));
+  }
+}
+
+export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Express {
+  const deps: ApiAppDeps = {
+    runNormalMode,
+    runStrongDebateMode,
+    transcribeAudioBuffer,
+    generateStudyPack,
+    polishUserPrompt,
+    distillTrainingRule,
+    reflectAndEvolveMemory,
+    synthesizeHumanSpeech,
+    generateStudioImage,
+    generateStudioVideo,
+    safeFetchText,
+    resolveMediaAssetPath,
+    ...customDeps,
+  };
+  const timeouts: ApiRouteTimeouts = {
+    ...DEFAULT_ROUTE_TIMEOUTS,
+    ...(customDeps.timeouts || {}),
+  };
+
+  const app = express();
+  app.set('trust proxy', 1);
+  app.disable('x-powered-by');
+
+  // Baseline security response headers (preserving iframe embedding for AI Studio preview)
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('X-Permitted-Cross-Domain-Policies', 'none');
+    next();
+  });
+
+  // Per-route JSON body size limits (replacing single global 8MB parser)
+  const jsonSmall = express.json({ limit: '128kb' });
+  const jsonChat = express.json({ limit: '1mb' });
+  const jsonAudio = express.json({ limit: '7mb' });
+
+  async function enforceEndpointGate(
+    req: express.Request,
+    res: express.Response,
+    bucketName: string,
+    maxRequests: number,
+    errorMessage: string,
+  ): Promise<RateCheckResult | null> {
+    const check = await consumeEndpointRateLimit(bucketName, req, {
+      ...deps.callerVerificationOptions,
+      maxRequests,
+      windowMs: RATE_WINDOW_MS,
+      errorMessage,
+    });
+    if (check.status !== 401) {
+      applyRateLimitHeaders(res, check);
+    }
+    if (!check.ok) {
+      res.status(check.status).json({ error: check.error });
+      return null;
+    }
+    return check;
+  }
 
   app.get('/api/health', (_req, res) => {
     const router = getDefaultModelRouter();
@@ -155,7 +289,16 @@ async function startServer() {
   });
 
   // Exam & Concept Study Pack Generator
-  app.post('/api/study-pack', async (req, res) => {
+  app.post('/api/study-pack', jsonSmall, async (req, res) => {
+    const gate = await enforceEndpointGate(
+      req,
+      res,
+      'generation',
+      30,
+      'Too many requests in the past minute. Please wait a few seconds before trying again.',
+    );
+    if (!gate) return;
+
     const topic = typeof req.body?.topic === 'string' ? req.body.topic.trim() : '';
     const level = typeof req.body?.level === 'string' ? req.body.level.trim() : 'University';
     const sourceContext =
@@ -166,23 +309,41 @@ async function startServer() {
       return;
     }
 
-    const authz = await authorizeGenerationRequest(req);
-    if (!authz.ok) {
-      res.status(authz.status).json({ error: authz.error });
-      return;
-    }
-
+    const guard = createRequestAbortGuard(res, timeouts.studyPackMs);
     try {
-      const pack = await generateStudyPack({ topic, level, sourceContext });
-      res.json(pack);
+      const pack = await deps.generateStudyPack({
+        topic,
+        level,
+        sourceContext,
+        signal: guard.signal,
+      });
+      if (!guard.clientAborted() && !res.headersSent) {
+        res.json(pack);
+      }
     } catch (err) {
+      if (guard.clientAborted() || res.headersSent) return;
+      if (guard.timedOut()) {
+        res.status(504).json({ error: 'Study pack generation timed out. Please try again.' });
+        return;
+      }
       res.status(503).json({ error: sanitizeFriendlyError(err) });
+    } finally {
+      guard.cleanup();
     }
   });
 
   // Streaming Chat & 4-AI Strong Debate Endpoint (SSE)
-  app.post('/api/chat', async (req, res) => {
-    const body = req.body as Partial<ChatRequestPayload>;
+  app.post('/api/chat', jsonChat, async (req, res) => {
+    const gate = await enforceEndpointGate(
+      req,
+      res,
+      'generation',
+      30,
+      'Too many requests in the past minute. Please wait a few seconds before trying again.',
+    );
+    if (!gate) return;
+
+    const body = (req.body || {}) as Partial<ChatRequestPayload>;
     const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
 
     if (!prompt || prompt.length > 50_000) {
@@ -192,11 +353,6 @@ async function startServer() {
 
     const mode: 'normal' | 'fast' | 'debate' =
       body.mode === 'debate' ? 'debate' : body.mode === 'fast' ? 'fast' : 'normal';
-    const authz = await authorizeGenerationRequest(req);
-    if (!authz.ok) {
-      res.status(authz.status).json({ error: authz.error });
-      return;
-    }
     const history = Array.isArray(body.history)
       ? body.history
           .filter(
@@ -248,21 +404,18 @@ async function startServer() {
     res.flushHeaders?.();
     const stopKeepalive = attachSseKeepalive(res);
 
-    const clientAbortController = new AbortController();
-    res.on('close', () => {
-      stopKeepalive();
-      if (!res.writableEnded) {
-        clientAbortController.abort();
-      }
-    });
+    const guard = createRequestAbortGuard(
+      res,
+      mode === 'debate' ? timeouts.chatDebateMs : timeouts.chatNormalMs,
+    );
 
     const writer = {
       send: (event: string, data: unknown) => {
-        if (!res.writableEnded && !clientAbortController.signal.aborted) {
+        if (!res.writableEnded && !guard.signal.aborted) {
           res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
         }
       },
-      isClosed: () => res.writableEnded || clientAbortController.signal.aborted,
+      isClosed: () => res.writableEnded || guard.signal.aborted,
     };
 
     const payload: ChatRequestPayload = {
@@ -279,18 +432,19 @@ async function startServer() {
 
     try {
       if (mode === 'debate') {
-        await runStrongDebateMode(payload, writer, undefined, clientAbortController.signal);
+        await deps.runStrongDebateMode(payload, writer, undefined, guard.signal);
       } else {
-        await runNormalMode(payload, writer, undefined, clientAbortController.signal);
+        await deps.runNormalMode(payload, writer, undefined, guard.signal);
       }
     } catch (err) {
-      if (!clientAbortController.signal.aborted) {
-        writer.send('error', {
-          message: sanitizeFriendlyError(err),
-          retryable: true,
-        });
+      if (!guard.clientAborted() && !res.writableEnded) {
+        const message = guard.timedOut()
+          ? 'The AI response timed out. Click Retry for a fresh attempt.'
+          : sanitizeFriendlyError(err);
+        res.write(`event: error\ndata: ${JSON.stringify({ message, retryable: true })}\n\n`);
       }
     } finally {
+      guard.cleanup();
       stopKeepalive();
       if (!res.writableEnded) {
         res.end();
@@ -298,8 +452,17 @@ async function startServer() {
     }
   });
 
-  // Audio Transcription Backup Endpoint (MediaRecorder -> Gemini)
-  app.post('/api/transcribe', async (req, res) => {
+  // Audio Transcription Backup Endpoint (MediaRecorder -> Gemini) — Rate-Limited & Timeout-Bounded
+  app.post('/api/transcribe', jsonAudio, async (req, res) => {
+    const gate = await enforceEndpointGate(
+      req,
+      res,
+      'transcribe',
+      15,
+      'Audio transcription rate limit reached. Please wait a moment before recording again.',
+    );
+    if (!gate) return;
+
     const audioBase64 = typeof req.body?.audioBase64 === 'string' ? req.body.audioBase64.trim() : '';
     const rawMime = typeof req.body?.mimeType === 'string' ? req.body.mimeType.trim().toLowerCase() : 'audio/webm';
     const baseMime = rawMime.split(';')[0] || 'audio/webm';
@@ -313,22 +476,35 @@ async function startServer() {
       return;
     }
 
-    const caller = await resolveCallerIdentity(req);
-    if (caller.authFailed) {
-      res.status(401).json({ error: caller.authError || 'Invalid or expired authentication token.' });
-      return;
-    }
-
+    const guard = createRequestAbortGuard(res, timeouts.transcribeMs);
     try {
-      const result = await transcribeAudioBuffer(audioBase64, baseMime);
-      res.json(result);
+      const result = await deps.transcribeAudioBuffer(audioBase64, baseMime, guard.signal);
+      if (!guard.clientAborted() && !res.headersSent) {
+        res.json(result);
+      }
     } catch (err) {
+      if (guard.clientAborted() || res.headersSent) return;
+      if (guard.timedOut()) {
+        res.status(504).json({ error: 'Audio transcription timed out. Please try again.' });
+        return;
+      }
       res.status(503).json({ error: sanitizeFriendlyError(err) });
+    } finally {
+      guard.cleanup();
     }
   });
 
   // Fast Smart Prompt Editor, Auto-Fix & Strong Debate Prompt Emphasizer Endpoint
-  app.post('/api/polish-prompt', async (req, res) => {
+  app.post('/api/polish-prompt', jsonSmall, async (req, res) => {
+    const gate = await enforceEndpointGate(
+      req,
+      res,
+      'polish',
+      45,
+      'Prompt polish rate limit reached. Please wait a moment.',
+    );
+    if (!gate) return;
+
     const rawPrompt = typeof req.body?.prompt === 'string' ? req.body.prompt.trim() : '';
     const mode: PolishPromptMode =
       req.body?.mode === 'autofix'
@@ -342,42 +518,39 @@ async function startServer() {
       return;
     }
 
-    const caller = await resolveCallerIdentity(req);
-    if (caller.authFailed) {
-      res.status(401).json({ error: caller.authError || 'Invalid or expired authentication token.' });
-      return;
-    }
-    const now = Date.now();
-    const recent = (polishRateBuckets.get(caller.key) || []).filter((ts) => ts > now - 60_000);
-    if (recent.length >= 45) {
-      res.status(429).json({ error: 'Prompt polish rate limit reached. Please wait a moment.' });
-      return;
-    }
-    recent.push(now);
-    polishRateBuckets.set(caller.key, recent);
-
-    const abortController = new AbortController();
-    res.on('close', () => {
-      if (!res.writableEnded) {
-        abortController.abort();
-      }
-    });
-
+    const guard = createRequestAbortGuard(res, timeouts.polishMs);
     try {
-      const result = await polishUserPrompt({
+      const result = await deps.polishUserPrompt({
         prompt: rawPrompt,
         mode,
-        signal: abortController.signal,
+        signal: guard.signal,
       });
-      res.json(result);
+      if (!guard.clientAborted() && !res.headersSent) {
+        res.json(result);
+      }
     } catch (err) {
-      if (abortController.signal.aborted) return;
+      if (guard.clientAborted() || res.headersSent) return;
+      if (guard.timedOut()) {
+        res.status(504).json({ error: 'Prompt polish timed out. Please try again.' });
+        return;
+      }
       res.status(503).json({ error: sanitizeFriendlyError(err) });
+    } finally {
+      guard.cleanup();
     }
   });
 
   // Interactive Response Style Trainer Endpoint (distills user coaching or ideal examples into permanent rules)
-  app.post('/api/train-style', async (req, res) => {
+  app.post('/api/train-style', jsonSmall, async (req, res) => {
+    const gate = await enforceEndpointGate(
+      req,
+      res,
+      'train',
+      30,
+      'Training rate limit reached. Please wait a moment.',
+    );
+    if (!gate) return;
+
     const feedback = typeof req.body?.feedback === 'string' ? req.body.feedback.trim() : '';
     const idealExample =
       typeof req.body?.idealExample === 'string' ? req.body.idealExample.trim() : '';
@@ -395,44 +568,41 @@ async function startServer() {
       return;
     }
 
-    const caller = await resolveCallerIdentity(req);
-    if (caller.authFailed) {
-      res.status(401).json({ error: caller.authError || 'Invalid or expired authentication token.' });
-      return;
-    }
-    const now = Date.now();
-    const recent = (trainRateBuckets.get(caller.key) || []).filter((ts) => ts > now - 60_000);
-    if (recent.length >= 30) {
-      res.status(429).json({ error: 'Training rate limit reached. Please wait a moment.' });
-      return;
-    }
-    recent.push(now);
-    trainRateBuckets.set(caller.key, recent);
-
-    const abortController = new AbortController();
-    res.on('close', () => {
-      if (!res.writableEnded) {
-        abortController.abort();
-      }
-    });
-
+    const guard = createRequestAbortGuard(res, timeouts.trainMs);
     try {
-      const result = await distillTrainingRule({
+      const result = await deps.distillTrainingRule({
         feedback,
         idealExample,
         sampleResponse,
         userPrompt,
-        signal: abortController.signal,
+        signal: guard.signal,
       });
-      res.json(result);
+      if (!guard.clientAborted() && !res.headersSent) {
+        res.json(result);
+      }
     } catch (err) {
-      if (abortController.signal.aborted) return;
+      if (guard.clientAborted() || res.headersSent) return;
+      if (guard.timedOut()) {
+        res.status(504).json({ error: 'Style training timed out. Please try again.' });
+        return;
+      }
       res.status(503).json({ error: sanitizeFriendlyError(err) });
+    } finally {
+      guard.cleanup();
     }
   });
 
-  // Non-blocking Autonomous Self-Learning & Memory Consolidation Endpoint (gemini-3.1-flash-lite)
-  app.post('/api/evolve-memory', async (req, res) => {
+  // Non-blocking Autonomous Self-Learning & Memory Consolidation Endpoint (auth + rate limit enforced BEFORE early return)
+  app.post('/api/evolve-memory', jsonSmall, async (req, res) => {
+    const gate = await enforceEndpointGate(
+      req,
+      res,
+      'evolve',
+      20,
+      'Memory evolution rate limit reached briefly.',
+    );
+    if (!gate) return;
+
     const recentTurns = Array.isArray(req.body?.recentTurns)
       ? req.body.recentTurns
           .filter(
@@ -473,39 +643,27 @@ async function startServer() {
       return;
     }
 
-    const caller = await resolveCallerIdentity(req);
-    if (caller.authFailed) {
-      res.status(401).json({ error: caller.authError || 'Invalid or expired authentication token.' });
-      return;
-    }
-    const now = Date.now();
-    const recent = (evolveRateBuckets.get(caller.key) || []).filter((ts) => ts > now - RATE_WINDOW_MS);
-    if (recent.length >= 20) {
-      res.status(429).json({ error: 'Memory evolution rate limit reached briefly.' });
-      return;
-    }
-    recent.push(now);
-    evolveRateBuckets.set(caller.key, recent);
-
-    const abortController = new AbortController();
-    res.on('close', () => {
-      if (!res.writableEnded) {
-        abortController.abort();
-      }
-    });
-
+    const guard = createRequestAbortGuard(res, timeouts.evolveMs);
     try {
-      const result = await reflectAndEvolveMemory({
+      const result = await deps.reflectAndEvolveMemory({
         recentTurns,
         existingMemories,
         mode,
         verdictExcerpt,
-        signal: abortController.signal,
+        signal: guard.signal,
       });
-      res.json(result);
+      if (!guard.clientAborted() && !res.headersSent) {
+        res.json(result);
+      }
     } catch (err) {
-      if (abortController.signal.aborted) return;
+      if (guard.clientAborted() || res.headersSent) return;
+      if (guard.timedOut()) {
+        res.status(504).json({ error: 'Memory evolution timed out.' });
+        return;
+      }
       res.status(503).json({ error: sanitizeFriendlyError(err) });
+    } finally {
+      guard.cleanup();
     }
   });
 
@@ -519,26 +677,21 @@ async function startServer() {
   ]);
 
   // Human-like Neural Text-to-Speech Endpoint (Gemini 3.8 TTS -> 24kHz WAV)
-  app.post('/api/tts', async (req, res) => {
+  app.post('/api/tts', jsonSmall, async (req, res) => {
+    const gate = await enforceEndpointGate(
+      req,
+      res,
+      'tts',
+      60,
+      'Voice synthesis rate limit reached. Please wait a moment.',
+    );
+    if (!gate) return;
+
     const rawText = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
     if (!rawText || rawText.length > 1500) {
       res.status(400).json({ error: 'Text must be between 1 and 1,500 characters.' });
       return;
     }
-
-    const caller = await resolveCallerIdentity(req);
-    if (caller.authFailed) {
-      res.status(401).json({ error: caller.authError || 'Invalid or expired authentication token.' });
-      return;
-    }
-    const now = Date.now();
-    const recent = (ttsRateBuckets.get(caller.key) || []).filter((ts) => ts > now - 60_000);
-    if (recent.length >= 60) {
-      res.status(429).json({ error: 'Voice synthesis rate limit reached. Please wait a moment.' });
-      return;
-    }
-    recent.push(now);
-    ttsRateBuckets.set(caller.key, recent);
 
     const rawSpeaker = typeof req.body?.speakerId === 'string' ? req.body.speakerId.trim() : 'fast';
     const speakerId: CouncilMemberId = ALLOWED_SPEAKER_IDS.has(rawSpeaker as CouncilMemberId)
@@ -560,22 +713,33 @@ async function startServer() {
         ? Math.max(-0.4, Math.min(0.4, req.body.pitchOffset))
         : 0;
 
+    const guard = createRequestAbortGuard(res, timeouts.ttsMs);
     try {
-      const result = await synthesizeHumanSpeech({
+      const result = await deps.synthesizeHumanSpeech({
         text: rawText,
         speakerId,
         voiceName,
         stylePreset,
         pitchOffset,
+        signal: guard.signal,
       });
 
-      res.setHeader('Content-Type', result.mimeType);
-      res.setHeader('Cache-Control', 'private, max-age=300');
-      res.setHeader('X-TTS-Voice', result.voiceName);
-      res.setHeader('X-TTS-Model', result.modelUsed);
-      res.send(result.wavBuffer);
+      if (!guard.clientAborted() && !res.headersSent) {
+        res.setHeader('Content-Type', result.mimeType);
+        res.setHeader('Cache-Control', 'private, max-age=300');
+        res.setHeader('X-TTS-Voice', result.voiceName);
+        res.setHeader('X-TTS-Model', result.modelUsed);
+        res.send(result.wavBuffer);
+      }
     } catch (err) {
+      if (guard.clientAborted() || res.headersSent) return;
+      if (guard.timedOut()) {
+        res.status(504).json({ error: 'Voice synthesis timed out. Please try again.' });
+        return;
+      }
       res.status(503).json({ error: sanitizeFriendlyError(err) });
+    } finally {
+      guard.cleanup();
     }
   });
 
@@ -596,9 +760,18 @@ async function startServer() {
     'time-lapse',
   ]);
 
-  // Serve cached HD image & MP4 binary assets with Range support (keeps Firestore mediaPayload ~54 chars)
-  app.get('/api/media/assets/:assetId', (req, res) => {
-    const resolved = resolveMediaAssetPath(req.params.assetId);
+  // Serve cached HD image & MP4 binary assets with Range support, auth fail-closed check & rate limiting
+  app.get('/api/media/assets/:assetId', async (req, res) => {
+    const gate = await enforceEndpointGate(
+      req,
+      res,
+      'media-asset',
+      120,
+      'Too many media asset requests. Please wait a moment.',
+    );
+    if (!gate) return;
+
+    const resolved = deps.resolveMediaAssetPath(req.params.assetId);
     if (!resolved) {
       res.status(404).json({ error: 'Media asset not found.' });
       return;
@@ -642,7 +815,16 @@ async function startServer() {
   });
 
   // Image & Diagram Creation Studio Endpoint (supports JSON and SSE progress streaming)
-  app.post('/api/media/image', async (req, res) => {
+  app.post('/api/media/image', jsonSmall, async (req, res) => {
+    const gate = await enforceEndpointGate(
+      req,
+      res,
+      'generation',
+      30,
+      'Too many requests in the past minute. Please wait a few seconds before trying again.',
+    );
+    if (!gate) return;
+
     const prompt = typeof req.body?.prompt === 'string' ? req.body.prompt.trim() : '';
     const preferSvgDiagram = Boolean(req.body?.preferSvgDiagram);
     const rawAspect = typeof req.body?.aspectRatio === 'string' ? req.body.aspectRatio.trim() : '16:9';
@@ -662,12 +844,6 @@ async function startServer() {
 
     if (!prompt || prompt.length > 4000) {
       res.status(400).json({ error: 'Image prompt must be between 1 and 4,000 characters.' });
-      return;
-    }
-
-    const authz = await authorizeGenerationRequest(req);
-    if (!authz.ok) {
-      res.status(authz.status).json({ error: authz.error });
       return;
     }
 
@@ -695,6 +871,8 @@ async function startServer() {
       return;
     }
 
+    const guard = createRequestAbortGuard(res, timeouts.mediaImageMs);
+
     if (wantsStream) {
       res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
       res.setHeader('Cache-Control', 'no-cache, no-transform');
@@ -703,35 +881,41 @@ async function startServer() {
       const stopKeepalive = attachSseKeepalive(res);
 
       const sendEvent = (event: string, data: unknown) => {
-        if (!res.writableEnded) {
+        if (!res.writableEnded && !guard.clientAborted()) {
           res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
         }
       };
 
       try {
-        const result = await generateStudioImage(prompt, {
+        const result = await deps.generateStudioImage(prompt, {
           preferSvgDiagram,
           aspectRatio,
           stylePreset,
           autoEnhance,
+          signal: guard.signal,
           onProgress: (ev) => sendEvent('progress', ev),
         });
         sendEvent('done', result);
       } catch (err) {
-        if (err instanceof MediaStudioError) {
-          sendEvent('error', {
-            message: err.message,
-            tierRestricted: err.tierRestricted,
-            enhancedPrompt: err.enhancedPrompt,
-            canDiagramFallback: err.canDiagramFallback,
-          });
-        } else {
-          sendEvent('error', {
-            message: sanitizeFriendlyError(err),
-            tierRestricted: false,
-          });
+        if (!guard.clientAborted()) {
+          if (err instanceof MediaStudioError) {
+            sendEvent('error', {
+              message: err.message,
+              tierRestricted: err.tierRestricted,
+              enhancedPrompt: err.enhancedPrompt,
+              canDiagramFallback: err.canDiagramFallback,
+            });
+          } else {
+            sendEvent('error', {
+              message: guard.timedOut()
+                ? 'Diagram/image generation timed out. Please try again.'
+                : sanitizeFriendlyError(err),
+              tierRestricted: false,
+            });
+          }
         }
       } finally {
+        guard.cleanup();
         stopKeepalive();
         if (!res.writableEnded) res.end();
       }
@@ -739,14 +923,22 @@ async function startServer() {
     }
 
     try {
-      const result = await generateStudioImage(prompt, {
+      const result = await deps.generateStudioImage(prompt, {
         preferSvgDiagram,
         aspectRatio,
         stylePreset,
         autoEnhance,
+        signal: guard.signal,
       });
-      res.json(result);
+      if (!guard.clientAborted() && !res.headersSent) {
+        res.json(result);
+      }
     } catch (err) {
+      if (guard.clientAborted() || res.headersSent) return;
+      if (guard.timedOut()) {
+        res.status(504).json({ error: 'Diagram/image generation timed out. Please try again.' });
+        return;
+      }
       if (err instanceof MediaStudioError) {
         res.status(err.statusCode).json({
           error: err.message,
@@ -757,11 +949,22 @@ async function startServer() {
         return;
       }
       res.status(503).json({ error: sanitizeFriendlyError(err) });
+    } finally {
+      guard.cleanup();
     }
   });
 
   // Video Creation Studio Endpoint (Omni Flash + async polling + SSE progress streaming)
-  app.post('/api/media/video', async (req, res) => {
+  app.post('/api/media/video', jsonSmall, async (req, res) => {
+    const gate = await enforceEndpointGate(
+      req,
+      res,
+      'generation',
+      30,
+      'Too many requests in the past minute. Please wait a few seconds before trying again.',
+    );
+    if (!gate) return;
+
     const prompt = typeof req.body?.prompt === 'string' ? req.body.prompt.trim() : '';
     const rawAspect = typeof req.body?.aspectRatio === 'string' ? req.body.aspectRatio.trim() : '16:9';
     const aspectRatio: VideoAspectRatio = ALLOWED_VIDEO_ASPECTS.has(rawAspect as VideoAspectRatio)
@@ -779,12 +982,6 @@ async function startServer() {
 
     if (!prompt || prompt.length > 4000) {
       res.status(400).json({ error: 'Video prompt must be between 1 and 4,000 characters.' });
-      return;
-    }
-
-    const authz = await authorizeGenerationRequest(req);
-    if (!authz.ok) {
-      res.status(authz.status).json({ error: authz.error });
       return;
     }
 
@@ -812,6 +1009,8 @@ async function startServer() {
       return;
     }
 
+    const guard = createRequestAbortGuard(res, timeouts.mediaVideoMs);
+
     if (wantsStream) {
       res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
       res.setHeader('Cache-Control', 'no-cache, no-transform');
@@ -820,35 +1019,41 @@ async function startServer() {
       const stopKeepalive = attachSseKeepalive(res);
 
       const sendEvent = (event: string, data: unknown) => {
-        if (!res.writableEnded) {
+        if (!res.writableEnded && !guard.clientAborted()) {
           res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
         }
       };
 
       try {
-        const result = await generateStudioVideo(prompt, {
+        const result = await deps.generateStudioVideo(prompt, {
           aspectRatio,
           motionPreset,
           autoEnhance,
+          signal: guard.signal,
           onProgress: (ev) => sendEvent('progress', ev),
         });
         sendEvent('done', result);
       } catch (err) {
-        if (err instanceof MediaStudioError) {
-          sendEvent('error', {
-            message: err.message,
-            tierRestricted: err.tierRestricted,
-            enhancedPrompt: err.enhancedPrompt,
-            storyboardPrompt: err.storyboardPrompt,
-            canStoryboardFallback: err.canStoryboardFallback,
-          });
-        } else {
-          sendEvent('error', {
-            message: sanitizeFriendlyError(err),
-            tierRestricted: false,
-          });
+        if (!guard.clientAborted()) {
+          if (err instanceof MediaStudioError) {
+            sendEvent('error', {
+              message: err.message,
+              tierRestricted: err.tierRestricted,
+              enhancedPrompt: err.enhancedPrompt,
+              storyboardPrompt: err.storyboardPrompt,
+              canStoryboardFallback: err.canStoryboardFallback,
+            });
+          } else {
+            sendEvent('error', {
+              message: guard.timedOut()
+                ? 'Video generation timed out. Please try again.'
+                : sanitizeFriendlyError(err),
+              tierRestricted: false,
+            });
+          }
         }
       } finally {
+        guard.cleanup();
         stopKeepalive();
         if (!res.writableEnded) res.end();
       }
@@ -856,13 +1061,21 @@ async function startServer() {
     }
 
     try {
-      const result = await generateStudioVideo(prompt, {
+      const result = await deps.generateStudioVideo(prompt, {
         aspectRatio,
         motionPreset,
         autoEnhance,
+        signal: guard.signal,
       });
-      res.json(result);
+      if (!guard.clientAborted() && !res.headersSent) {
+        res.json(result);
+      }
     } catch (err) {
+      if (guard.clientAborted() || res.headersSent) return;
+      if (guard.timedOut()) {
+        res.status(504).json({ error: 'Video generation timed out. Please try again.' });
+        return;
+      }
       if (err instanceof MediaStudioError) {
         res.status(err.statusCode).json({
           error: err.message,
@@ -874,25 +1087,37 @@ async function startServer() {
         return;
       }
       res.status(503).json({ error: sanitizeFriendlyError(err) });
+    } finally {
+      guard.cleanup();
     }
   });
 
-  // Dynamic GitHub Skill Loader Endpoint (SSRF-Hardened + Injection Scan)
-  app.post('/api/fetch-skill', async (req, res) => {
+  // Dynamic GitHub Skill Loader Endpoint (SSRF-Hardened + Rate-Limited + Timeout-Bounded + Injection Scan)
+  app.post('/api/fetch-skill', jsonSmall, async (req, res) => {
+    const gate = await enforceEndpointGate(
+      req,
+      res,
+      'fetch-skill',
+      15,
+      'GitHub skill fetch rate limit reached. Please wait a moment.',
+    );
+    if (!gate) return;
+
     const url = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
     if (!url || url.length > 500) {
       res.status(400).json({ error: 'Please provide a valid GitHub Markdown URL.' });
       return;
     }
 
-    const caller = await resolveCallerIdentity(req);
-    if (caller.authFailed) {
-      res.status(401).json({ error: caller.authError || 'Invalid or expired authentication token.' });
-      return;
-    }
-
+    const guard = createRequestAbortGuard(res, timeouts.fetchSkillMs);
     try {
-      const { text, finalUrl } = await safeFetchText(url, { githubOnly: true });
+      const { text, finalUrl } = await deps.safeFetchText(url, {
+        githubOnly: true,
+        signal: guard.signal,
+        timeoutMs: Math.min(10_000, timeouts.fetchSkillMs),
+      });
+      if (guard.clientAborted() || res.headersSent) return;
+
       const content = sanitizeMarkdownSkill(text);
       if (!content) {
         res.status(422).json({ error: 'The fetched GitHub file was empty.' });
@@ -912,27 +1137,46 @@ async function startServer() {
         injectionWarnings,
       });
     } catch (err) {
-      const message = err instanceof Error ? err.message : 'Failed to fetch GitHub skill.';
+      if (guard.clientAborted() || res.headersSent) return;
+      const message = redactSensitiveSecrets(
+        err instanceof Error ? err.message : 'Failed to fetch GitHub skill.',
+      );
+      if (guard.timedOut() || /timed out/i.test(message)) {
+        res.status(504).json({ error: 'Fetching the GitHub skill timed out. Please try again.' });
+        return;
+      }
       res.status(400).json({ error: message });
+    } finally {
+      guard.cleanup();
     }
   });
 
-  // Web URL Reader Connector Endpoint (SSRF-Hardened)
-  app.post('/api/fetch-url', async (req, res) => {
+  // Web URL Reader Connector Endpoint (SSRF-Hardened + Rate-Limited + Timeout-Bounded)
+  app.post('/api/fetch-url', jsonSmall, async (req, res) => {
+    const gate = await enforceEndpointGate(
+      req,
+      res,
+      'fetch-url',
+      20,
+      'Web URL fetch rate limit reached. Please wait a moment.',
+    );
+    if (!gate) return;
+
     const url = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
     if (!url || url.length > 800) {
       res.status(400).json({ error: 'Please provide a valid public webpage URL.' });
       return;
     }
 
-    const caller = await resolveCallerIdentity(req);
-    if (caller.authFailed) {
-      res.status(401).json({ error: caller.authError || 'Invalid or expired authentication token.' });
-      return;
-    }
-
+    const guard = createRequestAbortGuard(res, timeouts.fetchUrlMs);
     try {
-      const { text, finalUrl, contentType } = await safeFetchText(url, { githubOnly: false });
+      const { text, finalUrl, contentType } = await deps.safeFetchText(url, {
+        githubOnly: false,
+        signal: guard.signal,
+        timeoutMs: Math.min(10_000, timeouts.fetchUrlMs),
+      });
+      if (guard.clientAborted() || res.headersSent) return;
+
       const isHtml = contentType.includes('text/html') || text.trimStart().startsWith('<');
       const parsed = isHtml
         ? stripHtmlToCleanText(text)
@@ -949,10 +1193,62 @@ async function startServer() {
         content: parsed.content,
       });
     } catch (err) {
-      const message = err instanceof Error ? err.message : 'Unable to read webpage.';
+      if (guard.clientAborted() || res.headersSent) return;
+      const message = redactSensitiveSecrets(
+        err instanceof Error ? err.message : 'Unable to read webpage.',
+      );
+      if (guard.timedOut() || /timed out/i.test(message)) {
+        res.status(504).json({ error: 'Reading the webpage timed out. Please try again.' });
+        return;
+      }
       res.status(400).json({ error: message });
+    } finally {
+      guard.cleanup();
     }
   });
+
+  // Clean JSON error middleware for body-parser 413 (Payload Too Large) and 400 (Malformed JSON)
+  app.use(
+    (
+      err: Error & { status?: number; statusCode?: number; type?: string },
+      _req: express.Request,
+      res: express.Response,
+      next: express.NextFunction,
+    ) => {
+      if (!err) {
+        next();
+        return;
+      }
+      if (res.headersSent) {
+        next(err);
+        return;
+      }
+      if (err.type === 'entity.too.large' || err.status === 413 || err.statusCode === 413) {
+        res.status(413).json({
+          error: 'Request payload exceeds the allowed size limit for this endpoint.',
+        });
+        return;
+      }
+      if (
+        err.type === 'entity.parse.failed' ||
+        (err instanceof SyntaxError && (err.status === 400 || err.statusCode === 400))
+      ) {
+        res.status(400).json({
+          error: 'Malformed JSON request body.',
+        });
+        return;
+      }
+      res.status(500).json({
+        error: 'An unexpected server error occurred. Please try again.',
+      });
+    },
+  );
+
+  return app;
+}
+
+async function startServer() {
+  const app = createApiApp();
 
   const isProd = process.env.NODE_ENV === 'production';
   if (!isProd) {
@@ -974,7 +1270,13 @@ async function startServer() {
   });
 }
 
-startServer().catch((err) => {
-  console.error('Failed to start Ultron AI server:', err);
-  process.exit(1);
-});
+const isMainModule = Boolean(process.argv[1] && path.resolve(process.argv[1]) === __filename);
+if (isMainModule) {
+  startServer().catch((err) => {
+    console.error(
+      'Failed to start Ultron AI server:',
+      redactSensitiveSecrets(err instanceof Error ? err.message : String(err)),
+    );
+    process.exit(1);
+  });
+}

@@ -33,7 +33,7 @@ service cloud.firestore {
     }
 
     function isValidMode(val) {
-      return val is string && (val == 'normal' || val == 'debate');
+      return val is string && (val == 'normal' || val == 'fast' || val == 'debate');
     }
 
     function isValidOutputType(val) {
@@ -198,7 +198,7 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
-    // --- Collection: /users/{userId} (Pillar 6: Private PII Isolation, No List) ---
+    // --- Collection: /users/{userId} (Pillar 6: Private PII Isolation, No List, Immutable Financial Fields) ---
     match /users/{userId} {
       allow get: if isSignedIn() && isValidId(userId) && isOwner(userId);
       allow list: if false;
@@ -206,6 +206,7 @@ service cloud.firestore {
         && isValidId(userId)
         && isOwner(userId)
         && isValidUserProfile(incoming(), userId)
+        && incoming().creditsRemaining == 25
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
       allow update: if isVerifiedUser()
@@ -213,13 +214,15 @@ service cloud.firestore {
         && isValidUserProfile(incoming(), userId)
         && isOwner(userId)
         && incoming().uid == existing().uid
+        && incoming().creditsRemaining == existing().creditsRemaining
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          // Action: UpdateProfileOrCredits
-          incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'creditsRemaining', 'updatedAt'])
+          // Action: UpdateProfileOnly (creditsRemaining is protected and server-managed)
+          incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'updatedAt'])
         );
-      allow delete: if isVerifiedUser() && isValidId(userId) && isOwner(userId);
+      // Disallow client deletion of user profile documents to prevent delete-and-recreate credit resets
+      allow delete: if false;
     }
 
     // --- Collection: /userSettings/{userId} (Private Preferences & Personal Intelligence) ---

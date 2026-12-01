@@ -1,0 +1,744 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
+import path from 'node:path';
+import type { DecodedIdToken } from 'firebase-admin/auth';
+import { createApiApp, type ApiAppDeps } from '../server.ts';
+import { sanitizeFriendlyError } from '../server/aiEngine.ts';
+import {
+  consumeEndpointRateLimit,
+  getConfiguredFirebaseProjectId,
+  redactSensitiveSecrets,
+  resetRateLimitStoresForTesting,
+} from '../server/ledger.ts';
+import {
+  isBlockedBinaryContentType,
+  normalizeGitHubRawUrl,
+  resolveAndValidatePublicUrl,
+  safeFetchText,
+} from '../server/urlSafety.ts';
+
+interface TestCase {
+  suite: string;
+  name: string;
+  fn: () => void | Promise<void>;
+}
+
+const tests: TestCase[] = [];
+
+function test(suite: string, name: string, fn: () => void | Promise<void>) {
+  tests.push({ suite, name, fn });
+}
+
+interface RunningServer {
+  baseUrl: string;
+  close: () => Promise<void>;
+}
+
+async function startTestServer(deps: Partial<ApiAppDeps> = {}): Promise<RunningServer> {
+  const projectId = getConfiguredFirebaseProjectId() || 'test-firebase-project';
+  const nowSec = Math.floor(Date.now() / 1000);
+
+  const mockVerifier = async (token: string): Promise<DecodedIdToken> => {
+    if (token === 'valid.alice.token') {
+      return {
+        aud: projectId,
+        iss: `https://securetoken.google.com/${projectId}`,
+        sub: 'user_alice_1001',
+        uid: 'user_alice_1001',
+        iat: nowSec - 10,
+        exp: nowSec + 3600,
+        auth_time: nowSec - 10,
+        firebase: { identities: {}, sign_in_provider: 'google.com' },
+      } as DecodedIdToken;
+    }
+    if (token === 'valid.bob.token') {
+      return {
+        aud: projectId,
+        iss: `https://securetoken.google.com/${projectId}`,
+        sub: 'user_bob_2002',
+        uid: 'user_bob_2002',
+        iat: nowSec - 10,
+        exp: nowSec + 3600,
+        auth_time: nowSec - 10,
+        firebase: { identities: {}, sign_in_provider: 'google.com' },
+      } as DecodedIdToken;
+    }
+    throw new Error('Firebase ID token verification failed.');
+  };
+
+  const app = createApiApp({
+    callerVerificationOptions: {
+      expectedProjectId: projectId,
+      verifier: mockVerifier,
+    },
+    runNormalMode: async (_payload, writer) => {
+      writer.send('chunk', { text: 'Hello from mocked normal mode.' });
+      writer.send('done', {
+        fullText: 'Hello from mocked normal mode.',
+        thinkingLabel: 'Mock',
+        thinkingSteps: [],
+        modelUsed: 'mock-model',
+        fallbackUsed: false,
+      });
+    },
+    runStrongDebateMode: async (_payload, writer) => {
+      writer.send('done', {
+        fullText: 'Hello from mocked debate mode.',
+        thinkingLabel: 'Mock Debate',
+        thinkingSteps: [],
+        modelUsed: 'mock-debate',
+        fallbackUsed: false,
+      });
+    },
+    transcribeAudioBuffer: async () => ({
+      transcript: 'mocked transcript',
+      modelUsed: 'mock-transcribe',
+    }),
+    generateStudyPack: async ({ topic, level }) => ({
+      topic,
+      level,
+      summary: 'Mock summary',
+      keyPoints: ['Point 1'],
+      formulas: [],
+      revisionNotesMarkdown: '# Notes',
+      mcqs: [
+        {
+          question: 'Q1?',
+          options: ['A', 'B', 'C', 'D'],
+          correctIndex: 0,
+          explanation: 'Because A.',
+        },
+      ],
+      modelUsed: 'mock-study',
+      fallbackUsed: false,
+    }),
+    polishUserPrompt: async ({ prompt }) => ({
+      original: prompt,
+      polished: prompt,
+      changed: false,
+      modelUsed: 'mock-polish',
+    }),
+    distillTrainingRule: async () => ({
+      rule: 'Be concise.',
+      summary: 'Concise answers.',
+      deltas: { warmth: 0, casual: 0, pull: 0, edge: 0 },
+      modelUsed: 'mock-train',
+    }),
+    reflectAndEvolveMemory: async () => ({
+      newMemories: [],
+      didConsolidate: false,
+      modelUsed: 'mock-evolve',
+    }),
+    synthesizeHumanSpeech: async () => ({
+      wavBuffer: Buffer.alloc(64, 1),
+      mimeType: 'audio/wav',
+      voiceName: 'Zephyr',
+      modelUsed: 'mock-tts',
+    }),
+    safeFetchText: async (url) => ({
+      text: '<html><head><title>Example Page</title></head><body><p>Hello world content</p></body></html>',
+      finalUrl: url,
+      contentType: 'text/html; charset=utf-8',
+    }),
+    ...deps,
+  });
+
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => {
+    server.listen(0, '127.0.0.1', () => resolve());
+  });
+  const addr = server.address() as AddressInfo;
+  return {
+    baseUrl: `http://127.0.0.1:${addr.port}`,
+    close: () =>
+      new Promise<void>((resolve, reject) => {
+        server.close((err) => (err ? reject(err) : resolve()));
+      }),
+  };
+}
+
+// =============================================================================
+// SUITE 1: FIRESTORE RULES — CREDIT BALANCE & PROTECTED FIELD IMMUTABILITY
+// =============================================================================
+
+test('Firestore Rules', 'enforces initial creditsRemaining == 25, immutable creditsRemaining on update, no client profile deletion, and strict field allowlist', () => {
+  const rulesText = fs.readFileSync(path.resolve(process.cwd(), 'firestore.rules'), 'utf8');
+  const draftText = fs.readFileSync(path.resolve(process.cwd(), 'DRAFT_firestore.rules'), 'utf8');
+  const blueprint = JSON.parse(
+    fs.readFileSync(path.resolve(process.cwd(), 'firebase-blueprint.json'), 'utf8'),
+  ) as {
+    entities: {
+      ChatThread: { properties: { mode: { enum: string[] } } };
+      ChatMessage: { properties: { mode: { enum: string[] } } };
+    };
+  };
+
+  assert.equal(rulesText, draftText, 'DRAFT_firestore.rules must stay synced with firestore.rules');
+
+  // Extract /users/{userId} match block
+  const usersBlockMatch = rulesText.match(/match \/users\/\{userId\}\s*\{[\s\S]*?\n\s{4}\}/);
+  assert.ok(usersBlockMatch, 'Expected match /users/{userId} block in firestore.rules');
+  const usersBlock = usersBlockMatch[0];
+
+  // Create must enforce exact initial creditsRemaining == 25
+  assert.match(usersBlock, /allow create:[\s\S]*incoming\(\)\.creditsRemaining == 25/);
+
+  // Update must pin creditsRemaining to existing value and exclude creditsRemaining from affectedKeys
+  assert.match(usersBlock, /allow update:[\s\S]*incoming\(\)\.creditsRemaining == existing\(\)\.creditsRemaining/);
+  assert.match(
+    usersBlock,
+    /affectedKeys\(\)\.hasOnly\(\['displayName', 'photoURL', 'updatedAt'\]\)/,
+  );
+  assert.doesNotMatch(usersBlock, /affectedKeys\(\)\.hasOnly\([^\)]*creditsRemaining/);
+
+  // Client deletion of /users/{userId} must be denied to block delete-and-recreate credit reset
+  assert.match(usersBlock, /allow delete:\s*if false;/);
+
+  // Privilege escalation fields (role, plan, isAdmin) blocked by hasOnly allowlist in isValidUserProfile
+  assert.match(
+    rulesText,
+    /function isValidUserProfile\(data, userId\)[\s\S]*data\.keys\(\)\.hasOnly\(\['uid', 'displayName', 'photoURL', 'creditsRemaining', 'createdAt', 'updatedAt'\]\)/,
+  );
+
+  // Fast mode aligned across rules and blueprint
+  assert.match(rulesText, /function isValidMode\(val\)[\s\S]*val == 'fast'/);
+  assert.ok(blueprint.entities.ChatThread.properties.mode.enum.includes('fast'));
+  assert.ok(blueprint.entities.ChatMessage.properties.mode.enum.includes('fast'));
+});
+
+// =============================================================================
+// SUITE 2: GUEST SESSION ROTATION & RATE-LIMIT BYPASS PROTECTION
+// =============================================================================
+
+test('Guest Rate Limit', 'rotating X-Ultron-Session from the same IP cannot bypass /api/chat 30/min limit', async () => {
+  resetRateLimitStoresForTesting();
+  const srv = await startTestServer();
+  try {
+    let hit429At = -1;
+    let retryAfterHeader = '';
+    for (let i = 1; i <= 35; i++) {
+      const res = await fetch(`${srv.baseUrl}/api/chat`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Ultron-Session': `rotated_session_${i}_${Date.now()}`,
+        },
+        body: JSON.stringify({ prompt: `Hello #${i}`, mode: 'normal' }),
+      });
+      // Drain response body
+      await res.text();
+      if (res.status === 429) {
+        hit429At = i;
+        retryAfterHeader = res.headers.get('retry-after') || '';
+        assert.equal(res.headers.get('x-ratelimit-remaining'), '0');
+        assert.equal(res.headers.get('x-ratelimit-limit'), '30');
+        break;
+      }
+      assert.equal(res.status, 200, `Request ${i} should succeed before limit`);
+    }
+    assert.equal(hit429At, 31, '31st request from same IP with rotated X-Ultron-Session must return 429');
+    assert.ok(Number(retryAfterHeader) >= 1, '429 response must include positive Retry-After header');
+  } finally {
+    await srv.close();
+  }
+});
+
+test('Guest Rate Limit', 'distinct verified Firebase users behind the same IP get independent rate-limit buckets', async () => {
+  resetRateLimitStoresForTesting();
+  const srv = await startTestServer();
+  try {
+    // Exhaust Alice's /api/fetch-skill bucket (15/min)
+    for (let i = 1; i <= 15; i++) {
+      const res = await fetch(`${srv.baseUrl}/api/fetch-skill`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer valid.alice.token',
+        },
+        body: JSON.stringify({ url: 'https://raw.githubusercontent.com/org/repo/main/SKILL.md' }),
+      });
+      await res.text();
+      assert.equal(res.status, 200);
+    }
+
+    const alice16 = await fetch(`${srv.baseUrl}/api/fetch-skill`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer valid.alice.token',
+      },
+      body: JSON.stringify({ url: 'https://raw.githubusercontent.com/org/repo/main/SKILL.md' }),
+    });
+    assert.equal(alice16.status, 429, 'Alice 16th request must be rate limited');
+
+    // Bob on the exact same IP still has his full quota
+    const bob1 = await fetch(`${srv.baseUrl}/api/fetch-skill`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer valid.bob.token',
+      },
+      body: JSON.stringify({ url: 'https://raw.githubusercontent.com/org/repo/main/SKILL.md' }),
+    });
+    assert.equal(bob1.status, 200, 'Bob on same IP must have an independent authenticated bucket');
+  } finally {
+    await srv.close();
+  }
+});
+
+// =============================================================================
+// SUITE 3: ENDPOINT RATE LIMITING ON PREVIOUSLY UNPROTECTED ENDPOINTS
+// =============================================================================
+
+test('Endpoint Rate Limits', 'enforces 15/min on /api/transcribe, 20/min on /api/fetch-url, and 15/min on /api/fetch-skill even when rotating sessions', async () => {
+  resetRateLimitStoresForTesting();
+  const srv = await startTestServer();
+  try {
+    // 1. /api/transcribe (15/min)
+    for (let i = 1; i <= 15; i++) {
+      const res = await fetch(`${srv.baseUrl}/api/transcribe`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Ultron-Session': `transcribe_rot_${i}`,
+        },
+        body: JSON.stringify({ audioBase64: 'AAAA', mimeType: 'audio/webm' }),
+      });
+      assert.equal(res.status, 200);
+    }
+    const transcribe16 = await fetch(`${srv.baseUrl}/api/transcribe`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Ultron-Session': 'transcribe_rot_16',
+      },
+      body: JSON.stringify({ audioBase64: 'AAAA', mimeType: 'audio/webm' }),
+    });
+    assert.equal(transcribe16.status, 429);
+    assert.ok(transcribe16.headers.get('retry-after'));
+
+    // 2. /api/fetch-url (20/min)
+    for (let i = 1; i <= 20; i++) {
+      const res = await fetch(`${srv.baseUrl}/api/fetch-url`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Ultron-Session': `fetch_url_rot_${i}`,
+        },
+        body: JSON.stringify({ url: 'https://example.com/article' }),
+      });
+      assert.equal(res.status, 200);
+    }
+    const fetchUrl21 = await fetch(`${srv.baseUrl}/api/fetch-url`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Ultron-Session': 'fetch_url_rot_21',
+      },
+      body: JSON.stringify({ url: 'https://example.com/article' }),
+    });
+    assert.equal(fetchUrl21.status, 429);
+    assert.ok(fetchUrl21.headers.get('retry-after'));
+
+    // 3. /api/fetch-skill (15/min)
+    for (let i = 1; i <= 15; i++) {
+      const res = await fetch(`${srv.baseUrl}/api/fetch-skill`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Ultron-Session': `fetch_skill_rot_${i}`,
+        },
+        body: JSON.stringify({ url: 'https://raw.githubusercontent.com/org/repo/main/SKILL.md' }),
+      });
+      assert.equal(res.status, 200);
+    }
+    const fetchSkill16 = await fetch(`${srv.baseUrl}/api/fetch-skill`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Ultron-Session': 'fetch_skill_rot_16',
+      },
+      body: JSON.stringify({ url: 'https://raw.githubusercontent.com/org/repo/main/SKILL.md' }),
+    });
+    assert.equal(fetchSkill16.status, 429);
+  } finally {
+    await srv.close();
+  }
+});
+
+// =============================================================================
+// SUITE 4: UNAUTHORIZED ACCESS — FAIL CLOSED 401 ACROSS ALL SENSITIVE ENDPOINTS
+// =============================================================================
+
+test('Auth Boundaries', 'fails closed with 401 on invalid/forged Bearer tokens across every sensitive endpoint (including empty /api/evolve-memory)', async () => {
+  resetRateLimitStoresForTesting();
+  const srv = await startTestServer();
+  try {
+    const forgedHeaders = {
+      'Content-Type': 'application/json',
+      Authorization: 'Bearer forged.invalid.jwt',
+    };
+
+    const postEndpoints: Array<{ path: string; body: Record<string, unknown> }> = [
+      { path: '/api/chat', body: { prompt: 'hello', mode: 'normal' } },
+      { path: '/api/study-pack', body: { topic: 'Thermodynamics', level: 'University' } },
+      { path: '/api/transcribe', body: { audioBase64: 'AAAA', mimeType: 'audio/webm' } },
+      { path: '/api/polish-prompt', body: { prompt: 'fix this', mode: 'polish' } },
+      { path: '/api/train-style', body: { feedback: 'Be direct' } },
+      // Empty payload on /api/evolve-memory MUST STILL fail closed with 401 (never early-return 200)
+      { path: '/api/evolve-memory', body: {} },
+      { path: '/api/tts', body: { text: 'Hello world' } },
+      { path: '/api/media/image', body: { prompt: 'system diagram', preferSvgDiagram: true } },
+      { path: '/api/media/video', body: { prompt: 'ocean waves' } },
+      { path: '/api/fetch-skill', body: { url: 'https://raw.githubusercontent.com/org/repo/main/SKILL.md' } },
+      { path: '/api/fetch-url', body: { url: 'https://example.com' } },
+    ];
+
+    for (const ep of postEndpoints) {
+      const res = await fetch(`${srv.baseUrl}${ep.path}`, {
+        method: 'POST',
+        headers: forgedHeaders,
+        body: JSON.stringify(ep.body),
+      });
+      assert.equal(res.status, 401, `POST ${ep.path} must fail closed with 401 on invalid Bearer token`);
+    }
+
+    // Media asset GET also fails closed on forged Bearer token
+    const mediaRes = await fetch(`${srv.baseUrl}/api/media/assets/nonexistent123`, {
+      headers: { Authorization: 'Bearer forged.invalid.jwt' },
+    });
+    assert.equal(mediaRes.status, 401, 'GET /api/media/assets/:assetId must fail closed with 401 on invalid Bearer');
+
+    // Legitimate guest (no Authorization header) still succeeds on /api/evolve-memory empty payload
+    const guestEvolve = await fetch(`${srv.baseUrl}/api/evolve-memory`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(guestEvolve.status, 200);
+    const guestEvolveJson = (await guestEvolve.json()) as { modelUsed?: string };
+    assert.equal(guestEvolveJson.modelUsed, 'skipped');
+
+    // Legitimate verified Firebase user succeeds
+    const authedTranscribe = await fetch(`${srv.baseUrl}/api/transcribe`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer valid.alice.token',
+      },
+      body: JSON.stringify({ audioBase64: 'AAAA', mimeType: 'audio/webm' }),
+    });
+    assert.equal(authedTranscribe.status, 200);
+  } finally {
+    await srv.close();
+  }
+});
+
+// =============================================================================
+// SUITE 5: SSRF, PORT RESTRICTION, DNS TIMEOUT, BINARY MIME & ABORT HARDENING
+// =============================================================================
+
+test('SSRF Hardening', 'blocks non-standard ports, binary MIME payloads, DNS timeouts, and honors AbortSignal', async () => {
+  const publicDns = async () => [{ address: '93.184.216.34', family: 4 }];
+
+  // Non-standard ports blocked for general URLs
+  await assert.rejects(
+    () => resolveAndValidatePublicUrl('http://example.com:8080/internal', false, publicDns),
+    /standard HTTP \(80\) and HTTPS \(443\) ports/i,
+  );
+  await assert.rejects(
+    () => resolveAndValidatePublicUrl('https://example.com:6379/', false, publicDns),
+    /standard HTTP \(80\) and HTTPS \(443\) ports/i,
+  );
+
+  // Non-443 port blocked for GitHub skill URLs
+  await assert.rejects(
+    () =>
+      resolveAndValidatePublicUrl(
+        'https://raw.githubusercontent.com:8443/org/repo/main/SKILL.md',
+        true,
+        publicDns,
+      ),
+    /standard HTTPS port 443/i,
+  );
+
+  // Standard 80/443 allowed
+  const ok80 = await resolveAndValidatePublicUrl('http://example.com:80/docs', false, publicDns);
+  assert.equal(ok80.pinnedAddress.address, '93.184.216.34');
+  const ok443 = await resolveAndValidatePublicUrl('https://example.com:443/docs', false, publicDns);
+  assert.equal(ok443.pinnedAddress.address, '93.184.216.34');
+
+  // DNS timeout rejects deterministically
+  const hungDns = () => new Promise<Array<{ address: string; family: number }>>(() => {});
+  await assert.rejects(
+    () => resolveAndValidatePublicUrl('https://slow-dns.example.com', false, hungDns, undefined, 40),
+    /DNS lookup timed out/i,
+  );
+
+  // AbortSignal rejects immediately
+  const preAborted = new AbortController();
+  preAborted.abort();
+  await assert.rejects(
+    () => safeFetchText('https://example.com/page', { lookupAll: publicDns, signal: preAborted.signal }),
+    /aborted/i,
+  );
+
+  // Binary Content-Type detection & rejection in safeFetchText
+  assert.equal(isBlockedBinaryContentType('application/octet-stream'), true);
+  assert.equal(isBlockedBinaryContentType('image/png; charset=binary'), true);
+  assert.equal(isBlockedBinaryContentType('application/pdf'), true);
+  assert.equal(isBlockedBinaryContentType('text/html; charset=utf-8'), false);
+  assert.equal(isBlockedBinaryContentType('application/json'), false);
+
+  await assert.rejects(
+    () =>
+      safeFetchText('https://example.com/archive.bin', {
+        lookupAll: publicDns,
+        requestImpl: async () => ({
+          statusCode: 200,
+          headers: { 'content-type': 'application/octet-stream' },
+          body: Buffer.from([0x00, 0x01, 0x02, 0x03]),
+        }),
+      }),
+    /Unsupported binary content type/i,
+  );
+
+  // Malformed GitHub URL throws clean validation error
+  assert.throws(() => normalizeGitHubRawUrl('not a valid url'), /valid http\(s\) URL/i);
+});
+
+test('SSRF Hardening', 'real /api/fetch-url and /api/fetch-skill reject localhost, metadata IP, and non-standard ports over HTTP', async () => {
+  resetRateLimitStoresForTesting();
+  // Use real safeFetchText (do not mock it)
+  const srv = await startTestServer({ safeFetchText });
+  try {
+    const blockedUrls = [
+      'http://127.0.0.1/secret',
+      'http://169.254.169.254/latest/meta-data/',
+      'http://localhost:3000/api/health',
+      'https://example.com:8443/admin',
+    ];
+    for (const url of blockedUrls) {
+      const res = await fetch(`${srv.baseUrl}/api/fetch-url`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url }),
+      });
+      assert.equal(res.status, 400, `/api/fetch-url must reject ${url}`);
+    }
+
+    const nonGithubRes = await fetch(`${srv.baseUrl}/api/fetch-skill`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: 'https://evil.example.com/skill.md' }),
+    });
+    assert.equal(nonGithubRes.status, 400, '/api/fetch-skill must reject non-GitHub hosts');
+  } finally {
+    await srv.close();
+  }
+});
+
+// =============================================================================
+// SUITE 6: REQUEST SIZE LIMITS, MALFORMED JSON, TIMEOUTS & SECURITY HEADERS
+// =============================================================================
+
+test('Reliability & Boundaries', 'enforces per-route JSON size limits (413 JSON), clean 400 on malformed JSON, 504 on timeout, and security headers', async () => {
+  resetRateLimitStoresForTesting();
+  let abortedInHandler = false;
+
+  const srv = await startTestServer({
+    timeouts: {
+      transcribeMs: 60,
+      fetchUrlMs: 60,
+    },
+    transcribeAudioBuffer: async (_audio, _mime, signal) => {
+      await new Promise<void>((resolve, reject) => {
+        const t = setTimeout(resolve, 5_000);
+        signal?.addEventListener(
+          'abort',
+          () => {
+            clearTimeout(t);
+            abortedInHandler = true;
+            reject(new Error('Request aborted'));
+          },
+          { once: true },
+        );
+      });
+      return { transcript: 'never', modelUsed: 'mock' };
+    },
+  });
+
+  try {
+    // 1. Security headers present and X-Powered-By removed; X-Frame-Options not DENY
+    const healthRes = await fetch(`${srv.baseUrl}/api/health`);
+    assert.equal(healthRes.status, 200);
+    assert.equal(healthRes.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(healthRes.headers.get('referrer-policy'), 'strict-origin-when-cross-origin');
+    assert.equal(healthRes.headers.get('x-permitted-cross-domain-policies'), 'none');
+    assert.equal(healthRes.headers.get('x-powered-by'), null);
+    assert.notEqual((healthRes.headers.get('x-frame-options') || '').toUpperCase(), 'DENY');
+
+    // Health payload leaks no API key values
+    const healthText = await healthRes.text();
+    assert.doesNotMatch(healthText, /\bAIza[0-9A-Za-z_-]{20,}\b/);
+    assert.doesNotMatch(healthText, /\bsk-[0-9A-Za-z_-]{16,}\b/);
+
+    // 2. Oversized >128KB payload to /api/fetch-url returns clean JSON 413
+    const oversizedSmall = JSON.stringify({ url: 'https://example.com', pad: 'x'.repeat(200_000) });
+    const res413Small = await fetch(`${srv.baseUrl}/api/fetch-url`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: oversizedSmall,
+    });
+    assert.equal(res413Small.status, 413);
+    const json413 = (await res413Small.json()) as { error?: string };
+    assert.match(json413.error || '', /size limit/i);
+
+    // 3. Oversized >1MB payload to /api/chat returns clean JSON 413
+    const oversizedChat = JSON.stringify({ prompt: 'hi', pad: 'x'.repeat(1_200_000) });
+    const res413Chat = await fetch(`${srv.baseUrl}/api/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: oversizedChat,
+    });
+    assert.equal(res413Chat.status, 413);
+
+    // 4. Malformed JSON returns clean JSON 400
+    const res400 = await fetch(`${srv.baseUrl}/api/tts`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{"text": "unterminated',
+    });
+    assert.equal(res400.status, 400);
+    const json400 = (await res400.json()) as { error?: string };
+    assert.match(json400.error || '', /malformed json/i);
+
+    // 5. Route wall-clock timeout returns 504 and aborts downstream AbortSignal
+    const res504 = await fetch(`${srv.baseUrl}/api/transcribe`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ audioBase64: 'AAAA', mimeType: 'audio/webm' }),
+    });
+    assert.equal(res504.status, 504);
+    assert.equal(abortedInHandler, true, 'Downstream handler AbortSignal must be aborted on timeout');
+  } finally {
+    await srv.close();
+  }
+});
+
+// =============================================================================
+// SUITE 7: SECRET REDACTION & LEAST-PRIVILEGE GOOGLE DRIVE OAUTH
+// =============================================================================
+
+test('Secrets & OAuth', 'redacts provider keys and tokens from errors/logs and enforces least-privilege Drive scopes in src/lib/firebase.ts', () => {
+  const sampleLeak =
+    'Upstream error for https://api.example.com?key=AIzaSyTestFakeKey1234567890ABCDEFG with Authorization: Bearer eyJhbGciOiJSUzI1NiJ9.secret.sig and sk-or-v1-1234567890abcdef123456 and gsk_abcdefghijklmnop1234';
+  const redacted = redactSensitiveSecrets(sampleLeak);
+  assert.doesNotMatch(redacted, /AIzaSyTestFakeKey/);
+  assert.doesNotMatch(redacted, /eyJhbGciOiJSUzI1NiJ9/);
+  assert.doesNotMatch(redacted, /sk-or-v1-123456/);
+  assert.doesNotMatch(redacted, /gsk_abcdefgh/);
+
+  const friendly = sanitizeFriendlyError(new Error(sampleLeak));
+  assert.doesNotMatch(friendly, /AIzaSyTestFakeKey/);
+  assert.doesNotMatch(friendly, /sk-or-v1-/);
+
+  // Verify least-privilege Drive scopes and decoupled basic sign-in in src/lib/firebase.ts
+  const firebaseSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/lib/firebase.ts'), 'utf8');
+  const scopesBlock = firebaseSrc.match(/export const SCOPES = \[([\s\S]*?)\] as const;/);
+  assert.ok(scopesBlock, 'Expected SCOPES declaration in src/lib/firebase.ts');
+  const declaredScopes = [...scopesBlock[1].matchAll(/'([^']+)'/g)].map((m) => m[1]);
+  assert.deepEqual(
+    declaredScopes,
+    [
+      'https://www.googleapis.com/auth/drive.readonly',
+      'https://www.googleapis.com/auth/drive.file',
+    ],
+    'SCOPES must contain only least-privilege drive.readonly and drive.file',
+  );
+  assert.match(firebaseSrc, /signInWithPopup\(auth,\s*basicGoogleProvider\)/);
+  assert.match(firebaseSrc, /signInWithPopup\(auth,\s*driveGoogleProvider\)/);
+
+  // Confirm no server-side provider API key env vars are referenced anywhere in client src/
+  const srcDir = path.resolve(process.cwd(), 'src');
+  const walk = (dir: string): string[] => {
+    const out: string[] = [];
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) out.push(...walk(full));
+      else if (/\.(ts|tsx|js|jsx)$/.test(entry.name)) out.push(full);
+    }
+    return out;
+  };
+  for (const file of walk(srcDir)) {
+    const content = fs.readFileSync(file, 'utf8');
+    assert.doesNotMatch(
+      content,
+      /\b(GEMINI_API_KEY|GROQ_API_KEY|OPENROUTER_API_KEY|HUGGINGFACE_API_KEY|OPENAI_API_KEY)\b/,
+      `Client file ${file} must never reference provider secret env vars`,
+    );
+  }
+});
+
+test('Bounded Rate Store', 'consumeEndpointRateLimit enforces sliding window recovery cleanly', async () => {
+  resetRateLimitStoresForTesting();
+  const fakeReq = {
+    ip: '198.51.100.77',
+    header: () => undefined,
+  } as unknown as import('express').Request;
+
+  const t0 = 1_700_000_000_000;
+  const r1 = await consumeEndpointRateLimit('unit-window', fakeReq, {
+    maxRequests: 2,
+    windowMs: 10_000,
+    nowMs: t0,
+  });
+  const r2 = await consumeEndpointRateLimit('unit-window', fakeReq, {
+    maxRequests: 2,
+    windowMs: 10_000,
+    nowMs: t0 + 1000,
+  });
+  const r3 = await consumeEndpointRateLimit('unit-window', fakeReq, {
+    maxRequests: 2,
+    windowMs: 10_000,
+    nowMs: t0 + 2000,
+  });
+  const r4 = await consumeEndpointRateLimit('unit-window', fakeReq, {
+    maxRequests: 2,
+    windowMs: 10_000,
+    nowMs: t0 + 11_000,
+  });
+
+  assert.equal(r1.ok, true);
+  assert.equal(r2.ok, true);
+  assert.equal(r3.ok, false);
+  assert.equal(r3.status, 429);
+  assert.equal(r3.retryAfterSec, 8);
+  assert.equal(r4.ok, true);
+});
+
+async function runAll() {
+  let passed = 0;
+  let failed = 0;
+
+  for (const t of tests) {
+    try {
+      await t.fn();
+      passed++;
+      console.log(`  PASS  [${t.suite}] ${t.name}`);
+    } catch (err) {
+      failed++;
+      console.error(`  FAIL  [${t.suite}] ${t.name}`);
+      console.error('       ', err instanceof Error ? err.stack || err.message : err);
+    }
+  }
+
+  console.log(`\nPhase 1 Security Hardening Tests: ${passed} passed, ${failed} failed.`);
+  if (failed > 0) {
+    process.exit(1);
+  }
+}
+
+void runAll();

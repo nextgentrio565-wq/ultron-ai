@@ -145,6 +145,7 @@ import {
   inferMemberId,
   preloadVoices,
   rateOffsetToPlaybackSpeed,
+  setVoiceAuthHeadersProvider,
   speakCouncilSequence,
   speakSingleSegment,
   type SpeechPlaybackState,
@@ -525,13 +526,17 @@ export default function App() {
     };
   }, []);
 
-  // Listen to Firebase Auth state
+  // Listen to Firebase Auth state & wire auth headers for neural TTS
   useEffect(() => {
+    setVoiceAuthHeadersProvider(() => buildAuthApiHeaders(auth.currentUser));
     const unsub = onAuthStateChanged(auth, (firebaseUser) => {
       setUser(firebaseUser);
       setAuthReady(true);
     });
-    return () => unsub();
+    return () => {
+      setVoiceAuthHeadersProvider(null);
+      unsub();
+    };
   }, []);
 
   // Hydrate Guest workspace or subscribe to Cloud Firestore when auth settles

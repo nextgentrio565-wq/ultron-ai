@@ -10,20 +10,12 @@ import {
 import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 
+// Least-privilege Google Drive scopes (requested only when the user opts into Connect Google Drive):
+// - drive.readonly: browse, search, and read existing files/Docs/Sheets/Slides to attach into chat
+// - drive.file: create/upload/edit/manage files created or opened by Ultron without broad account-wide write/delete access
 export const SCOPES = [
-  'https://www.googleapis.com/auth/drive',
-  'https://www.googleapis.com/auth/drive.activity',
-  'https://www.googleapis.com/auth/drive.activity.readonly',
-  'https://www.googleapis.com/auth/drive.appdata',
-  'https://www.googleapis.com/auth/drive.apps.readonly',
-  'https://www.googleapis.com/auth/drive.file',
-  'https://www.googleapis.com/auth/drive.install',
-  'https://www.googleapis.com/auth/drive.meet.readonly',
-  'https://www.googleapis.com/auth/drive.metadata',
-  'https://www.googleapis.com/auth/drive.metadata.readonly',
-  'https://www.googleapis.com/auth/drive.photos.readonly',
   'https://www.googleapis.com/auth/drive.readonly',
-  'https://www.googleapis.com/auth/drive.scripts',
+  'https://www.googleapis.com/auth/drive.file',
 ] as const;
 
 const app = initializeApp(firebaseConfig);
@@ -33,11 +25,16 @@ const firestoreDatabaseId =
 export const db = getFirestore(app, firestoreDatabaseId);
 export const auth = getAuth(app);
 
-const googleProvider = new GoogleAuthProvider();
+// Basic Google Sign-In provider (no Drive permissions requested during standard login)
+const basicGoogleProvider = new GoogleAuthProvider();
+basicGoogleProvider.setCustomParameters({ prompt: 'select_account' });
+
+// Opt-in Google Drive provider (least-privilege Drive scopes requested only when connecting Drive)
+const driveGoogleProvider = new GoogleAuthProvider();
 for (const scope of SCOPES) {
-  googleProvider.addScope(scope);
+  driveGoogleProvider.addScope(scope);
 }
-googleProvider.setCustomParameters({ prompt: 'select_account' });
+driveGoogleProvider.setCustomParameters({ prompt: 'select_account' });
 
 // In-memory-only OAuth access token cache (never stored in localStorage/sessionStorage)
 let cachedDriveAccessToken: string | null = null;
@@ -82,7 +79,7 @@ export function subscribeGoogleDriveToken(
 export async function connectGoogleDrive(): Promise<{ user: User; accessToken: string }> {
   isSigningInWithGoogle = true;
   try {
-    const result = await signInWithPopup(auth, googleProvider);
+    const result = await signInWithPopup(auth, driveGoogleProvider);
     const credential = GoogleAuthProvider.credentialFromResult(result);
     if (!credential?.accessToken) {
       throw new Error('Could not obtain a Google Drive access token. Please try signing in again.');
@@ -97,11 +94,7 @@ export async function connectGoogleDrive(): Promise<{ user: User; accessToken: s
 export async function signInWithGoogle(): Promise<User> {
   isSigningInWithGoogle = true;
   try {
-    const result = await signInWithPopup(auth, googleProvider);
-    const credential = GoogleAuthProvider.credentialFromResult(result);
-    if (credential?.accessToken) {
-      setCachedDriveAccessToken(credential.accessToken);
-    }
+    const result = await signInWithPopup(auth, basicGoogleProvider);
     return result.user;
   } finally {
     isSigningInWithGoogle = false;
