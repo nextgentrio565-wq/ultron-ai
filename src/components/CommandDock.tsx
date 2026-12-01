@@ -103,6 +103,9 @@ interface CommandDockProps {
   onToggleAutoFixOnSend?: (val: boolean) => void;
   focusComposerSeq?: number;
   isAutoFixingBeforeSend?: boolean;
+  emphasizeChips?: Array<{ label: string; focus: string }>;
+  onSelectEmphasizeChip?: (chip: { label: string; focus: string }) => void;
+  onDismissEmphasizeChips?: () => void;
 }
 
 interface SpeechRecognitionEventLike {
@@ -174,7 +177,7 @@ interface AnimatedMicButtonProps {
   onClick: () => void;
 }
 
-const AnimatedMicButton: React.FC<AnimatedMicButtonProps> = ({
+const AnimatedMicButton: React.FC<AnimatedMicButtonProps> = React.memo(({
   isMicActive,
   isRecordingBackup,
   isListening,
@@ -204,13 +207,12 @@ const AnimatedMicButton: React.FC<AnimatedMicButtonProps> = ({
             : 'Voice dictation'
       }
       aria-label={isMicActive ? 'Stop voice dictation' : 'Start voice dictation'}
-      className="relative w-9 h-9 rounded-full flex items-center justify-center border transition-colors shrink-0 cursor-pointer disabled:cursor-wait"
+      className="relative w-9 h-9 rounded-full flex items-center justify-center border transition-colors shrink-0 cursor-pointer touch-manipulation disabled:cursor-wait"
       style={{
         backgroundColor: showWave ? accentColor : 'transparent',
         borderColor: showWave ? accentColor : 'var(--border-subtle)',
         color: showWave ? '#FFFFFF' : 'var(--text-secondary)',
         boxShadow: showWave ? `0 0 20px -2px ${accentColor}` : 'none',
-        willChange: 'transform',
       }}
     >
       {/* Subtle pulsing theme ring when voice dictation is active */}
@@ -309,7 +311,8 @@ const AnimatedMicButton: React.FC<AnimatedMicButtonProps> = ({
       </span>
     </motion.button>
   );
-};
+});
+AnimatedMicButton.displayName = 'AnimatedMicButton';
 
 interface LaunchSendButtonProps {
   isGenerating: boolean;
@@ -323,7 +326,7 @@ interface LaunchSendButtonProps {
   onStop: () => void;
 }
 
-const LaunchSendButton: React.FC<LaunchSendButtonProps> = ({
+const LaunchSendButton: React.FC<LaunchSendButtonProps> = React.memo(({
   isGenerating,
   canSend,
   isPaidMediaPaused,
@@ -366,7 +369,7 @@ const LaunchSendButton: React.FC<LaunchSendButtonProps> = ({
             ? 'Coming soon in the next version'
             : 'Send message'
       }
-      className="relative w-9 h-9 rounded-full flex items-center justify-center shrink-0 border transition-[background-color,border-color,color,opacity] duration-200 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed overflow-visible"
+      className="relative w-9 h-9 rounded-full flex items-center justify-center shrink-0 border transition-[background-color,border-color,color,opacity] duration-200 cursor-pointer touch-manipulation disabled:opacity-40 disabled:cursor-not-allowed overflow-visible"
       style={{
         backgroundColor: isGenerating
           ? 'var(--bg-elevated)'
@@ -388,7 +391,6 @@ const LaunchSendButton: React.FC<LaunchSendButtonProps> = ({
           : canSend
             ? `0 4px 20px -2px ${accentGlow}`
             : 'none',
-        willChange: 'transform',
       }}
     >
       {/* Crisp launch ring pulse emitted on send */}
@@ -466,9 +468,10 @@ const LaunchSendButton: React.FC<LaunchSendButtonProps> = ({
       </span>
     </motion.button>
   );
-};
+});
+LaunchSendButton.displayName = 'LaunchSendButton';
 
-export const CommandDock: React.FC<CommandDockProps> = ({
+export const CommandDock: React.FC<CommandDockProps> = React.memo(({
   input,
   onInputChange,
   mode,
@@ -515,6 +518,9 @@ export const CommandDock: React.FC<CommandDockProps> = ({
   onToggleAutoFixOnSend,
   focusComposerSeq = 0,
   isAutoFixingBeforeSend = false,
+  emphasizeChips = [],
+  onSelectEmphasizeChip,
+  onDismissEmphasizeChips,
 }) => {
   const prefersReducedMotion = Boolean(useReducedMotion());
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -1117,7 +1123,7 @@ export const CommandDock: React.FC<CommandDockProps> = ({
   const canSend = Boolean(input.trim() || attachments.length > 0) && !isPaidMediaPaused;
 
   const handleCleanSend = () => {
-    if (isPaidMediaPaused) return;
+    if (isGenerating || isPaidMediaPaused) return;
     stopAllMicInput(true);
     setVoiceStatus('');
     setAttachNotice('');
@@ -1246,7 +1252,6 @@ export const CommandDock: React.FC<CommandDockProps> = ({
             : { type: 'spring', stiffness: 380, damping: 28 }
         }
         className="relative"
-        style={{ willChange: 'transform' }}
       >
         {/* Contextual Ambient Under-Glow (whisper-quiet when idle, illuminates smoothly on focus) */}
         <motion.div
@@ -1315,6 +1320,62 @@ export const CommandDock: React.FC<CommandDockProps> = ({
               />
             )}
           </div>
+
+          {/* Strong Debate Prompt Emphasizer Clarifying Chips (2–3 concise focus lenses before dispatching to 4 AIs) */}
+          <AnimatePresence initial={false}>
+            {mode === 'debate' &&
+              outputType === 'chat' &&
+              emphasizeChips.length > 0 &&
+              !isGenerating && (
+                <motion.div
+                  key="debate-emphasize-chips"
+                  initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: -4 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: -4 }}
+                  transition={{ duration: 0.18, ease: EASE_OUT_EXPO }}
+                  className="px-3.5 pt-2.5 pb-1.5 border-b flex flex-wrap items-center gap-1.5"
+                  style={{ borderColor: 'var(--border-subtle)' }}
+                >
+                  <span
+                    className="text-[11px] font-medium mr-0.5 inline-flex items-center gap-1 shrink-0"
+                    style={{ color: '#A855F7' }}
+                  >
+                    <Scale className="w-3 h-3" />
+                    Council focus:
+                  </span>
+                  {emphasizeChips.map((chip, idx) => (
+                    <motion.button
+                      key={`${chip.label}-${idx}`}
+                      type="button"
+                      whileHover={prefersReducedMotion ? undefined : TACTILE_HOVER}
+                      whileTap={prefersReducedMotion ? undefined : TACTILE_TAP}
+                      transition={TACTILE_TRANSITION}
+                      onClick={() => onSelectEmphasizeChip?.(chip)}
+                      title={chip.focus}
+                      className="px-2.5 py-1 rounded-full text-[11px] font-medium border transition-colors hover:bg-purple-500/15 cursor-pointer touch-manipulation"
+                      style={{
+                        borderColor: 'rgba(168, 85, 247, 0.38)',
+                        backgroundColor: 'rgba(168, 85, 247, 0.08)',
+                        color: 'var(--text-primary)',
+                      }}
+                    >
+                      {chip.label}
+                    </motion.button>
+                  ))}
+                  {onDismissEmphasizeChips && (
+                    <button
+                      type="button"
+                      onClick={onDismissEmphasizeChips}
+                      aria-label="Dismiss focus options"
+                      className="ml-auto p-1 rounded-full hover:bg-white/10 transition-colors cursor-pointer"
+                      style={{ color: 'var(--text-muted)' }}
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  )}
+                </motion.div>
+              )}
+          </AnimatePresence>
 
           {/* Image / Video Studio Options (only shown when Image or Video mode is active) */}
           <AnimatePresence initial={false}>
@@ -1517,12 +1578,11 @@ export const CommandDock: React.FC<CommandDockProps> = ({
                   aria-haspopup="menu"
                   aria-label="Attachments and options"
                   title="Attach files, images, camera, or tools"
-                  className="w-9 h-9 rounded-full border flex items-center justify-center transition-colors hover:bg-white/10 cursor-pointer"
+                  className="w-9 h-9 rounded-full border flex items-center justify-center transition-colors hover:bg-white/10 cursor-pointer touch-manipulation"
                   style={{
                     backgroundColor: plusMenuOpen ? 'var(--accent-soft)' : 'transparent',
                     borderColor: plusMenuOpen ? 'var(--accent-border)' : 'var(--border-subtle)',
                     color: plusMenuOpen ? 'var(--accent-primary)' : 'var(--text-secondary)',
-                    willChange: 'transform',
                   }}
                 >
                   <motion.span
@@ -1760,10 +1820,9 @@ export const CommandDock: React.FC<CommandDockProps> = ({
                       whileHover={prefersReducedMotion ? undefined : TACTILE_HOVER}
                       whileTap={prefersReducedMotion ? undefined : TACTILE_TAP}
                       transition={TACTILE_TRANSITION}
-                      className="relative px-2.5 sm:px-3 py-1.5 rounded-full text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+                      className="relative px-2.5 sm:px-3 py-1.5 rounded-full text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer touch-manipulation transition-colors"
                       style={{
                         color: active ? 'var(--text-primary)' : 'var(--text-muted)',
-                        willChange: 'transform',
                       }}
                     >
                       {active && (
@@ -1819,8 +1878,7 @@ export const CommandDock: React.FC<CommandDockProps> = ({
                   onClick={onStopSpeaking}
                   title="Stop voice playback"
                   aria-label="Stop voice playback"
-                  className="w-9 h-9 rounded-full flex items-center justify-center bg-rose-500/15 border border-rose-500/35 text-rose-400 shrink-0 cursor-pointer"
-                  style={{ willChange: 'transform' }}
+                  className="w-9 h-9 rounded-full flex items-center justify-center bg-rose-500/15 border border-rose-500/35 text-rose-400 shrink-0 cursor-pointer touch-manipulation"
                 >
                   <Square className="w-3.5 h-3.5 fill-current" />
                 </motion.button>
@@ -1836,7 +1894,6 @@ export const CommandDock: React.FC<CommandDockProps> = ({
                     exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.92, x: 4 }}
                     transition={{ duration: 0.18, ease: EASE_PANEL }}
                     className="flex items-center gap-1 shrink-0"
-                    style={{ willChange: 'transform, opacity' }}
                   >
                     {canUndoPolish && onUndoPolish && !isPolishingPrompt && (
                       <motion.button
@@ -1847,11 +1904,10 @@ export const CommandDock: React.FC<CommandDockProps> = ({
                         onClick={onUndoPolish}
                         title="Undo polish and restore original draft"
                         aria-label="Undo polish"
-                        className="w-8 h-8 rounded-full border flex items-center justify-center transition-colors hover:bg-white/10 cursor-pointer shrink-0"
+                        className="w-8 h-8 rounded-full border flex items-center justify-center transition-colors hover:bg-white/10 cursor-pointer touch-manipulation shrink-0"
                         style={{
                           borderColor: 'var(--border-subtle)',
                           color: 'var(--text-secondary)',
-                          willChange: 'transform',
                         }}
                       >
                         <Undo2 className="w-3.5 h-3.5" />
@@ -1871,18 +1927,21 @@ export const CommandDock: React.FC<CommandDockProps> = ({
                       onClick={() => void onPolishPrompt()}
                       title={
                         isPolishingPrompt
-                          ? 'Polishing prompt...'
-                          : 'Polish & fix typos before sending'
+                          ? activeDockMode === 'debate'
+                            ? 'Sharpening prompt & council angles...'
+                            : 'Polishing prompt...'
+                          : activeDockMode === 'debate'
+                            ? 'Emphasize prompt & suggest Debate focus angles'
+                            : 'Polish & fix typos before sending'
                       }
-                      aria-label="Polish prompt"
-                      className="h-9 px-2.5 rounded-full border inline-flex items-center gap-1.5 text-xs font-medium transition-colors hover:bg-white/10 disabled:opacity-60 cursor-pointer shrink-0"
+                      aria-label={activeDockMode === 'debate' ? 'Emphasize debate prompt' : 'Polish prompt'}
+                      className="h-9 px-2.5 rounded-full border inline-flex items-center gap-1.5 text-xs font-medium transition-colors hover:bg-white/10 disabled:opacity-60 cursor-pointer touch-manipulation shrink-0"
                       style={{
                         backgroundColor: isPolishingPrompt ? 'var(--accent-soft)' : 'transparent',
                         borderColor: isPolishingPrompt
                           ? 'var(--accent-border)'
                           : 'var(--border-subtle)',
                         color: isPolishingPrompt ? 'var(--accent-primary)' : 'var(--text-secondary)',
-                        willChange: 'transform',
                       }}
                     >
                       {isPolishingPrompt ? (
@@ -1891,7 +1950,13 @@ export const CommandDock: React.FC<CommandDockProps> = ({
                         <Wand2 className="w-3.5 h-3.5 shrink-0" style={{ color: modeTintColor }} />
                       )}
                       <span className="hidden sm:inline">
-                        {isPolishingPrompt ? 'Fixing...' : 'Polish'}
+                        {isPolishingPrompt
+                          ? activeDockMode === 'debate'
+                            ? 'Focusing...'
+                            : 'Fixing...'
+                          : activeDockMode === 'debate'
+                            ? 'Emphasize'
+                            : 'Polish'}
                       </span>
                     </motion.button>
                   </motion.div>
@@ -1977,4 +2042,5 @@ export const CommandDock: React.FC<CommandDockProps> = ({
       </AnimatePresence>
     </div>
   );
-};
+});
+CommandDock.displayName = 'CommandDock';

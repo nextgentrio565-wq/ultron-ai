@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronDown,
   Clock,
@@ -8,7 +8,7 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
-import { AnimatePresence, motion } from 'motion/react';
+import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import type { CouncilMemberId, ThinkingStep } from '../types/ultron';
 import { CouncilBadge, EqualizerBars } from './CouncilBadges';
 import { inferMemberId } from '../lib/voiceEngine';
@@ -132,7 +132,7 @@ function renderBubbleProse(text: string): React.ReactNode {
   });
 }
 
-export const ThinkingBar: React.FC<ThinkingBarProps> = ({
+export const ThinkingBar: React.FC<ThinkingBarProps> = React.memo(({
   label,
   steps = [],
   isStreaming = false,
@@ -150,26 +150,46 @@ export const ThinkingBar: React.FC<ThinkingBarProps> = ({
   // Keep Council Live Chat open by default in Strong Debate so users immediately see the back-and-forth chat bubbles
   const [expanded, setExpanded] = useState<boolean>(isDebateMode);
   const feedScrollRef = useRef<HTMLDivElement | null>(null);
+  const osReducedMotion = useReducedMotion();
+  const effectiveReducedMotion = Boolean(reducedMotion || osReducedMotion);
 
   // Exclude judge meta-step from the 3-specialist Council Live Chat bubbles (Judge lives in Final Analyzer below)
-  const chatSteps = isDebateMode
-    ? steps.filter((s) => (s.id || inferMemberId(s.role)) !== 'judge')
-    : steps;
-
-  const round1Steps = chatSteps.filter((s) => (s.round ?? 1) === 1);
-  const round2Steps = chatSteps.filter((s) => s.round === 2);
-
-  const pendingRound1 = activeTurns.filter(
-    (t) =>
-      t.id !== 'judge' &&
-      (t.round ?? 1) === 1 &&
-      !round1Steps.some((s) => (s.turnId || `r1-${s.id}`) === t.turnId),
+  const chatSteps = useMemo(
+    () =>
+      isDebateMode
+        ? steps.filter((s) => (s.id || inferMemberId(s.role)) !== 'judge')
+        : steps,
+    [isDebateMode, steps],
   );
-  const pendingRound2 = activeTurns.filter(
-    (t) =>
-      t.id !== 'judge' &&
-      t.round === 2 &&
-      !round2Steps.some((s) => (s.turnId || `r2-${s.id}`) === t.turnId),
+
+  const round1Steps = useMemo(
+    () => chatSteps.filter((s) => (s.round ?? 1) === 1),
+    [chatSteps],
+  );
+  const round2Steps = useMemo(
+    () => chatSteps.filter((s) => s.round === 2),
+    [chatSteps],
+  );
+
+  const pendingRound1 = useMemo(
+    () =>
+      activeTurns.filter(
+        (t) =>
+          t.id !== 'judge' &&
+          (t.round ?? 1) === 1 &&
+          !round1Steps.some((s) => (s.turnId || `r1-${s.id}`) === t.turnId),
+      ),
+    [activeTurns, round1Steps],
+  );
+  const pendingRound2 = useMemo(
+    () =>
+      activeTurns.filter(
+        (t) =>
+          t.id !== 'judge' &&
+          t.round === 2 &&
+          !round2Steps.some((s) => (s.turnId || `r2-${s.id}`) === t.turnId),
+      ),
+    [activeTurns, round2Steps],
   );
 
   const hasRound2 = round2Steps.length > 0 || pendingRound2.length > 0;
@@ -184,12 +204,12 @@ export const ThinkingBar: React.FC<ThinkingBarProps> = ({
       const raf = window.requestAnimationFrame(() => {
         el.scrollTo({
           top: el.scrollHeight,
-          behavior: reducedMotion ? 'auto' : 'smooth',
+          behavior: effectiveReducedMotion ? 'auto' : 'smooth',
         });
       });
       return () => window.cancelAnimationFrame(raf);
     }
-  }, [isDebateMode, isStreaming, expanded, chatSteps.length, reducedMotion]);
+  }, [isDebateMode, isStreaming, expanded, chatSteps.length, effectiveReducedMotion]);
 
   const canExpand = steps.length > 0 || (isDebateMode && isStreaming);
 
@@ -208,15 +228,14 @@ export const ThinkingBar: React.FC<ThinkingBarProps> = ({
       return (
         <motion.div
           key={turnKey}
-          initial={reducedMotion ? false : { opacity: 0, y: 10, scale: 0.975 }}
+          initial={effectiveReducedMotion ? false : { opacity: 0, y: 10, scale: 0.975 }}
           animate={{ opacity: 1, y: 0, scale: 1 }}
           transition={
-            reducedMotion
+            effectiveReducedMotion
               ? { duration: 0.01 }
               : { duration: 0.26, ease: EASE_SPRING_BADGE }
           }
           className={`flex items-start gap-2.5 ${isRight ? 'flex-row-reverse' : 'flex-row'}`}
-          style={{ willChange: 'transform, opacity' }}
         >
           <div className="pt-0.5 shrink-0">
             <CouncilBadge
@@ -305,7 +324,7 @@ export const ThinkingBar: React.FC<ThinkingBarProps> = ({
                 </div>
               )}
 
-              <p className="whitespace-pre-wrap">{renderBubbleProse(step.summary)}</p>
+              <p className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">{renderBubbleProse(step.summary)}</p>
             </div>
           </div>
         </motion.div>
@@ -321,11 +340,10 @@ export const ThinkingBar: React.FC<ThinkingBarProps> = ({
         return (
           <motion.div
             key={`typing-${turn.turnId}`}
-            initial={reducedMotion ? false : { opacity: 0, y: 8, scale: 0.985 }}
+            initial={effectiveReducedMotion ? false : { opacity: 0, y: 8, scale: 0.985 }}
             animate={{ opacity: 1, y: 0, scale: 1 }}
-            transition={reducedMotion ? { duration: 0.01 } : { duration: 0.24, ease: EASE_PANEL }}
+            transition={effectiveReducedMotion ? { duration: 0.01 } : { duration: 0.24, ease: EASE_PANEL }}
             className={`flex items-start gap-2.5 ${isRight ? 'flex-row-reverse' : 'flex-row'}`}
-            style={{ willChange: 'transform, opacity' }}
           >
             <div className="pt-0.5 shrink-0">
               <CouncilBadge memberId={turn.id} active size="sm" showEqualizer={false} />
@@ -625,19 +643,18 @@ export const ThinkingBar: React.FC<ThinkingBarProps> = ({
       >
         <motion.button
           type="button"
-          initial={isStreaming && !reducedMotion ? { opacity: 0, y: 6, scale: 0.96 } : false}
+          initial={isStreaming && !effectiveReducedMotion ? { opacity: 0, y: 6, scale: 0.96 } : false}
           animate={{ opacity: 1, y: 0, scale: 1 }}
-          whileHover={canExpand && !reducedMotion ? TACTILE_HOVER : undefined}
-          whileTap={canExpand && !reducedMotion ? TACTILE_TAP : undefined}
+          whileHover={canExpand && !effectiveReducedMotion ? TACTILE_HOVER : undefined}
+          whileTap={canExpand && !effectiveReducedMotion ? TACTILE_TAP : undefined}
           transition={TACTILE_TRANSITION}
           onClick={() => canExpand && setExpanded((prev) => !prev)}
           disabled={!canExpand && !isStreaming}
           aria-expanded={expanded}
-          className="group inline-flex items-center gap-2 px-3 h-8 min-h-[32px] max-w-full rounded-xl border text-xs transition-colors duration-150 ultron-glass cursor-pointer disabled:cursor-default"
+          className="group inline-flex items-center gap-2 px-3 h-8 min-h-[32px] max-w-full rounded-xl border text-xs transition-colors duration-150 ultron-glass cursor-pointer touch-manipulation disabled:cursor-default"
           style={{
             borderColor: isStreaming ? 'var(--accent-border)' : 'var(--border-subtle)',
             color: 'var(--text-secondary)',
-            willChange: 'transform, opacity',
           }}
         >
           {isStreaming ? (
@@ -666,12 +683,12 @@ export const ThinkingBar: React.FC<ThinkingBarProps> = ({
                 <AnimatePresence mode="wait" initial={false}>
                   <motion.span
                     key={liveStage}
-                    initial={reducedMotion ? false : { opacity: 0, y: 6 }}
+                    initial={effectiveReducedMotion ? false : { opacity: 0, y: 6 }}
                     animate={{ opacity: 1, y: 0 }}
-                    exit={reducedMotion ? undefined : { opacity: 0, y: -6 }}
+                    exit={effectiveReducedMotion ? undefined : { opacity: 0, y: -6 }}
                     transition={{ duration: 0.22, ease: EASE_PANEL }}
                     className="inline-block truncate whitespace-nowrap leading-4 font-medium"
-                    style={{ color: 'var(--accent-primary)', willChange: 'transform, opacity' }}
+                    style={{ color: 'var(--accent-primary)' }}
                   >
                     {liveStage}
                   </motion.span>
@@ -735,4 +752,5 @@ export const ThinkingBar: React.FC<ThinkingBarProps> = ({
       )}
     </div>
   );
-};
+});
+ThinkingBar.displayName = 'ThinkingBar';

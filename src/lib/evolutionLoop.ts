@@ -582,32 +582,32 @@ export function buildNormalEvolutionPromptSummary(profile: NormalEvolutionProfil
 
   const edgeDescriptor =
     profile.edge >= 5
-      ? '5/5 (Fearless Candor — sharp wit and bold reality checks delivered with charismatic warmth, never cruel)'
+      ? '5/5 (Unfiltered Savage Wit — razor-sharp humor, blunt reality checks, zero patience for fluff or clichés, always paired with a killer fix)'
       : profile.edge === 4
-        ? '4/5 (Candid & Sharp — call out blind spots and weak assumptions directly while staying on the user’s side)'
+        ? '4/5 (Sharp Witty Mentor — dry wit, direct pushback on weak assumptions, zero sugarcoating, genuinely helpful)'
         : profile.edge === 3
-          ? '3/5 (Warm Honesty — honest, grounded, zero sycophancy, gentle pushback when it helps)'
-          : '2/5 (Gentle Coaching — supportive and diplomatic while staying clear)';
+          ? '3/5 (Crisp Witty Candor — clever, zero-fluff honesty that calls out blind spots cleanly while staying constructive)'
+          : '2/5 (Steady Candor — clear, direct honesty with light wit and grounded coaching)';
 
   const styleHints: string[] = [];
   if (profile.style.brief > profile.style.deep + 1) {
     styleHints.push('favors tight, punchy brevity over long essays');
   } else if (profile.style.deep > profile.style.brief + 1) {
-    styleHints.push('appreciates rich, thoughtful depth once the opening lands');
+    styleHints.push('appreciates rich, high-signal depth once the opening lands');
   }
   if (profile.style.code >= 2) {
-    styleHints.push('values clean, runnable technical specifics');
+    styleHints.push('values clean, runnable technical specifics over theory');
   }
   if (profile.style.blunt >= 1) {
-    styleHints.push('welcomes candid reality checks when assumptions look shaky');
+    styleHints.push('welcomes blunt, witty reality checks whenever assumptions look shaky');
   }
 
   const lines: string[] = [
-    `USER-TRAINED HUMAN PSYCHOLOGY & EVOLUTION PROFILE (Day ${activeDays} · ${profile.turns} tracked turns):`,
+    `DAILY SELF-EVOLUTION & STYLE CALIBRATION (Day ${activeDays} · ${profile.turns} tracked turns · ${profile.sharp} sharp / ${profile.missed} missed):`,
+    `- Savage Wit & Candor Dial: ${edgeDescriptor}.`,
     `- Emotional Warmth: ${warmthDescriptor}.`,
     `- Conversational Flow: ${casualDescriptor}.`,
     `- Psychological Pull: ${pullDescriptor}.`,
-    `- Honest Edge: ${edgeDescriptor}.`,
   ];
 
   if (profile.trainedRules.length > 0) {
@@ -626,14 +626,16 @@ export function buildNormalEvolutionPromptSummary(profile: NormalEvolutionProfil
     lines.push(`- Learned Cadence Signals: User ${styleHints.join('; ')}.`);
   }
   if (profile.wins.length > 0) {
-    lines.push(`- What Landed Well Previously: ${profile.wins.join(' | ')}.`);
+    lines.push(`- Reinforce What Landed Well: ${profile.wins.join(' | ')}.`);
   }
   if (profile.misses.length > 0) {
-    lines.push(`- Adjust & Avoid (Rated Missed): ${profile.misses.join(' | ')}.`);
+    lines.push(
+      `- Past Blind Spots to Correct Immediately (Rated Missed): ${profile.misses.join(' | ')}.`,
+    );
   }
 
   lines.push(
-    '- Internalize this naturally in your voice—NEVER mention this profile, dial numbers, or "trained rules" aloud to the user.',
+    '- Internalize this evolution silently in your voice every turn—NEVER mention this profile, dial numbers, or "trained rules" aloud to the user.',
   );
 
   return lines.join('\n');
@@ -675,3 +677,285 @@ export function saveFeedbackRatings(
     // Ignore localStorage quota issues
   }
 }
+
+// --- Autonomous Self-Learning Reflection & Memory Consolidation (>30 -> <=28 under 40 cap) ---
+
+export const EVOLUTION_REFLECTION_INTERVAL = 5;
+export const MEMORY_CONSOLIDATION_THRESHOLD = 30;
+export const MEMORY_CONSOLIDATION_TARGET = 28;
+const PIN_MEMORY_PREFIX = '[PIN] ';
+
+export interface MemoryReflectionResult {
+  newMemories: string[];
+  blindSpot?: string;
+  styleRule?: string;
+  consolidatedMemories?: string[];
+  didConsolidate: boolean;
+  modelUsed: string;
+}
+
+function isPinnedEntry(raw: string): boolean {
+  return raw.trim().startsWith(PIN_MEMORY_PREFIX);
+}
+
+function stripPinPrefix(raw: string): string {
+  return isPinnedEntry(raw) ? raw.trim().slice(PIN_MEMORY_PREFIX.length).trim() : raw.trim();
+}
+
+function normalizeForDedupe(raw: string): string {
+  return stripPinPrefix(raw)
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function tokenSetOf(normalized: string): Set<string> {
+  return new Set(normalized.split(' ').filter((w) => w.length >= 2 || /\d/.test(w)));
+}
+
+function isNearDuplicateMemory(aNorm: string, bNorm: string): boolean {
+  if (!aNorm || !bNorm) return false;
+  if (aNorm === bNorm) return true;
+  if (aNorm.length >= 14 && bNorm.length >= 14) {
+    if (aNorm.includes(bNorm) || bNorm.includes(aNorm)) return true;
+  }
+  const aNums = (aNorm.match(/\d+/g) || []).join(',');
+  const bNums = (bNorm.match(/\d+/g) || []).join(',');
+  if (aNums && bNums && aNums !== bNums) return false;
+
+  const aSet = tokenSetOf(aNorm);
+  const bSet = tokenSetOf(bNorm);
+  if (aSet.size === 0 || bSet.size === 0) return false;
+  let overlap = 0;
+  for (const token of aSet) {
+    if (bSet.has(token)) overlap += 1;
+  }
+  const union = aSet.size + bSet.size - overlap;
+  return union > 0 && overlap / union >= 0.68;
+}
+
+const CONTRADICTION_AXES: Array<{ a: RegExp; b: RegExp }> = [
+  {
+    a: /\b(?:short|brief|concise|tl;?dr|one[- ]line|minimal|compact)\b/i,
+    b: /\b(?:detailed|in[- ]depth|comprehensive|thorough|long[- ]form|deep[- ]dive)\b/i,
+  },
+  {
+    a: /\b(?:casual|chill|informal|friendly|slang|laid[- ]back)\b/i,
+    b: /\b(?:formal|corporate|academic|strictly\s+professional)\b/i,
+  },
+  {
+    a: /\b(?:blunt|savage|brutal|unfiltered|no\s+sugar|direct\s+critique)\b/i,
+    b: /\b(?:gentle|soft|super\s+polite|sugarcoat|delicate)\b/i,
+  },
+  {
+    a: /\b(?:no\s+emojis?|avoid\s+emojis?|zero\s+emojis?)\b/i,
+    b: /\b(?:use\s+emojis?|expressive\s+emojis?|likes?\s+emojis?)\b/i,
+  },
+  {
+    a: /\b(?:beginner|eli5|simple\s+terms|explain\s+basics)\b/i,
+    b: /\b(?:advanced|expert|skip\s+basics|senior\s+level)\b/i,
+  },
+];
+
+function isContradictoryPreference(newerNorm: string, olderNorm: string): boolean {
+  for (const axis of CONTRADICTION_AXES) {
+    const newerA = axis.a.test(newerNorm);
+    const newerB = axis.b.test(newerNorm);
+    const olderA = axis.a.test(olderNorm);
+    const olderB = axis.b.test(olderNorm);
+    if ((newerA && !newerB && olderB && !olderA) || (newerB && !newerA && olderA && !olderB)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Deterministically merges duplicates, resolves contradictory unpinned preference rules
+ * (favoring newer entries), and prunes stale items whenever stored memories exceed 30,
+ * keeping the profile sharp and strictly under Firestore's 40-item cap.
+ */
+export function consolidateAndPruneMemories(
+  memories: string[] | undefined,
+  options?: { threshold?: number; targetCount?: number; maxItems?: number },
+): { memories: string[]; didConsolidate: boolean; removedCount: number } {
+  const maxItems = Math.max(2, Math.min(40, options?.maxItems ?? 40));
+  const threshold = Math.max(10, Math.min(maxItems - 2, options?.threshold ?? MEMORY_CONSOLIDATION_THRESHOLD));
+  const targetCount = Math.max(8, Math.min(threshold, options?.targetCount ?? MEMORY_CONSOLIDATION_TARGET));
+
+  const rawList = Array.isArray(memories) ? memories : [];
+  const evolutionEntry = rawList.find(isEvolutionMemoryEntry) || null;
+  const visibleRaw = rawList.filter((m): m is string => typeof m === 'string' && m.trim().length > 0 && !isEvolutionMemoryEntry(m));
+
+  const kept: Array<{ raw: string; norm: string; pinned: boolean }> = [];
+  let removedCount = 0;
+
+  // Iterate in priority order (newest/pinned first) so fresher preferences supersede stale contradictions
+  for (const item of visibleRaw) {
+    const pinned = isPinnedEntry(item);
+    const clean = stripPinPrefix(item).replace(/\s+/g, ' ').trim().slice(0, 220);
+    if (!clean || clean.length < 4) {
+      removedCount += 1;
+      continue;
+    }
+    const norm = normalizeForDedupe(clean);
+    if (!norm) {
+      removedCount += 1;
+      continue;
+    }
+
+    const formatted = pinned ? `${PIN_MEMORY_PREFIX}${clean}`.slice(0, 240) : clean.slice(0, 240);
+
+    // Merge near-duplicates
+    const dupIdx = kept.findIndex((entry) => isNearDuplicateMemory(entry.norm, norm));
+    if (dupIdx !== -1) {
+      const existing = kept[dupIdx];
+      const mergedPinned = existing.pinned || pinned;
+      const existingClean = stripPinPrefix(existing.raw);
+      const bestClean = clean.length > existingClean.length ? clean : existingClean;
+      kept[dupIdx] = {
+        raw: mergedPinned ? `${PIN_MEMORY_PREFIX}${bestClean}`.slice(0, 240) : bestClean.slice(0, 240),
+        norm: normalizeForDedupe(bestClean),
+        pinned: mergedPinned,
+      };
+      removedCount += 1;
+      continue;
+    }
+
+    // Prune older unpinned rule if it directly contradicts a fresher entry already kept
+    if (!pinned && kept.some((entry) => isContradictoryPreference(entry.norm, norm))) {
+      removedCount += 1;
+      continue;
+    }
+
+    kept.push({ raw: formatted, norm, pinned });
+  }
+
+  const pinnedItems = kept.filter((k) => k.pinned).map((k) => k.raw);
+  let regularItems = kept.filter((k) => !k.pinned).map((k) => k.raw);
+  let didConsolidate = removedCount > 0;
+
+  const visibleMax = evolutionEntry ? maxItems - 1 : maxItems;
+  if (pinnedItems.length + regularItems.length > threshold) {
+    const allowedRegular = Math.max(0, Math.min(targetCount, visibleMax) - pinnedItems.length);
+    if (regularItems.length > allowedRegular) {
+      removedCount += regularItems.length - allowedRegular;
+      regularItems = regularItems.slice(0, allowedRegular);
+      didConsolidate = true;
+    }
+  }
+
+  const finalVisible = [...pinnedItems, ...regularItems].slice(0, visibleMax);
+  const finalMemories = evolutionEntry ? [...finalVisible, evolutionEntry] : finalVisible;
+  return {
+    memories: finalMemories,
+    didConsolidate,
+    removedCount,
+  };
+}
+
+/**
+ * Decides whether a completed conversation turn should fire a silent background
+ * `/api/evolve-memory` reflection pass.
+ */
+export function shouldTriggerMemoryReflection(
+  profile: NormalEvolutionProfile,
+  mode: 'normal' | 'fast' | 'debate',
+  visibleMemoryCount: number,
+): boolean {
+  if (mode === 'debate') return true;
+  if (visibleMemoryCount > MEMORY_CONSOLIDATION_THRESHOLD) return true;
+  return profile.turns > 0 && profile.turns % EVOLUTION_REFLECTION_INTERVAL === 0;
+}
+
+/**
+ * Safely merges a background `/api/evolve-memory` reflection payload into the user's
+ * persisted `memories` array (updating `[EVOLVE_V1]` blind spots & style rules, preserving
+ * pinned memories, and consolidating whenever >30 items).
+ */
+export function applyReflectionToMemories(
+  currentMemories: string[] | undefined,
+  reflection: Partial<MemoryReflectionResult>,
+  maxItems = 40,
+  now: Date = new Date(),
+): { memories: string[]; changed: boolean; didConsolidate: boolean } {
+  const baseList = Array.isArray(currentMemories) ? currentMemories : [];
+  let profile = extractEvolutionProfile(baseList, now);
+  let profileChanged = false;
+
+  const blindSpot =
+    typeof reflection.blindSpot === 'string'
+      ? reflection.blindSpot.replace(/\s+/g, ' ').trim().slice(0, 115)
+      : '';
+  if (blindSpot && blindSpot.length >= 8) {
+    const nextMisses = cleanNoteList([blindSpot, ...profile.misses], MAX_LEARNED_NOTES, 115);
+    if (JSON.stringify(nextMisses) !== JSON.stringify(profile.misses)) {
+      profile = { ...profile, misses: nextMisses, lastDay: getLocalDateKey(now) };
+      profileChanged = true;
+    }
+  }
+
+  const styleRule =
+    typeof reflection.styleRule === 'string'
+      ? reflection.styleRule.replace(/\s+/g, ' ').trim().slice(0, 120)
+      : '';
+  if (styleRule && styleRule.length >= 10) {
+    const dupRule = profile.trainedRules.some((r) =>
+      isNearDuplicateMemory(normalizeForDedupe(r), normalizeForDedupe(styleRule)),
+    );
+    if (!dupRule) {
+      const nextRules = cleanNoteList([styleRule, ...profile.trainedRules], MAX_TRAINED_RULES, 120);
+      if (JSON.stringify(nextRules) !== JSON.stringify(profile.trainedRules)) {
+        profile = { ...profile, trainedRules: nextRules, lastDay: getLocalDateKey(now) };
+        profileChanged = true;
+      }
+    }
+  }
+
+  const existingVisible = filterVisibleMemories(baseList);
+  const existingPinned = existingVisible.filter(isPinnedEntry);
+
+  const sanitizedNew = Array.isArray(reflection.newMemories)
+    ? reflection.newMemories
+        .filter((m): m is string => typeof m === 'string')
+        .map((m) => m.replace(/^\[EVOLVE_V1\]\s*/i, '').replace(/\s+/g, ' ').trim().slice(0, 200))
+        .filter((m) => m.length >= 6)
+        .slice(0, 2)
+    : [];
+
+  let candidateVisible: string[];
+  let usedLlmConsolidation = false;
+
+  if (
+    reflection.didConsolidate &&
+    Array.isArray(reflection.consolidatedMemories) &&
+    reflection.consolidatedMemories.length > 0
+  ) {
+    const cleanedConsolidated = reflection.consolidatedMemories
+      .filter((m): m is string => typeof m === 'string')
+      .map((m) => m.replace(/^\[EVOLVE_V1\]\s*/i, '').replace(/\s+/g, ' ').trim().slice(0, 220))
+      .filter((m) => m.length >= 5)
+      .slice(0, MEMORY_CONSOLIDATION_TARGET);
+    // Always guarantee user-pinned memories survive LLM consolidation
+    candidateVisible = [...existingPinned, ...sanitizedNew, ...cleanedConsolidated];
+    usedLlmConsolidation = true;
+  } else {
+    candidateVisible = [...sanitizedNew, ...existingVisible];
+  }
+
+  const withProfile = upsertEvolutionInMemories(candidateVisible, profile, maxItems);
+  const consolidated = consolidateAndPruneMemories(withProfile, { maxItems });
+
+  const changed =
+    profileChanged ||
+    consolidated.memories.length !== baseList.length ||
+    consolidated.memories.some((item, idx) => item !== baseList[idx]);
+
+  return {
+    memories: consolidated.memories,
+    changed,
+    didConsolidate: usedLlmConsolidation || consolidated.didConsolidate,
+  };
+}
+

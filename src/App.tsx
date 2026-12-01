@@ -32,7 +32,7 @@ import {
   Wand2,
   X,
 } from 'lucide-react';
-import { AnimatePresence, LayoutGroup, motion, MotionConfig } from 'motion/react';
+import { AnimatePresence, LayoutGroup, motion, MotionConfig, useReducedMotion } from 'motion/react';
 import { auth, signInWithGoogle, signOutUser } from './lib/firebase';
 import {
   buildAuthApiHeaders,
@@ -72,13 +72,18 @@ import {
 } from './lib/threadSearch';
 import {
   addTrainedStyleRule,
+  applyReflectionToMemories,
   applyResponseFeedback,
   applyStyleCoachChip,
+  consolidateAndPruneMemories,
   extractEvolutionProfile,
+  filterVisibleMemories,
   loadFeedbackRatings,
+  MemoryReflectionResult,
   recordNormalTurnSignals,
   ResponseFeedbackKind,
   saveFeedbackRatings,
+  shouldTriggerMemoryReflection,
   STYLE_COACH_CHIPS,
   StyleCoachChipId,
   upsertEvolutionInMemories,
@@ -321,6 +326,11 @@ export default function App() {
   const [speakingTurnId, setSpeakingTurnId] = useState<string | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
+  const isGeneratingRef = useRef(false);
+  const generationIdRef = useRef(0);
+  const autoFixAbortRef = useRef<AbortController | null>(null);
+  const isAutoFixingRef = useRef(false);
+  const copyTimerRef = useRef<number | null>(null);
   const streamPacerRef = useRef<StreamRevealBuffer | null>(null);
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
   const chatBottomRef = useRef<HTMLDivElement | null>(null);
@@ -332,12 +342,19 @@ export default function App() {
   const touchStartYRef = useRef<number | null>(null);
   const prevMessageCountRef = useRef(0);
   const settingsSaveTimerRef = useRef<number | null>(null);
+  const settingsRef = useRef(settings);
+  const isEvolvingMemoryRef = useRef(false);
   const prevThemeRef = useRef<ThemeId>(settings.theme);
   const themeCrossfadeTimerRef = useRef<number | null>(null);
   const recentlyCompletedTimerRef = useRef<number | null>(null);
-  const [prefersReducedMotion, setPrefersReducedMotion] = useState<boolean>(() =>
+  const [debateEmphasizeChips, setDebateEmphasizeChips] = useState<
+    Array<{ label: string; focus: string }>
+  >([]);
+  const motionReducedPreference = useReducedMotion();
+  const [osPrefersReducedMotion, setOsPrefersReducedMotion] = useState<boolean>(() =>
     getPrefersReducedMotion(),
   );
+  const prefersReducedMotion = Boolean(osPrefersReducedMotion || motionReducedPreference);
   const prefersReducedMotionRef = useRef<boolean>(prefersReducedMotion);
   const [composerFocused, setComposerFocused] = useState(false);
   const [showScrollToBottom, setShowScrollToBottom] = useState(false);
@@ -400,6 +417,18 @@ export default function App() {
     () => threads.find((t) => t.id === activeThreadId) || null,
     [threads, activeThreadId],
   );
+
+  // Keep latest settings accessible to silent background memory reflection callbacks
+  useEffect(() => {
+    settingsRef.current = settings;
+  }, [settings]);
+
+  // Clear Debate focus chips if switching out of Debate chat mode
+  useEffect(() => {
+    if (mode !== 'debate' || outputType !== 'chat') {
+      setDebateEmphasizeChips([]);
+    }
+  }, [mode, outputType]);
 
   // Apply live CSS-variable theme & core glow to document root with subtle cross-fade on switch
   useEffect(() => {
@@ -783,8 +812,8 @@ export default function App() {
   useEffect(() => {
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
     const mq = window.matchMedia('(prefers-reduced-motion: reduce)');
-    const handleChange = (e: MediaQueryListEvent) => setPrefersReducedMotion(e.matches);
-    setPrefersReducedMotion(mq.matches);
+    const handleChange = (e: MediaQueryListEvent) => setOsPrefersReducedMotion(e.matches);
+    setOsPrefersReducedMotion(mq.matches);
     mq.addEventListener?.('change', handleChange);
     return () => {
       mq.removeEventListener?.('change', handleChange);
@@ -807,9 +836,11 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [isAwaitingFirstToken, streamingMsg?.id]);
 
-  // Cancel any active RAF stream reveal buffer and timers on unmount
+  // Cancel any active RAF stream reveal buffer, abort controllers, and timers on unmount
   useEffect(() => {
     return () => {
+      abortRef.current?.abort();
+      autoFixAbortRef.current?.abort();
       streamPacerRef.current?.cancel();
       streamPacerRef.current = null;
       if (programmaticScrollTimerRef.current !== null) {
@@ -817,6 +848,9 @@ export default function App() {
       }
       if (recentlyCompletedTimerRef.current !== null) {
         window.clearTimeout(recentlyCompletedTimerRef.current);
+      }
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
       }
     };
   }, []);
@@ -893,12 +927,20 @@ export default function App() {
     const el = chatScrollRef.current;
     if (!el) return;
     const currentTop = el.scrollTop;
+    const prevTop = lastScrollTopRef.current;
     lastScrollTopRef.current = currentTop;
 
     const distanceFromBottom = el.scrollHeight - currentTop - el.clientHeight;
     const hasOverflow = el.scrollHeight > el.clientHeight + 48;
 
+    if (!programmaticScrollRef.current && currentTop < prevTop - 2 && distanceFromBottom > 36) {
+      userPausedScrollRef.current = true;
+    }
+
     if (distanceFromBottom <= 36) {
+      if (!programmaticScrollRef.current) {
+        userPausedScrollRef.current = false;
+      }
       isNearBottomRef.current = true;
       setShowScrollToBottom(false);
     } else {
@@ -997,7 +1039,7 @@ export default function App() {
     return () => window.cancelAnimationFrame(raf);
   }, [activeThreadId, scrollToChatBottom]);
 
-  // Smooth auto-scroll to newest messages without layout jumps or fighting manual scroll
+  // Intelligent auto-scroll: follow new content only when user is near the bottom and hasn't scrolled up to read
   useEffect(() => {
     const isNewMessage = activeMessages.length > prevMessageCountRef.current;
     prevMessageCountRef.current = activeMessages.length;
@@ -1007,21 +1049,30 @@ export default function App() {
     }
 
     const latestMsg = activeMessages[activeMessages.length - 1];
-    if (isNewMessage && (latestMsg?.sender === 'user' || (!userPausedScrollRef.current && isNearBottomRef.current))) {
+    if (
+      isNewMessage &&
+      (latestMsg?.sender === 'user' || (!userPausedScrollRef.current && isNearBottomRef.current))
+    ) {
       const raf = window.requestAnimationFrame(() => {
         scrollToChatBottom('smooth');
       });
       return () => window.cancelAnimationFrame(raf);
     }
 
-    // When streaming starts and the user hasn't scrolled up, smoothly reveal the incoming AI bubble
+    // While streaming, keep anchored to the bottom only if the user hasn't scrolled away
     const el = chatScrollRef.current;
     if (el) {
       const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
       const hasOverflow = el.scrollHeight > el.clientHeight + 48;
-      if (streamingMsg?.id && !userPausedScrollRef.current && distanceFromBottom > 6 && distanceFromBottom <= 140) {
+      if (
+        streamingMsg?.id &&
+        !userPausedScrollRef.current &&
+        isNearBottomRef.current &&
+        distanceFromBottom > 4 &&
+        distanceFromBottom <= 240
+      ) {
         const raf = window.requestAnimationFrame(() => {
-          scrollToChatBottom('smooth');
+          scrollToChatBottom('auto');
         });
         return () => window.cancelAnimationFrame(raf);
       }
@@ -1044,6 +1095,20 @@ export default function App() {
     setSpeakingTurnId(null);
   }, []);
 
+  const handleStop = useCallback(() => {
+    generationIdRef.current += 1;
+    isGeneratingRef.current = false;
+    abortRef.current?.abort();
+    abortRef.current = null;
+    autoFixAbortRef.current?.abort();
+    autoFixAbortRef.current = null;
+    isAutoFixingRef.current = false;
+    setIsAutoFixingBeforeSend(false);
+    streamPacerRef.current?.cancel();
+    streamPacerRef.current = null;
+    setStreamingMsg(null);
+  }, []);
+
   const handleUpdateSettings = useCallback(
     (next: UserSettings) => {
       setSettings(next);
@@ -1064,9 +1129,8 @@ export default function App() {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
-        abortRef.current?.abort();
+        handleStop();
         handleStopSpeaking();
-        setStreamingMsg(null);
         setActiveThreadId(null);
         setRetryCard(null);
         setErrorBanner('');
@@ -1075,17 +1139,21 @@ export default function App() {
         e.preventDefault();
         setSettingsOpen((prev) => !prev);
       } else if (e.key === 'Escape') {
+        const hadOverlay = Boolean(settingsOpen || openDrawer || liveOrbOpen);
         if (speakingMessageId) {
           handleStopSpeaking();
         }
         if (settingsOpen) setSettingsOpen(false);
         if (openDrawer) setOpenDrawer(null);
         if (liveOrbOpen) setLiveOrbOpen(false);
+        if (!hadOverlay && (isGeneratingRef.current || isAutoFixingRef.current)) {
+          handleStop();
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleStopSpeaking, speakingMessageId, settingsOpen, openDrawer, liveOrbOpen]);
+  }, [handleStop, handleStopSpeaking, speakingMessageId, settingsOpen, openDrawer, liveOrbOpen]);
 
   const handleGoogleSignIn = async () => {
     setAuthError('');
@@ -1109,10 +1177,10 @@ export default function App() {
   };
 
   const handleSignOut = async () => {
+    handleStop();
     handleStopSpeaking();
     await signOutUser();
     setActiveThreadId(null);
-    setStreamingMsg(null);
     setRetryCard(null);
   };
 
@@ -1122,9 +1190,8 @@ export default function App() {
   }, []);
 
   const handleNewChat = () => {
-    abortRef.current?.abort();
+    handleStop();
     handleStopSpeaking();
-    setStreamingMsg(null);
     setActiveThreadId(null);
     setMode('normal');
     setOutputType('chat');
@@ -1137,9 +1204,8 @@ export default function App() {
   };
 
   const handleSelectThread = (id: string) => {
-    abortRef.current?.abort();
+    handleStop();
     handleStopSpeaking();
-    setStreamingMsg(null);
     pendingJumpMessageIdRef.current = null;
     setPendingJumpMessageId(null);
     setActiveThreadId(id);
@@ -1160,9 +1226,8 @@ export default function App() {
     pendingJumpMessageIdRef.current = messageId;
     setPendingJumpMessageId(messageId);
     if (activeThreadId !== threadId) {
-      abortRef.current?.abort();
+      handleStop();
       handleStopSpeaking();
-      setStreamingMsg(null);
       setActiveThreadId(threadId);
       setRetryCard(null);
       setErrorBanner('');
@@ -1180,6 +1245,8 @@ export default function App() {
 
   const handleDeleteThread = async (id: string) => {
     if (activeThreadId === id) {
+      handleStop();
+      handleStopSpeaking();
       setActiveThreadId(null);
     }
     if (user) {
@@ -1560,15 +1627,21 @@ export default function App() {
     [settings.voicePitchOffset, settings.voiceRateOffset],
   );
 
-  const handleCopyMessage = async (msgId: string, text: string) => {
+  const handleCopyMessage = useCallback(async (msgId: string, text: string) => {
     try {
       await navigator.clipboard.writeText(stripMentorBlocksForPlainText(text));
       setCopiedMsgId(msgId);
-      window.setTimeout(() => setCopiedMsgId(null), 1800);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopiedMsgId((curr) => (curr === msgId ? null : curr));
+        copyTimerRef.current = null;
+      }, 1800);
     } catch {
       // Ignore clipboard failure
     }
-  };
+  }, []);
 
   useEffect(() => {
     setFeedbackByMsgId(loadFeedbackRatings(user?.uid || 'guest'));
@@ -1604,8 +1677,8 @@ export default function App() {
       const nextMemories = upsertEvolutionInMemories(settings.memories, updatedProfile, 40);
       handleUpdateSettings({ ...settings, memories: nextMemories });
 
-      // Gently open inline coach strip when user clicks Missed so they can train Ultron in 1 tap
-      if (nextKind === 'missed') {
+      // Gently open inline coach strip when user clicks Missed on Normal replies so they can train Ultron in 1 tap
+      if (nextKind === 'missed' && msg.mode !== 'debate') {
         setTrainingMsgId(msg.id);
       }
     },
@@ -1623,13 +1696,6 @@ export default function App() {
       });
     }, 4500);
   }, []);
-
-  const handleStop = () => {
-    abortRef.current?.abort();
-    streamPacerRef.current?.cancel();
-    streamPacerRef.current = null;
-    setStreamingMsg(null);
-  };
 
   const handleSkipReveal = useCallback(() => {
     streamPacerRef.current?.skipToEnd();
@@ -1655,7 +1721,7 @@ export default function App() {
       },
     ) => {
       const trimmed = promptText.trim();
-      if (!trimmed || streamingMsg) return;
+      if (!trimmed || isGeneratingRef.current || streamingMsg) return;
 
       const useMode = override?.mode ?? mode;
       const useOutput = override?.outputType ?? outputType;
@@ -1688,6 +1754,15 @@ export default function App() {
         return;
       }
 
+      // Synchronous generation lock + monotonic ID prevents overlapping/duplicate generations
+      const myGenerationId = ++generationIdRef.current;
+      isGeneratingRef.current = true;
+      const controller = new AbortController();
+      abortRef.current = controller;
+      const isStaleGeneration = () =>
+        controller.signal.aborted || generationIdRef.current !== myGenerationId;
+
+      try {
       handleStopSpeaking();
       setErrorBanner('');
       setRetryCard(null);
@@ -1697,17 +1772,20 @@ export default function App() {
         handleContinueAsGuest();
       }
 
-      // Auto-learn & deduplicate user preferences + silent Normal-mode daily evolution loop (40-item cap)
+      // Auto-learn & deduplicate user preferences + silent daily evolution loop across Normal & Debate (40-item cap)
       const baseMemories = override?.overrideMemories ?? settings.memories;
-      let effectiveMemories = consolidateMemories(baseMemories, null, 40);
+      let effectiveMemories = consolidateAndPruneMemories(
+        consolidateMemories(baseMemories, null, 40),
+        { maxItems: 40 },
+      ).memories;
+      let updatedTurnProfile = extractEvolutionProfile(effectiveMemories);
       if (settings.autoLearnEnabled) {
         const candidate = extractAutoMemoryCandidate(trimmed);
         let consolidated = consolidateMemories(baseMemories, candidate, 40);
-        if (useMode !== 'debate') {
-          const currentProfile = extractEvolutionProfile(consolidated);
-          const evolvedProfile = recordNormalTurnSignals(currentProfile, trimmed);
-          consolidated = upsertEvolutionInMemories(consolidated, evolvedProfile, 40);
-        }
+        const currentProfile = extractEvolutionProfile(consolidated);
+        updatedTurnProfile = recordNormalTurnSignals(currentProfile, trimmed);
+        consolidated = upsertEvolutionInMemories(consolidated, updatedTurnProfile, 40);
+        consolidated = consolidateAndPruneMemories(consolidated, { maxItems: 40 }).memories;
         const changed =
           consolidated.length !== baseMemories.length ||
           consolidated.some((item, idx) => item !== baseMemories[idx]);
@@ -1806,12 +1884,13 @@ export default function App() {
         }
       }
 
-      const controller = new AbortController();
-      abortRef.current = controller;
+      if (isStaleGeneration()) return;
+
       const assistantId = generateSafeId('msg');
       const pdfRequested = detectExplicitPdfRequest(trimmed);
 
       const commitAssistantMessage = async (finalMsg: ChatMessage) => {
+        if (isStaleGeneration()) return;
         setStreamingMsg(null);
         setMessagesByThread((prev) => ({
           ...prev,
@@ -2119,6 +2198,7 @@ export default function App() {
         sentencePauseMs: 42,
         immediate: prefersReducedMotionRef.current,
         onUpdate: (snap) => {
+          if (isStaleGeneration()) return;
           setStreamingMsg((prev) =>
             prev && prev.id === assistantId
               ? {
@@ -2180,8 +2260,11 @@ export default function App() {
           }),
         });
 
+        if (isStaleGeneration()) return;
+
         if (!res.ok || !res.body) {
           const errData = await res.json().catch(() => ({}));
+          if (isStaleGeneration()) return;
           if (res.status === 429) {
             setErrorBanner(
               errData.error || 'Rate limit reached briefly. Please wait a few seconds.',
@@ -2204,12 +2287,17 @@ export default function App() {
         while (true) {
           const { done, value } = await reader.read();
           if (done) break;
+          if (isStaleGeneration()) {
+            await reader.cancel().catch(() => {});
+            break;
+          }
 
           buffer += decoder.decode(value, { stream: true });
           const frames = buffer.split('\n\n');
           buffer = frames.pop() || '';
 
           for (const frame of frames) {
+            if (isStaleGeneration()) break;
             const lines = frame.split('\n');
             let eventName = 'message';
             let dataLine = '';
@@ -2449,12 +2537,12 @@ export default function App() {
           }
         }
 
-        if (!controller.signal.aborted && accumulatedText.trim()) {
+        if (!isStaleGeneration() && accumulatedText.trim()) {
           // Let the decoupled RAF reveal buffer finish smoothly (or flush instantly on Skip / Reduced Motion)
           revealPacer.markStreamComplete(accumulatedText);
           await revealPacer.waitUntilDrained();
 
-          if (controller.signal.aborted) {
+          if (isStaleGeneration()) {
             return;
           }
 
@@ -2483,13 +2571,61 @@ export default function App() {
             pdfRequested,
             createdAt: Date.now(),
           });
+
+          // Silent non-blocking self-learning & memory consolidation every 5 turns, after Strong Debate verdicts, or when >30 memories
+          const visibleMemoryCount = filterVisibleMemories(effectiveMemories).length;
+          if (
+            settingsRef.current.autoLearnEnabled &&
+            !isEvolvingMemoryRef.current &&
+            shouldTriggerMemoryReflection(updatedTurnProfile, useMode, visibleMemoryCount)
+          ) {
+            const recentTurnsForReflection = [
+              ...priorHistory.slice(-8),
+              { sender: 'user' as const, content: trimmed.slice(0, 1200) },
+              { sender: 'assistant' as const, content: accumulatedText.slice(0, 1400) },
+            ].slice(-10);
+            const verdictExcerpt =
+              useMode === 'debate' ? accumulatedText.slice(0, 1200) : undefined;
+            const snapshotMemories = effectiveMemories;
+
+            isEvolvingMemoryRef.current = true;
+            void (async () => {
+              try {
+                const headers = await buildAuthApiHeaders(user);
+                const evolveRes = await fetch('/api/evolve-memory', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json', ...headers },
+                  body: JSON.stringify({
+                    recentTurns: recentTurnsForReflection,
+                    existingMemories: snapshotMemories,
+                    mode: useMode,
+                    verdictExcerpt,
+                  }),
+                });
+                if (!evolveRes.ok) return;
+                const reflection = (await evolveRes.json()) as Partial<MemoryReflectionResult>;
+                const latestSettings = settingsRef.current;
+                if (!latestSettings.autoLearnEnabled) return;
+                const merged = applyReflectionToMemories(latestSettings.memories, reflection, 40);
+                if (merged.changed) {
+                  handleUpdateSettings({ ...latestSettings, memories: merged.memories });
+                }
+              } catch {
+                // Silent background learning — never interrupt the user
+              } finally {
+                isEvolvingMemoryRef.current = false;
+              }
+            })();
+          }
         } else {
           revealPacer.cancel();
-          setStreamingMsg(null);
+          if (generationIdRef.current === myGenerationId) {
+            setStreamingMsg(null);
+          }
         }
       } catch (err) {
         revealPacer.cancel();
-        if ((err as Error).name !== 'AbortError') {
+        if ((err as Error).name !== 'AbortError' && !isStaleGeneration()) {
           setRetryCard({
             prompt: trimmed,
             mode: useMode,
@@ -2501,10 +2637,20 @@ export default function App() {
             ),
           });
         }
-        setStreamingMsg(null);
+        if (generationIdRef.current === myGenerationId) {
+          setStreamingMsg(null);
+        }
       } finally {
         if (streamPacerRef.current === revealPacer) {
           streamPacerRef.current = null;
+        }
+      }
+      } finally {
+        if (generationIdRef.current === myGenerationId) {
+          isGeneratingRef.current = false;
+          if (abortRef.current === controller) {
+            abortRef.current = null;
+          }
         }
       }
     },
@@ -2597,6 +2743,7 @@ export default function App() {
     setInput(nextVal);
     if (!nextVal.trim()) {
       setComposerUndoDraft(null);
+      setDebateEmphasizeChips([]);
     }
   }, []);
 
@@ -2604,13 +2751,16 @@ export default function App() {
     const trimmed = input.trim();
     if (trimmed.length < 3 || isPolishingPrompt || isAutoFixingBeforeSend || streamingMsg) return;
 
+    const polishMode: 'polish' | 'emphasize' =
+      mode === 'debate' && outputType === 'chat' ? 'emphasize' : 'polish';
+
     setIsPolishingPrompt(true);
     try {
       const headers = await buildAuthApiHeaders(user);
       const res = await fetch('/api/polish-prompt', {
         method: 'POST',
-        headers,
-        body: JSON.stringify({ prompt: trimmed, mode: 'polish' }),
+        headers: { 'Content-Type': 'application/json', ...headers },
+        body: JSON.stringify({ prompt: trimmed, mode: polishMode }),
       });
       if (!res.ok) {
         return;
@@ -2619,11 +2769,17 @@ export default function App() {
         original?: string;
         polished?: string;
         changed?: boolean;
+        clarifyChips?: Array<{ label: string; focus: string }>;
       };
       const nextText = typeof data.polished === 'string' ? data.polished.trim() : '';
       if (nextText && data.changed) {
         setComposerUndoDraft((prev) => (prev !== null ? prev : trimmed));
         setInput(nextText);
+      }
+      if (polishMode === 'emphasize' && Array.isArray(data.clarifyChips) && data.clarifyChips.length > 0) {
+        setDebateEmphasizeChips(data.clarifyChips.slice(0, 3));
+      } else if (polishMode !== 'emphasize') {
+        setDebateEmphasizeChips([]);
       }
       setPolishPulseSeq((s) => s + 1);
       setFocusComposerSeq((s) => s + 1);
@@ -2632,12 +2788,27 @@ export default function App() {
     } finally {
       setIsPolishingPrompt(false);
     }
-  }, [input, isPolishingPrompt, isAutoFixingBeforeSend, streamingMsg, user]);
+  }, [input, isPolishingPrompt, isAutoFixingBeforeSend, streamingMsg, user, mode, outputType]);
+
+  const handleSelectDebateEmphasizeChip = useCallback(
+    (chip: { label: string; focus: string }) => {
+      const base = input.trim();
+      if (!base) return;
+      setComposerUndoDraft((prev) => (prev !== null ? prev : base));
+      const focusedPrompt = `${base}\n\nFocus: ${chip.focus}`;
+      setInput(focusedPrompt);
+      setDebateEmphasizeChips([]);
+      setPolishPulseSeq((s) => s + 1);
+      setFocusComposerSeq((s) => s + 1);
+    },
+    [input],
+  );
 
   const handleUndoComposerPolish = useCallback(() => {
     if (composerUndoDraft === null) return;
     setInput(composerUndoDraft);
     setComposerUndoDraft(null);
+    setDebateEmphasizeChips([]);
     setPolishPulseSeq((s) => s + 1);
     setFocusComposerSeq((s) => s + 1);
   }, [composerUndoDraft]);
@@ -2645,8 +2816,25 @@ export default function App() {
   const handleEditSentPrompt = useCallback((content: string) => {
     setInput(content);
     setComposerUndoDraft(null);
+    setDebateEmphasizeChips([]);
     setFocusComposerSeq((s) => s + 1);
   }, []);
+
+  const handleRegenerateMessage = useCallback(
+    (msg: ChatMessage, prevUserPrompt: string) => {
+      const trimmedPrompt = prevUserPrompt.trim();
+      if (!trimmedPrompt || isGeneratingRef.current || isAutoFixingRef.current || streamingMsg) {
+        return;
+      }
+      void executePrompt(trimmedPrompt, {
+        mode: msg.mode,
+        outputType: msg.outputType === 'chat' ? 'chat' : msg.outputType,
+        preferSvgDiagram: msg.mediaType === 'svg',
+        isRetry: true,
+      });
+    },
+    [executePrompt, streamingMsg],
+  );
 
   const handleUndoAutoFixedMessage = useCallback(
     (msgId: string) => {
@@ -2658,7 +2846,7 @@ export default function App() {
         [msgId]: { ...meta, undone: true },
       }));
 
-      if (streamingMsg) {
+      if (streamingMsg || isGeneratingRef.current || isAutoFixingRef.current) {
         handleStop();
         setInput(meta.original);
         setComposerUndoDraft(null);
@@ -2668,7 +2856,7 @@ export default function App() {
 
       void executePrompt(meta.original);
     },
-    [autoFixedMetaByMsgId, streamingMsg, executePrompt],
+    [autoFixedMetaByMsgId, streamingMsg, handleStop, executePrompt],
   );
 
   const handleApplyCoachChip = useCallback(
@@ -2680,7 +2868,7 @@ export default function App() {
       const nextMemories = upsertEvolutionInMemories(settings.memories, updatedProfile, 40);
       handleUpdateSettings({ ...settings, memories: nextMemories });
       showTrainedToast(msg.id, `Trained: ${chip.label}`);
-      if (retryAfter && prevUserPrompt && !streamingMsg) {
+      if (retryAfter && prevUserPrompt && !streamingMsg && !isGeneratingRef.current && !isAutoFixingRef.current) {
         setTrainingMsgId(null);
         setTrainingNote('');
         void executePrompt(prevUserPrompt, {
@@ -2735,7 +2923,7 @@ export default function App() {
         setTrainingMsgId(null);
         showTrainedToast(msg.id, summaryLabel);
 
-        if (retryAfter && prevUserPrompt && !streamingMsg) {
+        if (retryAfter && prevUserPrompt && !streamingMsg && !isGeneratingRef.current && !isAutoFixingRef.current) {
           void executePrompt(prevUserPrompt, {
             mode: 'normal',
             outputType: 'chat',
@@ -2763,20 +2951,38 @@ export default function App() {
       showTrainedToast,
       streamingMsg,
       trainingNote,
+      user,
     ],
   );
+
+  const isBusyGenerating = Boolean(streamingMsg) || isAutoFixingBeforeSend;
 
   // Direct, zero-friction prompt submission (never intercepts with pre-send popups)
   const handleComposerSend = useCallback(() => {
     const trimmed = input.trim();
-    if ((!trimmed && attachments.length === 0) || streamingMsg || isAutoFixingBeforeSend) return;
+    if (
+      (!trimmed && attachments.length === 0) ||
+      isBusyGenerating ||
+      isGeneratingRef.current ||
+      isAutoFixingRef.current
+    ) {
+      return;
+    }
+    setDebateEmphasizeChips([]);
     const effectivePrompt = trimmed || 'Analyze the attached content.';
 
     if (autoFixOnSend && outputType === 'chat' && trimmed.length >= 6) {
+      const mySendGenId = generationIdRef.current;
+      isAutoFixingRef.current = true;
       setIsAutoFixingBeforeSend(true);
       void (async () => {
         const controller = new AbortController();
+        autoFixAbortRef.current = controller;
         const timeout = window.setTimeout(() => controller.abort(), 4200);
+        let timedOut = false;
+        const timeoutGuard = window.setTimeout(() => {
+          timedOut = true;
+        }, 4180);
         try {
           const headers = await buildAuthApiHeaders(user);
           const res = await fetch('/api/polish-prompt', {
@@ -2785,6 +2991,9 @@ export default function App() {
             body: JSON.stringify({ prompt: trimmed, mode: 'autofix' }),
             signal: controller.signal,
           });
+          if (generationIdRef.current !== mySendGenId) {
+            return;
+          }
           if (res.ok) {
             const data = (await res.json()) as {
               polished?: string;
@@ -2792,18 +3001,30 @@ export default function App() {
             };
             const polished = typeof data.polished === 'string' ? data.polished.trim() : '';
             if (polished && data.changed) {
+              isAutoFixingRef.current = false;
               setIsAutoFixingBeforeSend(false);
               void executePrompt(polished, { autoFixedOriginal: trimmed });
               return;
             }
           }
         } catch {
+          // If user explicitly pressed Stop, do not proceed with send
+          if (generationIdRef.current !== mySendGenId && !timedOut) {
+            return;
+          }
           // Fail open: send original prompt immediately without stalling
         } finally {
           window.clearTimeout(timeout);
+          window.clearTimeout(timeoutGuard);
+          if (autoFixAbortRef.current === controller) {
+            autoFixAbortRef.current = null;
+          }
+          isAutoFixingRef.current = false;
           setIsAutoFixingBeforeSend(false);
         }
-        void executePrompt(effectivePrompt);
+        if (generationIdRef.current === mySendGenId) {
+          void executePrompt(effectivePrompt);
+        }
       })();
       return;
     }
@@ -2812,8 +3033,7 @@ export default function App() {
   }, [
     input,
     attachments.length,
-    streamingMsg,
-    isAutoFixingBeforeSend,
+    isBusyGenerating,
     autoFixOnSend,
     outputType,
     user,
@@ -2942,6 +3162,916 @@ export default function App() {
     },
     [executePrompt, handleOpenStudyPack],
   );
+
+  // Stable callbacks for React.memo(CommandDock) so 60fps token streaming never re-renders the composer dock
+  const handleTogglePreferSvgDiagram = useCallback(
+    (val: boolean) => {
+      setPreferSvgDiagram(val);
+      if (val) setImageStyle('diagram');
+      else if (imageStyle === 'diagram') setImageStyle('photorealistic');
+    },
+    [imageStyle],
+  );
+  const handleAddDockAttachment = useCallback((item: AttachmentItem) => {
+    setAttachments((prev) => [...prev.slice(-7), item]);
+  }, []);
+  const handleRemoveDockAttachment = useCallback((id: string) => {
+    setAttachments((prev) => prev.filter((a) => a.id !== id));
+  }, []);
+  const handleOpenDockDrawer = useCallback((d: 'roles' | 'skills' | 'connectors') => {
+    setOpenDrawer(d);
+  }, []);
+  const handleOpenDockStudyPack = useCallback(() => {
+    handleOpenStudyPack();
+  }, [handleOpenStudyPack]);
+  const handleChangeDockAutoVoiceMode = useCallback(
+    (next: AutoVoiceMode) => {
+      handleUpdateSettings({ ...settings, autoVoiceMode: next });
+    },
+    [handleUpdateSettings, settings],
+  );
+  const handleChangeDockPreferredTone = useCallback(
+    (nextTone: string) => {
+      handleUpdateSettings({ ...settings, preferredTone: nextTone });
+    },
+    [handleUpdateSettings, settings],
+  );
+  const handleOpenLiveVoiceOrb = useCallback(() => {
+    setLiveOrbOpen(true);
+  }, []);
+  const handleDismissDebateEmphasizeChips = useCallback(() => {
+    setDebateEmphasizeChips([]);
+  }, []);
+
+  // Memoize completed conversation history so 60fps streaming updates only re-render the live reply
+  const renderedCompletedMessages = useMemo(() => {
+    return displayedMessages.map((msg) => {
+      const origIndex = activeMessages.findIndex((m) => m.id === msg.id);
+      const isMsgSpeaking = speakingMessageId === msg.id;
+      const activeSpeakerForMsg = isMsgSpeaking ? speakingMemberId : null;
+      const isDebateReply = msg.sender === 'assistant' && msg.mode === 'debate';
+      const appliedMemories = msg.usedMemories || usedMemoriesByMsgId[msg.id] || [];
+      const prevUserPrompt =
+        origIndex > 0 && activeMessages[origIndex - 1]?.sender === 'user'
+          ? activeMessages[origIndex - 1].content
+          : '';
+      const isSearchMatch =
+        activeSearchTokens.length > 0 && matchingActiveMessageIdSet.has(msg.id);
+      const isFocusedMatch = focusedMessageId === msg.id;
+      const hasActiveActionState =
+        copiedMsgId === msg.id ||
+        isMsgSpeaking ||
+        Boolean(feedbackByMsgId[msg.id]) ||
+        trainingMsgId === msg.id ||
+        recentlyCompletedMsgId === msg.id;
+
+      return (
+        <motion.div
+          key={msg.id}
+          ref={(el) => {
+            messageElRefs.current[msg.id] = el;
+          }}
+          initial={
+            recentlyCompletedMsgId === msg.id || prefersReducedMotion
+              ? false
+              : {
+                  opacity: 0,
+                  y: msg.sender === 'user' ? 14 : 12,
+                  scale: 0.975,
+                }
+          }
+          animate={{ opacity: 1, y: 0, scale: 1 }}
+          transition={
+            prefersReducedMotion
+              ? { duration: 0.01 }
+              : msg.sender === 'user'
+                ? { duration: 0.28, ease: EASE_SPRING_BADGE }
+                : MESSAGE_ENTRANCE_SPRING
+          }
+          className={`${msg.sender === 'user' ? 'flex justify-end' : 'flex justify-start'} min-w-0 rounded-2xl`}
+          style={{
+            overflowAnchor: 'none',
+            ...(isFocusedMatch
+              ? {
+                  boxShadow: '0 0 0 2px var(--accent-primary)',
+                  padding: '6px',
+                }
+              : {}),
+          }}
+        >
+          {msg.sender === 'user' ? (
+            <div className="group min-w-0 max-w-[85%] sm:max-w-[82%] space-y-1.5 flex flex-col items-end">
+              {msg.attachmentsMeta && msg.attachmentsMeta.length > 0 && (
+                <div
+                  className="flex flex-wrap justify-end gap-1.5 text-[11px]"
+                  style={{ color: 'var(--text-muted)' }}
+                >
+                  {msg.attachmentsMeta.map((name, idx) => (
+                    <span key={`${name}-${idx}`}>
+                      Attached: {name}
+                      {idx < msg.attachmentsMeta!.length - 1 ? ' · ' : ''}
+                    </span>
+                  ))}
+                </div>
+              )}
+              <div
+                className="max-w-full px-4 py-3 rounded-2xl rounded-tr-md border text-[15px] leading-relaxed whitespace-pre-wrap break-words [overflow-wrap:anywhere]"
+                style={{
+                  backgroundColor: 'var(--bg-elevated)',
+                  borderColor: isSearchMatch
+                    ? 'var(--accent-primary)'
+                    : 'var(--border-subtle)',
+                  color: 'var(--text-primary)',
+                }}
+              >
+                {isSearchMatch
+                  ? renderHighlightedMessageContent(msg.content)
+                  : msg.content}
+              </div>
+              <div className="flex flex-wrap items-center justify-end gap-2 px-1">
+                {autoFixedMetaByMsgId[msg.id] && !autoFixedMetaByMsgId[msg.id].undone && (
+                  <span
+                    className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border text-[11px]"
+                    style={{
+                      backgroundColor: 'var(--bg-elevated)',
+                      borderColor: 'var(--border-subtle)',
+                      color: 'var(--text-muted)',
+                    }}
+                    title={`Original: ${autoFixedMetaByMsgId[msg.id].original}`}
+                  >
+                    <Wand2
+                      className="w-3 h-3 shrink-0"
+                      style={{ color: 'var(--accent-primary)' }}
+                    />
+                    <span>Polished before sending</span>
+                    <span aria-hidden="true">•</span>
+                    <button
+                      type="button"
+                      onClick={() => handleUndoAutoFixedMessage(msg.id)}
+                      className="font-medium underline-offset-2 hover:underline cursor-pointer touch-manipulation"
+                      style={{ color: 'var(--accent-primary)' }}
+                    >
+                      Undo
+                    </button>
+                  </span>
+                )}
+                <button
+                  type="button"
+                  onClick={() => handleEditSentPrompt(msg.content)}
+                  title="Edit and resend this prompt"
+                  aria-label="Edit prompt"
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium opacity-80 sm:opacity-45 sm:group-hover:opacity-100 focus-visible:opacity-100 transition-opacity hover:bg-white/10 cursor-pointer touch-manipulation"
+                  style={{ color: 'var(--text-muted)' }}
+                >
+                  <Pencil className="w-3 h-3" />
+                  <span>Edit</span>
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div
+              className={`group/msg w-full min-w-0 ${isSearchMatch ? 'pl-3 border-l-2' : ''}`}
+              style={isSearchMatch ? { borderColor: 'var(--accent-primary)' } : undefined}
+              onMouseUp={() => handleAssistantMouseUp(msg.id)}
+            >
+              {isSearchMatch && (
+                <div
+                  className="mb-1.5 inline-flex items-center gap-1 text-[10.5px] font-medium"
+                  style={{ color: 'var(--accent-primary)' }}
+                >
+                  <Search className="w-3 h-3" />
+                  <span>Matching content</span>
+                </div>
+              )}
+              {/* Dedicated Council Live Chat Window or Compact Fast Trace */}
+              <ThinkingBar
+                label={
+                  msg.thinkingLabel ||
+                  (isDebateReply ? 'Council Live Chat · 2 Rounds' : '⚡ Fast')
+                }
+                steps={msg.thinkingSteps}
+                isDebateMode={isDebateReply}
+                speakingMemberId={activeSpeakerForMsg}
+                speakingTurnId={isMsgSpeaking ? speakingTurnId : null}
+                onSpeakStep={(memberId, text, turnId) =>
+                  handleSpeakSingleStep(msg.id, memberId, text, turnId)
+                }
+                onStopSpeech={handleStopSpeaking}
+                readingTime={isDebateReply ? null : estimateReadingTime(msg.content)}
+                reducedMotion={prefersReducedMotion}
+              />
+
+              {msg.mediaType && msg.mediaType !== 'none' && msg.mediaPayload && (
+                <MediaViewer
+                  mediaType={msg.mediaType}
+                  mediaPayload={msg.mediaPayload}
+                  mediaBadge={msg.mediaBadge}
+                  enhancedPrompt={msg.enhancedPrompt}
+                  thinkingSteps={msg.thinkingSteps}
+                  onRegenerate={
+                    prevUserPrompt && !isBusyGenerating
+                      ? () => {
+                          const targetOut =
+                            msg.mediaType === 'canvas'
+                              ? 'chat'
+                              : msg.outputType === 'video'
+                                ? 'video'
+                                : 'image';
+                          setOutputType(targetOut);
+                          void executePrompt(prevUserPrompt, {
+                            mode: msg.mediaType === 'canvas' ? msg.mode : 'normal',
+                            outputType: targetOut,
+                            preferSvgDiagram: msg.mediaType === 'svg',
+                          });
+                        }
+                      : undefined
+                  }
+                  onReusePrompt={
+                    prevUserPrompt
+                      ? () => {
+                          const targetOut =
+                            msg.mediaType === 'canvas'
+                              ? 'chat'
+                              : msg.outputType === 'video'
+                                ? 'video'
+                                : 'image';
+                          setOutputType(targetOut);
+                          if (targetOut === 'image' && msg.mediaType === 'svg') {
+                            setImageStyle('diagram');
+                            setPreferSvgDiagram(true);
+                          }
+                          setInput(prevUserPrompt);
+                        }
+                      : undefined
+                  }
+                  onUseInChat={() => {
+                    const promptContext =
+                      msg.enhancedPrompt ||
+                      msg.thinkingSteps?.find((s) => s.role === 'Prompt Enhancer')
+                        ?.summary ||
+                      prevUserPrompt ||
+                      msg.content;
+                    const label =
+                      msg.mediaType === 'canvas'
+                        ? 'Interactive Live Canvas'
+                        : msg.mediaType === 'video'
+                          ? 'Studio Video'
+                          : msg.mediaType === 'svg'
+                            ? 'Studio SVG Diagram'
+                            : 'Studio Image';
+                    setOutputType('chat');
+                    setAttachments((prev) => [
+                      ...prev.slice(-7),
+                      {
+                        id: generateSafeId('att'),
+                        name: `${label} (${msg.mediaBadge || 'Ultron Studio'})`,
+                        type: 'file',
+                        content: [
+                          `Generated ${label} Reference`,
+                          prevUserPrompt ? `Original Prompt: ${prevUserPrompt}` : '',
+                          promptContext ? `Visual Description: ${promptContext}` : '',
+                          msg.mediaPayload?.startsWith('/api/media/assets/')
+                            ? `Asset URL: ${msg.mediaPayload}`
+                            : '',
+                        ]
+                          .filter(Boolean)
+                          .join('\n'),
+                      },
+                    ]);
+                    setInput(
+                      `Using the attached ${label.toLowerCase()}, help me refine or build upon this concept: `,
+                    );
+                  }}
+                />
+              )}
+
+              {/* Structured Debate Verdict Card (FEAT-01) or Standard Response */}
+              {isDebateReply ? (
+                <div className="mt-4">
+                  <DebateVerdictCard
+                    message={msg}
+                    isStreaming={false}
+                    isCopied={copiedMsgId === msg.id}
+                    isSpeakingThis={isMsgSpeaking}
+                    activeSpeakingSpeakerId={activeSpeakerForMsg}
+                    onCopy={() => void handleCopyMessage(msg.id, msg.content)}
+                    onSpeakToggle={() =>
+                      isMsgSpeaking ? handleStopSpeaking() : speakMessage(msg, true)
+                    }
+                    onSpeakStep={(step) =>
+                      handleSpeakSingleStep(
+                        msg.id,
+                        step.id || inferMemberId(step.role),
+                        step.summary,
+                        step.turnId,
+                      )
+                    }
+                    onDownloadPdf={() =>
+                      downloadMessageAsPdf(
+                        activeThread?.title || 'Ultron AI Verdict',
+                        msg.content,
+                      )
+                    }
+                    onBranch={() => void handleBranchThread(msg.id)}
+                    onCreateStudyPack={() =>
+                      handleOpenStudyPack(
+                        prevUserPrompt || activeThread?.title || '',
+                        msg.content,
+                      )
+                    }
+                    onRegenerate={
+                      prevUserPrompt
+                        ? () => handleRegenerateMessage(msg, prevUserPrompt)
+                        : undefined
+                    }
+                    disableRegenerate={isBusyGenerating}
+                    feedbackKind={feedbackByMsgId[msg.id] ?? null}
+                    onRate={(kind) =>
+                      handleRateNormalMessage(
+                        msg,
+                        prevUserPrompt || activeThread?.title || '',
+                        kind,
+                      )
+                    }
+                    animateFooter={recentlyCompletedMsgId === msg.id}
+                    reducedMotion={prefersReducedMotion}
+                  />
+                </div>
+              ) : (
+                <>
+                  {msg.content && (
+                    <MarkdownRenderer
+                      content={msg.content}
+                      justFinished={recentlyCompletedMsgId === msg.id}
+                      reducedMotion={prefersReducedMotion}
+                      onSubmitClarification={(nextPrompt) =>
+                        void executePrompt(nextPrompt, { outputType: 'chat' })
+                      }
+                      clarificationDisabled={isBusyGenerating}
+                    />
+                  )}
+                  <GroundedCitationsBar citations={msg.citations} />
+
+                  {/* Clean Minimal Action Strip: staggered post-stream reveal, unobtrusive hover/focus on desktop */}
+                  {msg.content && (
+                    <motion.div
+                      variants={ACTION_BAR_CONTAINER_VARIANTS}
+                      initial={
+                        recentlyCompletedMsgId === msg.id && !prefersReducedMotion
+                          ? 'hidden'
+                          : false
+                      }
+                      animate="visible"
+                      className={`mt-3 flex flex-wrap items-center gap-2 transition-opacity duration-150 ${
+                        hasActiveActionState
+                          ? 'opacity-100'
+                          : 'opacity-100 sm:opacity-75 sm:group-hover/msg:opacity-100 sm:focus-within:opacity-100'
+                      }`}
+                    >
+                      <motion.button
+                        variants={ACTION_BAR_ITEM_VARIANTS}
+                        whileHover={prefersReducedMotion ? undefined : { y: -1, scale: 1.02 }}
+                        whileTap={prefersReducedMotion ? undefined : TACTILE_TAP}
+                        transition={TACTILE_TRANSITION}
+                        type="button"
+                        onClick={() => void handleCopyMessage(msg.id, msg.content)}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-medium transition-colors cursor-pointer touch-manipulation"
+                        style={{
+                          backgroundColor: 'var(--bg-elevated)',
+                          borderColor: 'var(--border-subtle)',
+                          color: 'var(--text-muted)',
+                        }}
+                      >
+                        {copiedMsgId === msg.id ? (
+                          <>
+                            <Check className="w-3.5 h-3.5 text-emerald-400" />
+                            Copied
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="w-3.5 h-3.5" />
+                            Copy
+                          </>
+                        )}
+                      </motion.button>
+
+                      <motion.button
+                        variants={ACTION_BAR_ITEM_VARIANTS}
+                        whileHover={prefersReducedMotion ? undefined : { y: -1, scale: 1.02 }}
+                        whileTap={prefersReducedMotion ? undefined : TACTILE_TAP}
+                        transition={TACTILE_TRANSITION}
+                        type="button"
+                        onClick={() =>
+                          isMsgSpeaking
+                            ? handleStopSpeaking()
+                            : speakMessage(msg, false)
+                        }
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-medium transition-colors cursor-pointer touch-manipulation"
+                        style={{
+                          backgroundColor: isMsgSpeaking
+                            ? 'var(--accent-soft)'
+                            : 'var(--bg-elevated)',
+                          borderColor: isMsgSpeaking
+                            ? 'var(--accent-border)'
+                            : 'var(--border-subtle)',
+                          color: isMsgSpeaking
+                            ? 'var(--accent-primary)'
+                            : 'var(--text-muted)',
+                        }}
+                      >
+                        {isMsgSpeaking ? (
+                          <>
+                            <VolumeX className="w-3.5 h-3.5" />
+                            Stop
+                          </>
+                        ) : (
+                          <>
+                            <Volume2 className="w-3.5 h-3.5" />
+                            Listen
+                          </>
+                        )}
+                      </motion.button>
+
+                      {prevUserPrompt && (
+                        <motion.button
+                          variants={ACTION_BAR_ITEM_VARIANTS}
+                          whileHover={
+                            prefersReducedMotion || isBusyGenerating
+                              ? undefined
+                              : { y: -1, scale: 1.02 }
+                          }
+                          whileTap={
+                            prefersReducedMotion || isBusyGenerating
+                              ? undefined
+                              : TACTILE_TAP
+                          }
+                          transition={TACTILE_TRANSITION}
+                          type="button"
+                          disabled={isBusyGenerating}
+                          onClick={() => handleRegenerateMessage(msg, prevUserPrompt)}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-medium transition-colors cursor-pointer touch-manipulation disabled:opacity-45 disabled:cursor-not-allowed"
+                          style={{
+                            backgroundColor: 'var(--bg-elevated)',
+                            borderColor: 'var(--border-subtle)',
+                            color: 'var(--text-muted)',
+                          }}
+                          title="Regenerate this response"
+                        >
+                          <RefreshCw className="w-3.5 h-3.5" />
+                          Regenerate
+                        </motion.button>
+                      )}
+
+                      <motion.button
+                        variants={ACTION_BAR_ITEM_VARIANTS}
+                        whileHover={prefersReducedMotion ? undefined : { y: -1, scale: 1.02 }}
+                        whileTap={prefersReducedMotion ? undefined : TACTILE_TAP}
+                        transition={TACTILE_TRANSITION}
+                        type="button"
+                        onClick={() => void handleBranchThread(msg.id)}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-medium transition-colors cursor-pointer touch-manipulation"
+                        style={{
+                          backgroundColor: 'var(--bg-elevated)',
+                          borderColor: 'var(--border-subtle)',
+                          color: 'var(--text-muted)',
+                        }}
+                        title="Branch a new thread from this point"
+                      >
+                        <GitBranch className="w-3.5 h-3.5" />
+                        Branch
+                      </motion.button>
+
+                      <motion.button
+                        variants={ACTION_BAR_ITEM_VARIANTS}
+                        whileHover={prefersReducedMotion ? undefined : { y: -1, scale: 1.02 }}
+                        whileTap={prefersReducedMotion ? undefined : TACTILE_TAP}
+                        transition={TACTILE_TRANSITION}
+                        type="button"
+                        onClick={() =>
+                          handleOpenStudyPack(
+                            prevUserPrompt || activeThread?.title || '',
+                            msg.content,
+                          )
+                        }
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-medium transition-colors cursor-pointer touch-manipulation"
+                        style={{
+                          backgroundColor: 'var(--bg-elevated)',
+                          borderColor: 'var(--border-subtle)',
+                          color: 'var(--text-muted)',
+                        }}
+                        title="Turn this response into a Study Pack"
+                      >
+                        <BookOpen className="w-3.5 h-3.5" />
+                        Study Pack
+                      </motion.button>
+
+                      {msg.mode !== 'debate' && (
+                        <>
+                          <motion.button
+                            variants={ACTION_BAR_ITEM_VARIANTS}
+                            whileHover={prefersReducedMotion ? undefined : { y: -1, scale: 1.02 }}
+                            whileTap={prefersReducedMotion ? undefined : TACTILE_TAP}
+                            transition={TACTILE_TRANSITION}
+                            type="button"
+                            onClick={() =>
+                              handleRateNormalMessage(
+                                msg,
+                                prevUserPrompt || activeThread?.title || '',
+                                'sharp',
+                              )
+                            }
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-medium transition-colors cursor-pointer touch-manipulation"
+                            style={{
+                              backgroundColor:
+                                feedbackByMsgId[msg.id] === 'sharp'
+                                  ? 'var(--accent-soft)'
+                                  : 'var(--bg-elevated)',
+                              borderColor:
+                                feedbackByMsgId[msg.id] === 'sharp'
+                                  ? 'var(--accent-border)'
+                                  : 'var(--border-subtle)',
+                              color:
+                                feedbackByMsgId[msg.id] === 'sharp'
+                                  ? 'var(--accent-primary)'
+                                  : 'var(--text-muted)',
+                            }}
+                            title="Sharp / Savage — reinforce this edge in future replies"
+                            aria-pressed={feedbackByMsgId[msg.id] === 'sharp'}
+                          >
+                            <Flame className="w-3.5 h-3.5" />
+                            Sharp
+                          </motion.button>
+
+                          <motion.button
+                            variants={ACTION_BAR_ITEM_VARIANTS}
+                            whileHover={prefersReducedMotion ? undefined : { y: -1, scale: 1.02 }}
+                            whileTap={prefersReducedMotion ? undefined : TACTILE_TAP}
+                            transition={TACTILE_TRANSITION}
+                            type="button"
+                            onClick={() =>
+                              handleRateNormalMessage(
+                                msg,
+                                prevUserPrompt || activeThread?.title || '',
+                                'missed',
+                              )
+                            }
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-medium transition-colors cursor-pointer touch-manipulation"
+                            style={{
+                              backgroundColor:
+                                feedbackByMsgId[msg.id] === 'missed'
+                                  ? 'rgba(244, 63, 94, 0.12)'
+                                  : 'var(--bg-elevated)',
+                              borderColor:
+                                feedbackByMsgId[msg.id] === 'missed'
+                                  ? 'rgba(244, 63, 94, 0.35)'
+                                  : 'var(--border-subtle)',
+                              color:
+                                feedbackByMsgId[msg.id] === 'missed'
+                                  ? '#fb7185'
+                                  : 'var(--text-muted)',
+                            }}
+                            title="Missed the mark — tell Ultron how to improve"
+                            aria-pressed={feedbackByMsgId[msg.id] === 'missed'}
+                          >
+                            <ThumbsDown className="w-3.5 h-3.5" />
+                            Missed
+                          </motion.button>
+
+                          <motion.button
+                            variants={ACTION_BAR_ITEM_VARIANTS}
+                            whileHover={prefersReducedMotion ? undefined : { y: -1, scale: 1.02 }}
+                            whileTap={prefersReducedMotion ? undefined : TACTILE_TAP}
+                            transition={TACTILE_TRANSITION}
+                            type="button"
+                            onClick={() => {
+                              setTrainingMsgId((curr) => (curr === msg.id ? null : msg.id));
+                              setTrainingNote('');
+                            }}
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-medium transition-colors cursor-pointer touch-manipulation"
+                            style={{
+                              backgroundColor:
+                                trainingMsgId === msg.id
+                                  ? 'var(--accent-soft)'
+                                  : 'var(--bg-elevated)',
+                              borderColor:
+                                trainingMsgId === msg.id
+                                  ? 'var(--accent-border)'
+                                  : 'var(--border-subtle)',
+                              color:
+                                trainingMsgId === msg.id
+                                  ? 'var(--accent-primary)'
+                                  : 'var(--text-muted)',
+                            }}
+                            title="Train Ultron's voice & psychology from this reply"
+                            aria-expanded={trainingMsgId === msg.id}
+                          >
+                            <Sparkles className="w-3.5 h-3.5" />
+                            Train
+                          </motion.button>
+                        </>
+                      )}
+
+                      {msg.pdfRequested && (
+                        <motion.button
+                          variants={ACTION_BAR_ITEM_VARIANTS}
+                          whileHover={prefersReducedMotion ? undefined : { y: -1, scale: 1.02 }}
+                          whileTap={prefersReducedMotion ? undefined : TACTILE_TAP}
+                          transition={TACTILE_TRANSITION}
+                          type="button"
+                          onClick={() =>
+                            downloadMessageAsPdf(
+                              activeThread?.title || 'Ultron AI Response',
+                              msg.content,
+                            )
+                          }
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-medium transition-colors cursor-pointer touch-manipulation"
+                          style={{
+                            backgroundColor: 'var(--accent-soft)',
+                            borderColor: 'var(--accent-border)',
+                            color: 'var(--accent-primary)',
+                          }}
+                        >
+                          <FileDown className="w-3.5 h-3.5" />
+                          Download PDF
+                        </motion.button>
+                      )}
+                    </motion.div>
+                  )}
+
+                  {/* Inline Trained Confirmation Toast */}
+                  <AnimatePresence initial={false}>
+                    {trainedToastByMsgId[msg.id] && (
+                      <motion.div
+                        key={`trained-toast-${msg.id}`}
+                        initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: 4 }}
+                        animate={{ opacity: 1, y: 0 }}
+                        exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: -4 }}
+                        transition={{ duration: 0.16, ease: EASE_OUT_EXPO }}
+                        className="mt-2 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[11px] font-medium"
+                        style={{
+                          backgroundColor: 'var(--accent-soft)',
+                          borderColor: 'var(--accent-border)',
+                          color: 'var(--accent-primary)',
+                        }}
+                      >
+                        <Check className="w-3 h-3 shrink-0" />
+                        <span>{trainedToastByMsgId[msg.id]}</span>
+                      </motion.div>
+                    )}
+                  </AnimatePresence>
+
+                  {/* Sleek Inline Voice & Psychology Coach Tray */}
+                  <AnimatePresence initial={false}>
+                    {trainingMsgId === msg.id && msg.mode !== 'debate' && (
+                      <motion.div
+                        key={`train-tray-${msg.id}`}
+                        initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: -6 }}
+                        animate={{ opacity: 1, y: 0 }}
+                        exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: -6 }}
+                        transition={{ duration: 0.18, ease: EASE_OUT_EXPO }}
+                        className="mt-2.5 p-3 rounded-2xl border space-y-2.5"
+                        style={{
+                          backgroundColor: 'var(--bg-elevated)',
+                          borderColor: 'var(--border-subtle)',
+                        }}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-1.5 text-xs font-semibold" style={{ color: 'var(--text-primary)' }}>
+                            <Sparkles className="w-3.5 h-3.5" style={{ color: 'var(--accent-primary)' }} />
+                            <span>Train how Ultron talks to you</span>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setTrainingMsgId(null);
+                                setSettingsInitialTab('intelligence');
+                                setSettingsOpen(true);
+                              }}
+                              className="text-[11px] font-medium underline-offset-2 hover:underline cursor-pointer"
+                              style={{ color: 'var(--accent-primary)' }}
+                            >
+                              Voice Trainer
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setTrainingMsgId(null)}
+                              aria-label="Close trainer"
+                              className="p-0.5 rounded hover:bg-white/10 cursor-pointer"
+                              style={{ color: 'var(--text-muted)' }}
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap gap-1.5">
+                          {STYLE_COACH_CHIPS.map((chip) => (
+                            <button
+                              key={chip.id}
+                              type="button"
+                              onClick={() =>
+                                handleApplyCoachChip(
+                                  msg,
+                                  prevUserPrompt || activeThread?.title || '',
+                                  chip.id,
+                                  Boolean(prevUserPrompt && !isBusyGenerating),
+                                )
+                              }
+                              className="px-2.5 py-1 rounded-full border text-[11px] font-medium transition-colors hover:bg-white/10 cursor-pointer touch-manipulation"
+                              style={{
+                                backgroundColor: 'var(--bg-input)',
+                                borderColor: 'var(--border-subtle)',
+                                color: 'var(--text-secondary)',
+                              }}
+                              title={`${chip.rule} (applies immediately)`}
+                            >
+                              {chip.label}
+                            </button>
+                          ))}
+                        </div>
+
+                        <form
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            void handleSubmitCustomTraining(
+                              msg,
+                              prevUserPrompt || activeThread?.title || '',
+                              false,
+                            );
+                          }}
+                          className="flex flex-wrap sm:flex-nowrap items-center gap-1.5"
+                        >
+                          <input
+                            type="text"
+                            value={trainingNote}
+                            onChange={(e) => setTrainingNote(e.target.value)}
+                            placeholder="e.g., Talk like a chill smart friend, hook me faster, fewer bullets…"
+                            maxLength={400}
+                            className="flex-1 min-w-[180px] px-3 py-1.5 rounded-xl border text-xs focus:outline-none"
+                            style={{
+                              backgroundColor: 'var(--bg-input)',
+                              borderColor: 'var(--border-subtle)',
+                              color: 'var(--text-primary)',
+                            }}
+                          />
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="submit"
+                              disabled={!trainingNote.trim() || isSubmittingTraining}
+                              className="px-2.5 py-1.5 rounded-xl border text-xs font-medium transition-colors hover:bg-white/10 disabled:opacity-45 cursor-pointer inline-flex items-center gap-1"
+                              style={{
+                                backgroundColor: 'var(--bg-input)',
+                                borderColor: 'var(--border-subtle)',
+                                color: 'var(--text-primary)',
+                              }}
+                            >
+                              {isSubmittingTraining ? (
+                                <Loader2 className="w-3 h-3 animate-spin" />
+                              ) : null}
+                              Save rule
+                            </button>
+                            {prevUserPrompt && !isBusyGenerating && (
+                              <button
+                                type="button"
+                                disabled={!trainingNote.trim() || isSubmittingTraining}
+                                onClick={() =>
+                                  void handleSubmitCustomTraining(
+                                    msg,
+                                    prevUserPrompt,
+                                    true,
+                                  )
+                                }
+                                className="px-2.5 py-1.5 rounded-xl text-xs font-semibold transition-opacity disabled:opacity-45 cursor-pointer"
+                                style={{
+                                  backgroundColor: 'var(--cta-bg)',
+                                  color: 'var(--cta-text)',
+                                }}
+                              >
+                                Save & Retry
+                              </button>
+                            )}
+                          </div>
+                        </form>
+                      </motion.div>
+                    )}
+                  </AnimatePresence>
+                </>
+              )}
+
+              {/* Memories Applied Indicator (FEAT-06) */}
+              {appliedMemories.length > 0 && (
+                <div className="mt-2.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setExpandedMemoryMsgId((prev) =>
+                        prev === msg.id ? null : msg.id,
+                      )
+                    }
+                    className="inline-flex items-center gap-1.5 text-[11px] font-medium px-2 py-0.5 rounded-md border transition-colors cursor-pointer touch-manipulation"
+                    style={{
+                      backgroundColor: 'var(--bg-elevated)',
+                      borderColor: 'var(--border-subtle)',
+                      color: 'var(--text-muted)',
+                    }}
+                  >
+                    <Brain className="w-3 h-3" style={{ color: 'var(--accent-primary)' }} />
+                    <span>Memories applied ({appliedMemories.length})</span>
+                    {expandedMemoryMsgId === msg.id ? (
+                      <ChevronDown className="w-3 h-3" />
+                    ) : (
+                      <ChevronRight className="w-3 h-3" />
+                    )}
+                  </button>
+                  <AnimatePresence initial={false}>
+                    {expandedMemoryMsgId === msg.id && (
+                      <motion.div
+                        initial={{ opacity: 0, height: 0 }}
+                        animate={{ opacity: 1, height: 'auto' }}
+                        exit={{ opacity: 0, height: 0 }}
+                        transition={{ duration: 0.18, ease: EASE_OUT_EXPO }}
+                        className="overflow-hidden"
+                      >
+                        <div
+                          className="mt-1.5 p-2.5 rounded-xl border text-[11.5px] space-y-1.5"
+                          style={{
+                            backgroundColor: 'var(--bg-surface)',
+                            borderColor: 'var(--border-subtle)',
+                            color: 'var(--text-secondary)',
+                          }}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-semibold text-[11px]" style={{ color: 'var(--text-primary)' }}>
+                              Personal context injected for this reply
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => handleOpenSettingsTab('intelligence')}
+                              className="text-[11px] underline cursor-pointer"
+                              style={{ color: 'var(--accent-primary)' }}
+                            >
+                              Manage Memories
+                            </button>
+                          </div>
+                          <ul className="space-y-1">
+                            {appliedMemories.map((mem, mIdx) => (
+                              <li key={`${mem}-${mIdx}`} className="flex items-start gap-1.5">
+                                <span style={{ color: 'var(--accent-primary)' }}>•</span>
+                                <span>{stripMemoryPin(mem)}</span>
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      </motion.div>
+                    )}
+                  </AnimatePresence>
+                </div>
+              )}
+            </div>
+          )}
+        </motion.div>
+      );
+    });
+  }, [
+    displayedMessages,
+    activeMessages,
+    speakingMessageId,
+    speakingMemberId,
+    speakingTurnId,
+    usedMemoriesByMsgId,
+    activeSearchTokens,
+    matchingActiveMessageIdSet,
+    focusedMessageId,
+    copiedMsgId,
+    feedbackByMsgId,
+    trainingMsgId,
+    trainingNote,
+    isSubmittingTraining,
+    trainedToastByMsgId,
+    recentlyCompletedMsgId,
+    prefersReducedMotion,
+    autoFixedMetaByMsgId,
+    expandedMemoryMsgId,
+    isBusyGenerating,
+    activeThread?.title,
+    renderHighlightedMessageContent,
+    handleUndoAutoFixedMessage,
+    handleEditSentPrompt,
+    handleAssistantMouseUp,
+    handleSpeakSingleStep,
+    handleStopSpeaking,
+    executePrompt,
+    handleCopyMessage,
+    speakMessage,
+    handleBranchThread,
+    handleOpenStudyPack,
+    handleRegenerateMessage,
+    handleRateNormalMessage,
+    handleApplyCoachChip,
+    handleSubmitCustomTraining,
+    handleOpenSettingsTab,
+  ]);
 
   // --- READ-ONLY PUBLIC SHARE VIEW (?share=<threadId>) ---
   if (shareLoading) {
@@ -3518,788 +4648,7 @@ export default function App() {
                 </div>
               )}
 
-              {displayedMessages.map((msg) => {
-                const origIndex = activeMessages.findIndex((m) => m.id === msg.id);
-                const isMsgSpeaking = speakingMessageId === msg.id;
-                const activeSpeakerForMsg = isMsgSpeaking ? speakingMemberId : null;
-                const isDebateReply = msg.sender === 'assistant' && msg.mode === 'debate';
-                const appliedMemories = msg.usedMemories || usedMemoriesByMsgId[msg.id] || [];
-                const prevUserPrompt =
-                  origIndex > 0 && activeMessages[origIndex - 1]?.sender === 'user'
-                    ? activeMessages[origIndex - 1].content
-                    : '';
-                const isSearchMatch =
-                  activeSearchTokens.length > 0 && matchingActiveMessageIdSet.has(msg.id);
-                const isFocusedMatch = focusedMessageId === msg.id;
-
-                return (
-                  <motion.div
-                    key={msg.id}
-                    ref={(el) => {
-                      messageElRefs.current[msg.id] = el;
-                    }}
-                    initial={
-                      recentlyCompletedMsgId === msg.id || prefersReducedMotion
-                        ? false
-                        : {
-                            opacity: 0,
-                            y: msg.sender === 'user' ? 14 : 12,
-                            scale: 0.975,
-                          }
-                    }
-                    animate={{ opacity: 1, y: 0, scale: 1 }}
-                    transition={
-                      prefersReducedMotion
-                        ? { duration: 0.01 }
-                        : msg.sender === 'user'
-                          ? { duration: 0.28, ease: EASE_SPRING_BADGE }
-                          : MESSAGE_ENTRANCE_SPRING
-                    }
-                    className={`${msg.sender === 'user' ? 'flex justify-end' : 'flex justify-start'} rounded-2xl`}
-                    style={{
-                      willChange: 'transform, opacity',
-                      overflowAnchor: 'none',
-                      ...(isFocusedMatch
-                        ? {
-                            boxShadow: '0 0 0 2px var(--accent-primary)',
-                            padding: '6px',
-                          }
-                        : {}),
-                    }}
-                  >
-                    {msg.sender === 'user' ? (
-                      <div className="group max-w-[82%] space-y-1.5 flex flex-col items-end">
-                        {msg.attachmentsMeta && msg.attachmentsMeta.length > 0 && (
-                          <div
-                            className="flex flex-wrap justify-end gap-1.5 text-[11px]"
-                            style={{ color: 'var(--text-muted)' }}
-                          >
-                            {msg.attachmentsMeta.map((name, idx) => (
-                              <span key={`${name}-${idx}`}>
-                                Attached: {name}
-                                {idx < msg.attachmentsMeta!.length - 1 ? ' · ' : ''}
-                              </span>
-                            ))}
-                          </div>
-                        )}
-                        <div
-                          className="px-4 py-3 rounded-2xl rounded-tr-md border text-[15px] leading-relaxed whitespace-pre-wrap"
-                          style={{
-                            backgroundColor: 'var(--bg-elevated)',
-                            borderColor: isSearchMatch
-                              ? 'var(--accent-primary)'
-                              : 'var(--border-subtle)',
-                            color: 'var(--text-primary)',
-                          }}
-                        >
-                          {isSearchMatch
-                            ? renderHighlightedMessageContent(msg.content)
-                            : msg.content}
-                        </div>
-                        <div className="flex flex-wrap items-center justify-end gap-2 px-1">
-                          {autoFixedMetaByMsgId[msg.id] && !autoFixedMetaByMsgId[msg.id].undone && (
-                            <span
-                              className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border text-[11px]"
-                              style={{
-                                backgroundColor: 'var(--bg-elevated)',
-                                borderColor: 'var(--border-subtle)',
-                                color: 'var(--text-muted)',
-                              }}
-                              title={`Original: ${autoFixedMetaByMsgId[msg.id].original}`}
-                            >
-                              <Wand2
-                                className="w-3 h-3 shrink-0"
-                                style={{ color: 'var(--accent-primary)' }}
-                              />
-                              <span>Polished before sending</span>
-                              <span aria-hidden="true">•</span>
-                              <button
-                                type="button"
-                                onClick={() => handleUndoAutoFixedMessage(msg.id)}
-                                className="font-medium underline-offset-2 hover:underline cursor-pointer"
-                                style={{ color: 'var(--accent-primary)' }}
-                              >
-                                Undo
-                              </button>
-                            </span>
-                          )}
-                          <button
-                            type="button"
-                            onClick={() => handleEditSentPrompt(msg.content)}
-                            title="Edit and resend this prompt"
-                            aria-label="Edit prompt"
-                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium opacity-75 sm:opacity-45 sm:group-hover:opacity-100 focus-visible:opacity-100 transition-opacity hover:bg-white/10 cursor-pointer"
-                            style={{ color: 'var(--text-muted)' }}
-                          >
-                            <Pencil className="w-3 h-3" />
-                            <span>Edit</span>
-                          </button>
-                        </div>
-                      </div>
-                    ) : (
-                      <div
-                        className={`w-full min-w-0 ${isSearchMatch ? 'pl-3 border-l-2' : ''}`}
-                        style={isSearchMatch ? { borderColor: 'var(--accent-primary)' } : undefined}
-                        onMouseUp={() => handleAssistantMouseUp(msg.id)}
-                      >
-                        {isSearchMatch && (
-                          <div
-                            className="mb-1.5 inline-flex items-center gap-1 text-[10.5px] font-medium"
-                            style={{ color: 'var(--accent-primary)' }}
-                          >
-                            <Search className="w-3 h-3" />
-                            <span>Matching content</span>
-                          </div>
-                        )}
-                        {/* Dedicated Council Live Chat Window or Compact Fast Trace */}
-                        <ThinkingBar
-                          label={
-                            msg.thinkingLabel ||
-                            (isDebateReply ? 'Council Live Chat · 2 Rounds' : '⚡ Fast')
-                          }
-                          steps={msg.thinkingSteps}
-                          isDebateMode={isDebateReply}
-                          speakingMemberId={activeSpeakerForMsg}
-                          speakingTurnId={isMsgSpeaking ? speakingTurnId : null}
-                          onSpeakStep={(memberId, text, turnId) =>
-                            handleSpeakSingleStep(msg.id, memberId, text, turnId)
-                          }
-                          onStopSpeech={handleStopSpeaking}
-                          readingTime={isDebateReply ? null : estimateReadingTime(msg.content)}
-                        />
-
-                        {msg.mediaType && msg.mediaType !== 'none' && msg.mediaPayload && (
-                          <MediaViewer
-                            mediaType={msg.mediaType}
-                            mediaPayload={msg.mediaPayload}
-                            mediaBadge={msg.mediaBadge}
-                            enhancedPrompt={msg.enhancedPrompt}
-                            thinkingSteps={msg.thinkingSteps}
-                            onRegenerate={
-                              prevUserPrompt && !streamingMsg
-                                ? () => {
-                                    const targetOut =
-                                      msg.mediaType === 'canvas'
-                                        ? 'chat'
-                                        : msg.outputType === 'video'
-                                          ? 'video'
-                                          : 'image';
-                                    setOutputType(targetOut);
-                                    void executePrompt(prevUserPrompt, {
-                                      mode: msg.mediaType === 'canvas' ? msg.mode : 'normal',
-                                      outputType: targetOut,
-                                      preferSvgDiagram: msg.mediaType === 'svg',
-                                    });
-                                  }
-                                : undefined
-                            }
-                            onReusePrompt={
-                              prevUserPrompt
-                                ? () => {
-                                    const targetOut =
-                                      msg.mediaType === 'canvas'
-                                        ? 'chat'
-                                        : msg.outputType === 'video'
-                                          ? 'video'
-                                          : 'image';
-                                    setOutputType(targetOut);
-                                    if (targetOut === 'image' && msg.mediaType === 'svg') {
-                                      setImageStyle('diagram');
-                                      setPreferSvgDiagram(true);
-                                    }
-                                    setInput(prevUserPrompt);
-                                  }
-                                : undefined
-                            }
-                            onUseInChat={() => {
-                              const promptContext =
-                                msg.enhancedPrompt ||
-                                msg.thinkingSteps?.find((s) => s.role === 'Prompt Enhancer')
-                                  ?.summary ||
-                                prevUserPrompt ||
-                                msg.content;
-                              const label =
-                                msg.mediaType === 'canvas'
-                                  ? 'Interactive Live Canvas'
-                                  : msg.mediaType === 'video'
-                                    ? 'Studio Video'
-                                    : msg.mediaType === 'svg'
-                                      ? 'Studio SVG Diagram'
-                                      : 'Studio Image';
-                              setOutputType('chat');
-                              setAttachments((prev) => [
-                                ...prev.slice(-7),
-                                {
-                                  id: generateSafeId('att'),
-                                  name: `${label} (${msg.mediaBadge || 'Ultron Studio'})`,
-                                  type: 'file',
-                                  content: [
-                                    `Generated ${label} Reference`,
-                                    prevUserPrompt ? `Original Prompt: ${prevUserPrompt}` : '',
-                                    promptContext ? `Visual Description: ${promptContext}` : '',
-                                    msg.mediaPayload?.startsWith('/api/media/assets/')
-                                      ? `Asset URL: ${msg.mediaPayload}`
-                                      : '',
-                                  ]
-                                    .filter(Boolean)
-                                    .join('\n'),
-                                },
-                              ]);
-                              setInput(
-                                `Using the attached ${label.toLowerCase()}, help me refine or build upon this concept: `,
-                              );
-                            }}
-                          />
-                        )}
-
-                        {/* Structured Debate Verdict Card (FEAT-01) or Standard Response */}
-                        {isDebateReply ? (
-                          <div className="mt-4">
-                            <DebateVerdictCard
-                              message={msg}
-                              isStreaming={false}
-                              isCopied={copiedMsgId === msg.id}
-                              isSpeakingThis={isMsgSpeaking}
-                              activeSpeakingSpeakerId={activeSpeakerForMsg}
-                              onCopy={() => void handleCopyMessage(msg.id, msg.content)}
-                              onSpeakToggle={() =>
-                                isMsgSpeaking ? handleStopSpeaking() : speakMessage(msg, true)
-                              }
-                              onSpeakStep={(step) =>
-                                handleSpeakSingleStep(
-                                  msg.id,
-                                  step.id || inferMemberId(step.role),
-                                  step.summary,
-                                  step.turnId,
-                                )
-                              }
-                              onDownloadPdf={() =>
-                                downloadMessageAsPdf(
-                                  activeThread?.title || 'Ultron AI Verdict',
-                                  msg.content,
-                                )
-                              }
-                              onBranch={() => void handleBranchThread(msg.id)}
-                              onCreateStudyPack={() =>
-                                handleOpenStudyPack(
-                                  prevUserPrompt || activeThread?.title || '',
-                                  msg.content,
-                                )
-                              }
-                              animateFooter={recentlyCompletedMsgId === msg.id}
-                              reducedMotion={prefersReducedMotion}
-                            />
-                          </div>
-                        ) : (
-                          <>
-                            {msg.content && (
-                              <MarkdownRenderer
-                                content={msg.content}
-                                justFinished={recentlyCompletedMsgId === msg.id}
-                                reducedMotion={prefersReducedMotion}
-                                onSubmitClarification={(nextPrompt) =>
-                                  void executePrompt(nextPrompt, { outputType: 'chat' })
-                                }
-                                clarificationDisabled={Boolean(streamingMsg)}
-                              />
-                            )}
-                            <GroundedCitationsBar citations={msg.citations} />
-
-                            {/* Clean Minimal Action Strip: staggered post-stream reveal */}
-                            {msg.content && (
-                              <motion.div
-                                variants={ACTION_BAR_CONTAINER_VARIANTS}
-                                initial={
-                                  recentlyCompletedMsgId === msg.id && !prefersReducedMotion
-                                    ? 'hidden'
-                                    : false
-                                }
-                                animate="visible"
-                                className="mt-3 flex flex-wrap items-center gap-2"
-                              >
-                                <motion.button
-                                  variants={ACTION_BAR_ITEM_VARIANTS}
-                                  whileHover={prefersReducedMotion ? undefined : { y: -1, scale: 1.02 }}
-                                  whileTap={prefersReducedMotion ? undefined : TACTILE_TAP}
-                                  transition={TACTILE_TRANSITION}
-                                  type="button"
-                                  onClick={() => void handleCopyMessage(msg.id, msg.content)}
-                                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-medium transition-colors cursor-pointer"
-                                  style={{
-                                    backgroundColor: 'var(--bg-elevated)',
-                                    borderColor: 'var(--border-subtle)',
-                                    color: 'var(--text-muted)',
-                                    willChange: 'transform',
-                                  }}
-                                >
-                                  {copiedMsgId === msg.id ? (
-                                    <>
-                                      <Check className="w-3.5 h-3.5 text-emerald-400" />
-                                      Copied
-                                    </>
-                                  ) : (
-                                    <>
-                                      <Copy className="w-3.5 h-3.5" />
-                                      Copy
-                                    </>
-                                  )}
-                                </motion.button>
-
-                                <motion.button
-                                  variants={ACTION_BAR_ITEM_VARIANTS}
-                                  whileHover={prefersReducedMotion ? undefined : { y: -1, scale: 1.02 }}
-                                  whileTap={prefersReducedMotion ? undefined : TACTILE_TAP}
-                                  transition={TACTILE_TRANSITION}
-                                  type="button"
-                                  onClick={() =>
-                                    isMsgSpeaking
-                                      ? handleStopSpeaking()
-                                      : speakMessage(msg, false)
-                                  }
-                                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-medium transition-colors cursor-pointer"
-                                  style={{
-                                    backgroundColor: isMsgSpeaking
-                                      ? 'var(--accent-soft)'
-                                      : 'var(--bg-elevated)',
-                                    borderColor: isMsgSpeaking
-                                      ? 'var(--accent-border)'
-                                      : 'var(--border-subtle)',
-                                    color: isMsgSpeaking
-                                      ? 'var(--accent-primary)'
-                                      : 'var(--text-muted)',
-                                    willChange: 'transform',
-                                  }}
-                                >
-                                  {isMsgSpeaking ? (
-                                    <>
-                                      <VolumeX className="w-3.5 h-3.5" />
-                                      Stop
-                                    </>
-                                  ) : (
-                                    <>
-                                      <Volume2 className="w-3.5 h-3.5" />
-                                      Listen
-                                    </>
-                                  )}
-                                </motion.button>
-
-                                <motion.button
-                                  variants={ACTION_BAR_ITEM_VARIANTS}
-                                  whileHover={prefersReducedMotion ? undefined : { y: -1, scale: 1.02 }}
-                                  whileTap={prefersReducedMotion ? undefined : TACTILE_TAP}
-                                  transition={TACTILE_TRANSITION}
-                                  type="button"
-                                  onClick={() => void handleBranchThread(msg.id)}
-                                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-medium transition-colors cursor-pointer"
-                                  style={{
-                                    backgroundColor: 'var(--bg-elevated)',
-                                    borderColor: 'var(--border-subtle)',
-                                    color: 'var(--text-muted)',
-                                    willChange: 'transform',
-                                  }}
-                                  title="Branch a new thread from this point"
-                                >
-                                  <GitBranch className="w-3.5 h-3.5" />
-                                  Branch
-                                </motion.button>
-
-                                <motion.button
-                                  variants={ACTION_BAR_ITEM_VARIANTS}
-                                  whileHover={prefersReducedMotion ? undefined : { y: -1, scale: 1.02 }}
-                                  whileTap={prefersReducedMotion ? undefined : TACTILE_TAP}
-                                  transition={TACTILE_TRANSITION}
-                                  type="button"
-                                  onClick={() =>
-                                    handleOpenStudyPack(
-                                      prevUserPrompt || activeThread?.title || '',
-                                      msg.content,
-                                    )
-                                  }
-                                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-medium transition-colors cursor-pointer"
-                                  style={{
-                                    backgroundColor: 'var(--bg-elevated)',
-                                    borderColor: 'var(--border-subtle)',
-                                    color: 'var(--text-muted)',
-                                    willChange: 'transform',
-                                  }}
-                                  title="Turn this response into a Study Pack"
-                                >
-                                  <BookOpen className="w-3.5 h-3.5" />
-                                  Study Pack
-                                </motion.button>
-
-                                {msg.mode !== 'debate' && (
-                                  <>
-                                    <motion.button
-                                      variants={ACTION_BAR_ITEM_VARIANTS}
-                                      whileHover={prefersReducedMotion ? undefined : { y: -1, scale: 1.02 }}
-                                      whileTap={prefersReducedMotion ? undefined : TACTILE_TAP}
-                                      transition={TACTILE_TRANSITION}
-                                      type="button"
-                                      onClick={() =>
-                                        handleRateNormalMessage(
-                                          msg,
-                                          prevUserPrompt || activeThread?.title || '',
-                                          'sharp',
-                                        )
-                                      }
-                                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-medium transition-colors cursor-pointer"
-                                      style={{
-                                        backgroundColor:
-                                          feedbackByMsgId[msg.id] === 'sharp'
-                                            ? 'var(--accent-soft)'
-                                            : 'var(--bg-elevated)',
-                                        borderColor:
-                                          feedbackByMsgId[msg.id] === 'sharp'
-                                            ? 'var(--accent-border)'
-                                            : 'var(--border-subtle)',
-                                        color:
-                                          feedbackByMsgId[msg.id] === 'sharp'
-                                            ? 'var(--accent-primary)'
-                                            : 'var(--text-muted)',
-                                        willChange: 'transform',
-                                      }}
-                                      title="Sharp / Savage — reinforce this edge in future replies"
-                                      aria-pressed={feedbackByMsgId[msg.id] === 'sharp'}
-                                    >
-                                      <Flame className="w-3.5 h-3.5" />
-                                      Sharp
-                                    </motion.button>
-
-                                    <motion.button
-                                      variants={ACTION_BAR_ITEM_VARIANTS}
-                                      whileHover={prefersReducedMotion ? undefined : { y: -1, scale: 1.02 }}
-                                      whileTap={prefersReducedMotion ? undefined : TACTILE_TAP}
-                                      transition={TACTILE_TRANSITION}
-                                      type="button"
-                                      onClick={() =>
-                                        handleRateNormalMessage(
-                                          msg,
-                                          prevUserPrompt || activeThread?.title || '',
-                                          'missed',
-                                        )
-                                      }
-                                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-medium transition-colors cursor-pointer"
-                                      style={{
-                                        backgroundColor:
-                                          feedbackByMsgId[msg.id] === 'missed'
-                                            ? 'rgba(244, 63, 94, 0.12)'
-                                            : 'var(--bg-elevated)',
-                                        borderColor:
-                                          feedbackByMsgId[msg.id] === 'missed'
-                                            ? 'rgba(244, 63, 94, 0.35)'
-                                            : 'var(--border-subtle)',
-                                        color:
-                                          feedbackByMsgId[msg.id] === 'missed'
-                                            ? '#fb7185'
-                                            : 'var(--text-muted)',
-                                        willChange: 'transform',
-                                      }}
-                                      title="Missed the mark — tell Ultron how to improve"
-                                      aria-pressed={feedbackByMsgId[msg.id] === 'missed'}
-                                    >
-                                      <ThumbsDown className="w-3.5 h-3.5" />
-                                      Missed
-                                    </motion.button>
-
-                                    <motion.button
-                                      variants={ACTION_BAR_ITEM_VARIANTS}
-                                      whileHover={prefersReducedMotion ? undefined : { y: -1, scale: 1.02 }}
-                                      whileTap={prefersReducedMotion ? undefined : TACTILE_TAP}
-                                      transition={TACTILE_TRANSITION}
-                                      type="button"
-                                      onClick={() => {
-                                        setTrainingMsgId((curr) => (curr === msg.id ? null : msg.id));
-                                        setTrainingNote('');
-                                      }}
-                                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-medium transition-colors cursor-pointer"
-                                      style={{
-                                        backgroundColor:
-                                          trainingMsgId === msg.id
-                                            ? 'var(--accent-soft)'
-                                            : 'var(--bg-elevated)',
-                                        borderColor:
-                                          trainingMsgId === msg.id
-                                            ? 'var(--accent-border)'
-                                            : 'var(--border-subtle)',
-                                        color:
-                                          trainingMsgId === msg.id
-                                            ? 'var(--accent-primary)'
-                                            : 'var(--text-muted)',
-                                        willChange: 'transform',
-                                      }}
-                                      title="Train Ultron's voice & psychology from this reply"
-                                      aria-expanded={trainingMsgId === msg.id}
-                                    >
-                                      <Sparkles className="w-3.5 h-3.5" />
-                                      Train
-                                    </motion.button>
-                                  </>
-                                )}
-
-                                {msg.pdfRequested && (
-                                  <motion.button
-                                    variants={ACTION_BAR_ITEM_VARIANTS}
-                                    whileHover={prefersReducedMotion ? undefined : { y: -1, scale: 1.02 }}
-                                    whileTap={prefersReducedMotion ? undefined : TACTILE_TAP}
-                                    transition={TACTILE_TRANSITION}
-                                    type="button"
-                                    onClick={() =>
-                                      downloadMessageAsPdf(
-                                        activeThread?.title || 'Ultron AI Response',
-                                        msg.content,
-                                      )
-                                    }
-                                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-medium transition-colors cursor-pointer"
-                                    style={{
-                                      backgroundColor: 'var(--accent-soft)',
-                                      borderColor: 'var(--accent-border)',
-                                      color: 'var(--accent-primary)',
-                                      willChange: 'transform',
-                                    }}
-                                  >
-                                    <FileDown className="w-3.5 h-3.5" />
-                                    Download PDF
-                                  </motion.button>
-                                )}
-                              </motion.div>
-                            )}
-
-                            {/* Inline Trained Confirmation Toast */}
-                            <AnimatePresence initial={false}>
-                              {trainedToastByMsgId[msg.id] && (
-                                <motion.div
-                                  key={`trained-toast-${msg.id}`}
-                                  initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: 4 }}
-                                  animate={{ opacity: 1, y: 0 }}
-                                  exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: -4 }}
-                                  transition={{ duration: 0.16, ease: EASE_OUT_EXPO }}
-                                  className="mt-2 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[11px] font-medium"
-                                  style={{
-                                    backgroundColor: 'var(--accent-soft)',
-                                    borderColor: 'var(--accent-border)',
-                                    color: 'var(--accent-primary)',
-                                  }}
-                                >
-                                  <Check className="w-3 h-3 shrink-0" />
-                                  <span>{trainedToastByMsgId[msg.id]}</span>
-                                </motion.div>
-                              )}
-                            </AnimatePresence>
-
-                            {/* Sleek Inline Voice & Psychology Coach Tray */}
-                            <AnimatePresence initial={false}>
-                              {trainingMsgId === msg.id && msg.mode !== 'debate' && (
-                                <motion.div
-                                  key={`train-tray-${msg.id}`}
-                                  initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: -6 }}
-                                  animate={{ opacity: 1, y: 0 }}
-                                  exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: -6 }}
-                                  transition={{ duration: 0.18, ease: EASE_OUT_EXPO }}
-                                  className="mt-2.5 p-3 rounded-2xl border space-y-2.5"
-                                  style={{
-                                    backgroundColor: 'var(--bg-elevated)',
-                                    borderColor: 'var(--border-subtle)',
-                                  }}
-                                >
-                                  <div className="flex items-center justify-between gap-2">
-                                    <div className="flex items-center gap-1.5 text-xs font-semibold" style={{ color: 'var(--text-primary)' }}>
-                                      <Sparkles className="w-3.5 h-3.5" style={{ color: 'var(--accent-primary)' }} />
-                                      <span>Train how Ultron talks to you</span>
-                                    </div>
-                                    <div className="flex items-center gap-2">
-                                      <button
-                                        type="button"
-                                        onClick={() => {
-                                          setTrainingMsgId(null);
-                                          setSettingsInitialTab('intelligence');
-                                          setSettingsOpen(true);
-                                        }}
-                                        className="text-[11px] font-medium underline-offset-2 hover:underline cursor-pointer"
-                                        style={{ color: 'var(--accent-primary)' }}
-                                      >
-                                        Voice Trainer
-                                      </button>
-                                      <button
-                                        type="button"
-                                        onClick={() => setTrainingMsgId(null)}
-                                        aria-label="Close trainer"
-                                        className="p-0.5 rounded hover:bg-white/10 cursor-pointer"
-                                        style={{ color: 'var(--text-muted)' }}
-                                      >
-                                        <X className="w-3.5 h-3.5" />
-                                      </button>
-                                    </div>
-                                  </div>
-
-                                  <div className="flex flex-wrap gap-1.5">
-                                    {STYLE_COACH_CHIPS.map((chip) => (
-                                      <button
-                                        key={chip.id}
-                                        type="button"
-                                        onClick={() =>
-                                          handleApplyCoachChip(
-                                            msg,
-                                            prevUserPrompt || activeThread?.title || '',
-                                            chip.id,
-                                            Boolean(prevUserPrompt && !streamingMsg),
-                                          )
-                                        }
-                                        className="px-2.5 py-1 rounded-full border text-[11px] font-medium transition-colors hover:bg-white/10 cursor-pointer"
-                                        style={{
-                                          backgroundColor: 'var(--bg-input)',
-                                          borderColor: 'var(--border-subtle)',
-                                          color: 'var(--text-secondary)',
-                                        }}
-                                        title={`${chip.rule} (applies immediately)`}
-                                      >
-                                        {chip.label}
-                                      </button>
-                                    ))}
-                                  </div>
-
-                                  <form
-                                    onSubmit={(e) => {
-                                      e.preventDefault();
-                                      void handleSubmitCustomTraining(
-                                        msg,
-                                        prevUserPrompt || activeThread?.title || '',
-                                        false,
-                                      );
-                                    }}
-                                    className="flex flex-wrap sm:flex-nowrap items-center gap-1.5"
-                                  >
-                                    <input
-                                      type="text"
-                                      value={trainingNote}
-                                      onChange={(e) => setTrainingNote(e.target.value)}
-                                      placeholder="e.g., Talk like a chill smart friend, hook me faster, fewer bullets…"
-                                      maxLength={400}
-                                      className="flex-1 min-w-[180px] px-3 py-1.5 rounded-xl border text-xs focus:outline-none"
-                                      style={{
-                                        backgroundColor: 'var(--bg-input)',
-                                        borderColor: 'var(--border-subtle)',
-                                        color: 'var(--text-primary)',
-                                      }}
-                                    />
-                                    <div className="flex items-center gap-1.5 shrink-0">
-                                      <button
-                                        type="submit"
-                                        disabled={!trainingNote.trim() || isSubmittingTraining}
-                                        className="px-2.5 py-1.5 rounded-xl border text-xs font-medium transition-colors hover:bg-white/10 disabled:opacity-45 cursor-pointer inline-flex items-center gap-1"
-                                        style={{
-                                          backgroundColor: 'var(--bg-input)',
-                                          borderColor: 'var(--border-subtle)',
-                                          color: 'var(--text-primary)',
-                                        }}
-                                      >
-                                        {isSubmittingTraining ? (
-                                          <Loader2 className="w-3 h-3 animate-spin" />
-                                        ) : null}
-                                        Save rule
-                                      </button>
-                                      {prevUserPrompt && !streamingMsg && (
-                                        <button
-                                          type="button"
-                                          disabled={!trainingNote.trim() || isSubmittingTraining}
-                                          onClick={() =>
-                                            void handleSubmitCustomTraining(
-                                              msg,
-                                              prevUserPrompt,
-                                              true,
-                                            )
-                                          }
-                                          className="px-2.5 py-1.5 rounded-xl text-xs font-semibold transition-opacity disabled:opacity-45 cursor-pointer"
-                                          style={{
-                                            backgroundColor: 'var(--cta-bg)',
-                                            color: 'var(--cta-text)',
-                                          }}
-                                        >
-                                          Save & Retry
-                                        </button>
-                                      )}
-                                    </div>
-                                  </form>
-                                </motion.div>
-                              )}
-                            </AnimatePresence>
-                          </>
-                        )}
-
-                        {/* Memories Applied Indicator (FEAT-06) */}
-                        {appliedMemories.length > 0 && (
-                          <div className="mt-2.5">
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setExpandedMemoryMsgId((prev) =>
-                                  prev === msg.id ? null : msg.id,
-                                )
-                              }
-                              className="inline-flex items-center gap-1.5 text-[11px] font-medium px-2 py-0.5 rounded-md border transition-colors cursor-pointer"
-                              style={{
-                                backgroundColor: 'var(--bg-elevated)',
-                                borderColor: 'var(--border-subtle)',
-                                color: 'var(--text-muted)',
-                              }}
-                            >
-                              <Brain className="w-3 h-3" style={{ color: 'var(--accent-primary)' }} />
-                              <span>Memories applied ({appliedMemories.length})</span>
-                              {expandedMemoryMsgId === msg.id ? (
-                                <ChevronDown className="w-3 h-3" />
-                              ) : (
-                                <ChevronRight className="w-3 h-3" />
-                              )}
-                            </button>
-                            <AnimatePresence initial={false}>
-                              {expandedMemoryMsgId === msg.id && (
-                                <motion.div
-                                  initial={{ opacity: 0, height: 0 }}
-                                  animate={{ opacity: 1, height: 'auto' }}
-                                  exit={{ opacity: 0, height: 0 }}
-                                  transition={{ duration: 0.18, ease: EASE_OUT_EXPO }}
-                                  className="overflow-hidden"
-                                >
-                                  <div
-                                    className="mt-1.5 p-2.5 rounded-xl border text-[11.5px] space-y-1.5"
-                                    style={{
-                                      backgroundColor: 'var(--bg-surface)',
-                                      borderColor: 'var(--border-subtle)',
-                                      color: 'var(--text-secondary)',
-                                    }}
-                                  >
-                                    <div className="flex items-center justify-between gap-2">
-                                      <span className="font-semibold text-[11px]" style={{ color: 'var(--text-primary)' }}>
-                                        Personal context injected for this reply
-                                      </span>
-                                      <button
-                                        type="button"
-                                        onClick={() => handleOpenSettingsTab('intelligence')}
-                                        className="text-[11px] underline cursor-pointer"
-                                        style={{ color: 'var(--accent-primary)' }}
-                                      >
-                                        Manage Memories
-                                      </button>
-                                    </div>
-                                    <ul className="space-y-1">
-                                      {appliedMemories.map((mem, mIdx) => (
-                                        <li key={`${mem}-${mIdx}`} className="flex items-start gap-1.5">
-                                          <span style={{ color: 'var(--accent-primary)' }}>•</span>
-                                          <span>{stripMemoryPin(mem)}</span>
-                                        </li>
-                                      ))}
-                                    </ul>
-                                  </div>
-                                </motion.div>
-                              )}
-                            </AnimatePresence>
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </motion.div>
-                );
-              })}
+              {renderedCompletedMessages}
 
               {/* Active Streaming Assistant Reply — Crisp Spring Entrance + Layout-Stabilized Transition */}
               {streamingMsg && (
@@ -4740,7 +5089,6 @@ export default function App() {
                   backgroundColor: 'var(--bg-elevated)',
                   borderColor: streamingMsg ? 'var(--accent-border)' : 'var(--border-strong)',
                   color: 'var(--text-primary)',
-                  willChange: 'transform, opacity',
                 }}
               >
                 {streamingMsg && (
@@ -4794,7 +5142,6 @@ export default function App() {
               ? { duration: 0.14 }
               : { duration: 0.32, delay: 0.34, ease: EASE_OUT_EXPO }
           }
-          style={{ willChange: 'transform, opacity' }}
         >
           <CommandDock
             input={input}
@@ -4804,11 +5151,7 @@ export default function App() {
             outputType={outputType}
             onOutputTypeChange={setOutputType}
             preferSvgDiagram={preferSvgDiagram}
-            onTogglePreferSvgDiagram={(val) => {
-              setPreferSvgDiagram(val);
-              if (val) setImageStyle('diagram');
-              else if (imageStyle === 'diagram') setImageStyle('photorealistic');
-            }}
+            onTogglePreferSvgDiagram={handleTogglePreferSvgDiagram}
             imageStyle={imageStyle}
             onImageStyleChange={setImageStyle}
             imageAspectRatio={imageAspectRatio}
@@ -4822,26 +5165,20 @@ export default function App() {
             activeRoleName={activeRole.name}
             enabledSkillsCount={enabledSkills.length}
             attachments={attachments}
-            onAddAttachment={(item) => setAttachments((prev) => [...prev.slice(-7), item])}
-            onRemoveAttachment={(id) =>
-              setAttachments((prev) => prev.filter((a) => a.id !== id))
-            }
-            onOpenDrawer={(d) => setOpenDrawer(d)}
-            onOpenStudyPack={() => handleOpenStudyPack()}
-            isGenerating={Boolean(streamingMsg)}
+            onAddAttachment={handleAddDockAttachment}
+            onRemoveAttachment={handleRemoveDockAttachment}
+            onOpenDrawer={handleOpenDockDrawer}
+            onOpenStudyPack={handleOpenDockStudyPack}
+            isGenerating={isBusyGenerating}
             onSend={handleComposerSend}
             onStop={handleStop}
             autoVoiceMode={settings.autoVoiceMode}
-            onChangeAutoVoiceMode={(next: AutoVoiceMode) =>
-              handleUpdateSettings({ ...settings, autoVoiceMode: next })
-            }
+            onChangeAutoVoiceMode={handleChangeDockAutoVoiceMode}
             preferredTone={settings.preferredTone}
-            onChangePreferredTone={(nextTone: string) =>
-              handleUpdateSettings({ ...settings, preferredTone: nextTone })
-            }
+            onChangePreferredTone={handleChangeDockPreferredTone}
             isSpeaking={Boolean(speakingMessageId)}
             onStopSpeaking={handleStopSpeaking}
-            onOpenLiveVoiceOrb={() => setLiveOrbOpen(true)}
+            onOpenLiveVoiceOrb={handleOpenLiveVoiceOrb}
             isKeyboardOpen={isKeyboardOpen}
             hasActiveChat={!showWelcome}
             onComposerFocusChange={setComposerFocused}
@@ -4854,6 +5191,9 @@ export default function App() {
             onToggleAutoFixOnSend={handleToggleAutoFixOnSend}
             focusComposerSeq={focusComposerSeq}
             isAutoFixingBeforeSend={isAutoFixingBeforeSend}
+            emphasizeChips={debateEmphasizeChips}
+            onSelectEmphasizeChip={handleSelectDebateEmphasizeChip}
+            onDismissEmphasizeChips={handleDismissDebateEmphasizeChips}
           />
         </motion.div>
       </main>
@@ -4971,7 +5311,7 @@ export default function App() {
           void executePrompt(spokenText, { fromVoiceOrb: true, outputType: 'chat' });
         }}
         onStopSpeaking={handleStopSpeaking}
-        isGenerating={Boolean(streamingMsg)}
+        isGenerating={isBusyGenerating}
         isSpeaking={Boolean(speakingMessageId)}
         latestReplyPreview={
           streamingMsg?.content ||

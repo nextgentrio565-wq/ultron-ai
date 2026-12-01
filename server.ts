@@ -18,7 +18,9 @@ import {
   ImageStylePreset,
   MediaStudioError,
   PersonalIntelligenceContext,
+  PolishPromptMode,
   polishUserPrompt,
+  reflectAndEvolveMemory,
   runNormalMode,
   runStrongDebateMode,
   sanitizeFriendlyError,
@@ -51,9 +53,67 @@ const ALLOWED_AUDIO_MIMES = new Set([
   'audio/mpeg',
 ]);
 
+const SSE_KEEPALIVE_INTERVAL_MS = 15_000;
+const RATE_BUCKET_CLEANUP_INTERVAL_MS = 5 * 60_000;
+const RATE_WINDOW_MS = 60_000;
+
+function attachSseKeepalive(
+  res: express.Response,
+  intervalMs = SSE_KEEPALIVE_INTERVAL_MS,
+): () => void {
+  let cleared = false;
+  const timer = setInterval(() => {
+    if (cleared || res.writableEnded || res.destroyed) {
+      cleanup();
+      return;
+    }
+    try {
+      res.write(': keepalive\n\n');
+    } catch {
+      cleanup();
+    }
+  }, intervalMs);
+
+  const cleanup = () => {
+    if (cleared) return;
+    cleared = true;
+    clearInterval(timer);
+  };
+
+  res.on('close', cleanup);
+  res.on('finish', cleanup);
+  return cleanup;
+}
+
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '8mb' }));
+
+  const polishRateBuckets = new Map<string, number[]>();
+  const trainRateBuckets = new Map<string, number[]>();
+  const ttsRateBuckets = new Map<string, number[]>();
+  const evolveRateBuckets = new Map<string, number[]>();
+
+  // Periodically prune stale caller keys every 5 minutes to prevent unbounded memory growth
+  const rateCleanupTimer = setInterval(() => {
+    const cutoff = Date.now() - RATE_WINDOW_MS;
+    for (const bucketMap of [
+      polishRateBuckets,
+      trainRateBuckets,
+      ttsRateBuckets,
+      evolveRateBuckets,
+    ]) {
+      for (const [key, timestamps] of bucketMap.entries()) {
+        const fresh = timestamps.filter((ts) => ts > cutoff);
+        if (fresh.length === 0) {
+          bucketMap.delete(key);
+        } else if (fresh.length !== timestamps.length) {
+          bucketMap.set(key, fresh);
+        }
+      }
+    }
+  }, RATE_BUCKET_CLEANUP_INTERVAL_MS);
+  rateCleanupTimer.unref?.();
 
   app.get('/api/health', (_req, res) => {
     res.json({
@@ -158,9 +218,11 @@ async function startServer() {
     res.setHeader('Cache-Control', 'no-cache, no-transform');
     res.setHeader('Connection', 'keep-alive');
     res.flushHeaders?.();
+    const stopKeepalive = attachSseKeepalive(res);
 
     const clientAbortController = new AbortController();
     res.on('close', () => {
+      stopKeepalive();
       if (!res.writableEnded) {
         clientAbortController.abort();
       }
@@ -201,6 +263,7 @@ async function startServer() {
         });
       }
     } finally {
+      stopKeepalive();
       if (!res.writableEnded) {
         res.end();
       }
@@ -230,11 +293,15 @@ async function startServer() {
     }
   });
 
-  // Fast Smart Prompt Editor & Auto-Fix Endpoint (Gemini 3.1 Flash Lite -> Gemini 4 Hydrogen -> Groq fallback)
-  const polishRateBuckets = new Map<string, number[]>();
+  // Fast Smart Prompt Editor, Auto-Fix & Strong Debate Prompt Emphasizer Endpoint
   app.post('/api/polish-prompt', async (req, res) => {
     const rawPrompt = typeof req.body?.prompt === 'string' ? req.body.prompt.trim() : '';
-    const mode = req.body?.mode === 'autofix' ? 'autofix' : 'polish';
+    const mode: PolishPromptMode =
+      req.body?.mode === 'autofix'
+        ? 'autofix'
+        : req.body?.mode === 'emphasize'
+          ? 'emphasize'
+          : 'polish';
 
     if (!rawPrompt || rawPrompt.length > 8000) {
       res.status(400).json({ error: 'Prompt must be between 1 and 8,000 characters.' });
@@ -272,7 +339,6 @@ async function startServer() {
   });
 
   // Interactive Response Style Trainer Endpoint (distills user coaching or ideal examples into permanent rules)
-  const trainRateBuckets = new Map<string, number[]>();
   app.post('/api/train-style', async (req, res) => {
     const feedback = typeof req.body?.feedback === 'string' ? req.body.feedback.trim() : '';
     const idealExample =
@@ -323,6 +389,80 @@ async function startServer() {
     }
   });
 
+  // Non-blocking Autonomous Self-Learning & Memory Consolidation Endpoint (gemini-3.1-flash-lite)
+  app.post('/api/evolve-memory', async (req, res) => {
+    const recentTurns = Array.isArray(req.body?.recentTurns)
+      ? req.body.recentTurns
+          .filter(
+            (t: unknown): t is { sender: 'user' | 'assistant'; content: string } =>
+              Boolean(t) &&
+              typeof t === 'object' &&
+              ((t as { sender?: unknown }).sender === 'user' ||
+                (t as { sender?: unknown }).sender === 'assistant') &&
+              typeof (t as { content?: unknown }).content === 'string',
+          )
+          .slice(-10)
+          .map((t: { sender: 'user' | 'assistant'; content: string }) => ({
+            sender: t.sender,
+            content: t.content.slice(0, 1600),
+          }))
+      : [];
+
+    const existingMemories = Array.isArray(req.body?.existingMemories)
+      ? req.body.existingMemories
+          .filter((m: unknown): m is string => typeof m === 'string')
+          .slice(0, 50)
+          .map((m: string) => m.slice(0, 1400))
+      : [];
+
+    const mode: 'normal' | 'fast' | 'debate' =
+      req.body?.mode === 'debate' ? 'debate' : req.body?.mode === 'fast' ? 'fast' : 'normal';
+    const verdictExcerpt =
+      typeof req.body?.verdictExcerpt === 'string'
+        ? req.body.verdictExcerpt.trim().slice(0, 1500)
+        : undefined;
+
+    if (recentTurns.length === 0 && !verdictExcerpt && existingMemories.length <= 30) {
+      res.json({
+        newMemories: [],
+        didConsolidate: false,
+        modelUsed: 'skipped',
+      });
+      return;
+    }
+
+    const caller = resolveCallerIdentity(req);
+    const now = Date.now();
+    const recent = (evolveRateBuckets.get(caller.key) || []).filter((ts) => ts > now - RATE_WINDOW_MS);
+    if (recent.length >= 20) {
+      res.status(429).json({ error: 'Memory evolution rate limit reached briefly.' });
+      return;
+    }
+    recent.push(now);
+    evolveRateBuckets.set(caller.key, recent);
+
+    const abortController = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        abortController.abort();
+      }
+    });
+
+    try {
+      const result = await reflectAndEvolveMemory({
+        recentTurns,
+        existingMemories,
+        mode,
+        verdictExcerpt,
+        signal: abortController.signal,
+      });
+      res.json(result);
+    } catch (err) {
+      if (abortController.signal.aborted) return;
+      res.status(503).json({ error: sanitizeFriendlyError(err) });
+    }
+  });
+
   // Dedicated generous per-caller sliding-window rate limit for neural TTS chunks (60/min)
   const ALLOWED_SPEAKER_IDS = new Set<CouncilMemberId>([
     'fast',
@@ -331,7 +471,6 @@ async function startServer() {
     'verifier',
     'judge',
   ]);
-  const ttsRateBuckets = new Map<string, number[]>();
 
   // Human-like Neural Text-to-Speech Endpoint (Gemini 3.8 TTS -> 24kHz WAV)
   app.post('/api/tts', async (req, res) => {
@@ -511,6 +650,7 @@ async function startServer() {
       res.setHeader('Cache-Control', 'no-cache, no-transform');
       res.setHeader('Connection', 'keep-alive');
       res.flushHeaders?.();
+      const stopKeepalive = attachSseKeepalive(res);
 
       const sendEvent = (event: string, data: unknown) => {
         if (!res.writableEnded) {
@@ -542,6 +682,7 @@ async function startServer() {
           });
         }
       } finally {
+        stopKeepalive();
         if (!res.writableEnded) res.end();
       }
       return;
@@ -626,6 +767,7 @@ async function startServer() {
       res.setHeader('Cache-Control', 'no-cache, no-transform');
       res.setHeader('Connection', 'keep-alive');
       res.flushHeaders?.();
+      const stopKeepalive = attachSseKeepalive(res);
 
       const sendEvent = (event: string, data: unknown) => {
         if (!res.writableEnded) {
@@ -657,6 +799,7 @@ async function startServer() {
           });
         }
       } finally {
+        stopKeepalive();
         if (!res.writableEnded) res.end();
       }
       return;

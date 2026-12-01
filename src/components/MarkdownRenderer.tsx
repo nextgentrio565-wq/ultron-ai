@@ -1,5 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { useReducedMotion } from 'motion/react';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
@@ -170,14 +171,23 @@ const FullWidthModal: React.FC<{
   );
 };
 
-const CodeBlock: React.FC<{ language: string; code: string }> = ({ language, code }) => {
+const CodeBlock: React.FC<{ language: string; code: string }> = React.memo(({ language, code }) => {
   const isStreaming = useContext(StreamingContext);
   const [copied, setCopied] = useState(false);
   const [showPreview, setShowPreview] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
   const [fullWidth, setFullWidth] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
   const normalizedLang = (language || 'text').toLowerCase();
   const canPreview = PREVIEWABLE_LANGS.has(normalizedLang);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   const lineCount = useMemo(() => (code ? code.split('\n').length : 0), [code]);
   const isCollapsible = lineCount > 12 && !isStreaming;
@@ -198,25 +208,31 @@ const CodeBlock: React.FC<{ language: string; code: string }> = ({ language, cod
     return map[normalizedLang] || normalizedLang;
   }, [normalizedLang]);
 
-  const handleCopy = async () => {
+  const handleCopy = useCallback(async () => {
     try {
       await navigator.clipboard.writeText(code);
       setCopied(true);
-      setTimeout(() => setCopied(false), 1800);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopied(false);
+        copyTimerRef.current = null;
+      }, 1800);
     } catch {
       // Ignore clipboard failure
     }
-  };
+  }, [code]);
 
   const renderHighlightedCode = (expandedView: boolean) => (
     <div
-      className={`overflow-x-auto p-4 text-[13px] leading-relaxed font-mono ${
+      className={`min-w-0 max-w-full overflow-x-auto p-3.5 sm:p-4 text-[13px] leading-relaxed font-mono ${
         !expandedView && collapsed && isCollapsible ? 'max-h-[220px] overflow-y-hidden relative' : ''
       }`}
     >
       <Highlight theme={themes.nightOwl} code={code} language={prismLang}>
         {({ tokens, getLineProps, getTokenProps }) => (
-          <pre className="m-0 bg-transparent">
+          <pre className="m-0 bg-transparent min-w-max">
             {tokens.map((line, i) => (
               <div key={i} {...getLineProps({ line })} className="table-row">
                 <span className="table-cell pr-4 text-right select-none text-slate-600 text-xs tabular-nums">
@@ -255,7 +271,7 @@ const CodeBlock: React.FC<{ language: string; code: string }> = ({ language, cod
   return (
     <>
       <div
-        className="my-4 rounded-xl border overflow-hidden"
+        className="my-4 min-w-0 max-w-full rounded-xl border overflow-hidden"
         style={{ borderColor: 'var(--border-subtle)', backgroundColor: '#0C0F16' }}
       >
         <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 bg-[#141824] border-b border-white/10">
@@ -394,15 +410,25 @@ const CodeBlock: React.FC<{ language: string; code: string }> = ({ language, cod
       )}
     </>
   );
-};
+});
+CodeBlock.displayName = 'CodeBlock';
 
-const InteractiveTable: React.FC<{ children?: React.ReactNode }> = ({ children }) => {
+const InteractiveTable: React.FC<{ children?: React.ReactNode }> = React.memo(({ children }) => {
   const isStreaming = useContext(StreamingContext);
   const tableRef = useRef<HTMLTableElement | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
   const [copied, setCopied] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
   const [fullWidth, setFullWidth] = useState(false);
   const [dims, setDims] = useState<{ rows: number; cols: number }>({ rows: 0, cols: 0 });
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     const tableEl = tableRef.current;
@@ -418,7 +444,7 @@ const InteractiveTable: React.FC<{ children?: React.ReactNode }> = ({ children }
     );
   }, [children]);
 
-  const handleCopyTable = async () => {
+  const handleCopyTable = useCallback(async () => {
     const tableEl = tableRef.current;
     if (!tableEl) return;
     try {
@@ -436,18 +462,24 @@ const InteractiveTable: React.FC<{ children?: React.ReactNode }> = ({ children }
       });
       await navigator.clipboard.writeText(mdLines.join('\n'));
       setCopied(true);
-      setTimeout(() => setCopied(false), 1800);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopied(false);
+        copyTimerRef.current = null;
+      }, 1800);
     } catch {
       // Ignore clipboard failure
     }
-  };
+  }, []);
 
   const canCollapse = dims.rows > 5 && !isStreaming;
 
   return (
     <>
       <div
-        className="my-4 rounded-xl border overflow-hidden"
+        className="my-4 min-w-0 max-w-full rounded-xl border overflow-hidden"
         style={{
           borderColor: 'var(--border-subtle)',
           backgroundColor: 'var(--bg-surface-solid)',
@@ -525,7 +557,7 @@ const InteractiveTable: React.FC<{ children?: React.ReactNode }> = ({ children }
         </div>
 
         <div
-          className={`overflow-x-auto relative ${
+          className={`min-w-0 max-w-full overflow-x-auto relative ${
             collapsed && canCollapse ? 'max-h-[230px] overflow-y-hidden' : ''
           }`}
         >
@@ -601,7 +633,8 @@ const InteractiveTable: React.FC<{ children?: React.ReactNode }> = ({ children }
       )}
     </>
   );
-};
+});
+InteractiveTable.displayName = 'InteractiveTable';
 
 const REMARK_PLUGINS = [remarkGfm, remarkMath];
 const REHYPE_PLUGINS = [rehypeKatex];
@@ -685,7 +718,7 @@ const MARKDOWN_COMPONENTS: Components = {
         href={href}
         target="_blank"
         rel="noopener noreferrer"
-        className="underline underline-offset-4 transition-opacity hover:opacity-80"
+        className="underline underline-offset-4 break-words [overflow-wrap:anywhere] transition-opacity hover:opacity-80 focus-visible:outline-2 focus-visible:outline-offset-2 rounded-xs"
         style={{ color: 'var(--accent-primary)' }}
       >
         {children}
@@ -711,7 +744,7 @@ const MARKDOWN_COMPONENTS: Components = {
   ),
   td: ({ children }) => (
     <td
-      className="px-4 py-2.5 border-t tabular-nums"
+      className="px-4 py-2.5 border-t tabular-nums align-top"
       style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
     >
       {children}
@@ -726,7 +759,7 @@ const MARKDOWN_COMPONENTS: Components = {
     }
     return (
       <code
-        className="px-1.5 py-0.5 rounded-md border font-mono text-[13px]"
+        className="px-1.5 py-0.5 rounded-md border font-mono text-[13px] break-words [overflow-wrap:anywhere]"
         style={{
           backgroundColor: 'var(--bg-elevated)',
           borderColor: 'var(--border-subtle)',
@@ -739,6 +772,37 @@ const MARKDOWN_COMPONENTS: Components = {
   },
   pre: ({ children }) => <>{children}</>,
 };
+
+interface MarkdownSegmentProps {
+  content: string;
+  shouldStabilize: boolean;
+  streamClass: string;
+}
+
+const MarkdownSegment: React.FC<MarkdownSegmentProps> = React.memo(
+  ({ content, shouldStabilize, streamClass }) => {
+    const renderedText = useMemo(
+      () => (shouldStabilize ? stabilizeStreamingMarkdown(content) : content),
+      [content, shouldStabilize],
+    );
+
+    return (
+      <div
+        className={`ultron-prose min-w-0 max-w-full text-[15px] leading-[1.72] space-y-3.5 break-words${streamClass}`}
+        style={{ color: 'var(--text-primary)' }}
+      >
+        <ReactMarkdown
+          remarkPlugins={REMARK_PLUGINS}
+          rehypePlugins={REHYPE_PLUGINS}
+          components={MARKDOWN_COMPONENTS}
+        >
+          {renderedText}
+        </ReactMarkdown>
+      </div>
+    );
+  },
+);
+MarkdownSegment.displayName = 'MarkdownSegment';
 
 export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(
   ({
@@ -753,6 +817,8 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(
   }) => {
     const containerRef = useRef<HTMLDivElement | null>(null);
     const [activeSlug, setActiveSlug] = useState<string | null>(null);
+    const osReducedMotion = useReducedMotion();
+    const effectiveReducedMotion = Boolean(reducedMotion || osReducedMotion);
 
     const sanitizedContent = useMemo(() => {
       return sanitizeResponseMarkdown(content, {
@@ -766,13 +832,26 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(
       [sanitizedContent, isStreaming],
     );
 
-    const headings = useMemo(() => {
+    const sectionNavItems = useMemo(() => {
       if (!showSectionPills) return [];
       const proseOnly = parsedMentor.segments
         .filter((s): s is Extract<typeof s, { type: 'markdown' }> => s.type === 'markdown')
         .map((s) => s.content)
         .join('\n\n');
-      return extractMarkdownHeadings(proseOnly);
+      const extracted = extractMarkdownHeadings(proseOnly);
+      const slugOccurrenceMap = new Map<string, number>();
+      return extracted.map((h) => {
+        const baseSlug = slugifyHeading(h.text);
+        const occ = slugOccurrenceMap.get(baseSlug) || 0;
+        slugOccurrenceMap.set(baseSlug, occ + 1);
+        return {
+          key: h.slug,
+          text: h.text,
+          baseSlug,
+          occ,
+          pillKey: `${baseSlug}-${occ}`,
+        };
+      });
     }, [parsedMentor.segments, showSectionPills]);
 
     const handleJumpToSection = useCallback(
@@ -786,7 +865,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(
         if (!target) return;
 
         target.scrollIntoView({
-          behavior: reducedMotion ? 'auto' : 'smooth',
+          behavior: effectiveReducedMotion ? 'auto' : 'smooth',
           block: 'start',
         });
         setActiveSlug(`${baseSlug}-${occurrenceIndex}`);
@@ -797,30 +876,29 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(
           target.classList.remove('ultron-section-highlight');
         }, 950);
       },
-      [reducedMotion],
+      [effectiveReducedMotion],
     );
 
     const streamClass =
-      !reducedMotion && isStreaming
+      !effectiveReducedMotion && isStreaming
         ? ' ultron-streaming-prose'
-        : !reducedMotion && justFinished
+        : !effectiveReducedMotion && justFinished
           ? ' ultron-streaming-complete'
           : '';
 
-    const slugOccurrenceMap = new Map<string, number>();
-
-    let lastMarkdownIdx = -1;
-    for (let i = parsedMentor.segments.length - 1; i >= 0; i--) {
-      if (parsedMentor.segments[i].type === 'markdown') {
-        lastMarkdownIdx = i;
-        break;
+    const lastMarkdownIdx = useMemo(() => {
+      for (let i = parsedMentor.segments.length - 1; i >= 0; i--) {
+        if (parsedMentor.segments[i].type === 'markdown') {
+          return i;
+        }
       }
-    }
+      return -1;
+    }, [parsedMentor.segments]);
 
     return (
       <StreamingContext.Provider value={isStreaming}>
-        <div ref={containerRef} className="min-w-0">
-          {headings.length >= 2 && (
+        <div ref={containerRef} className="min-w-0 max-w-full">
+          {sectionNavItems.length >= 2 && (
             <nav
               aria-label="Response sections"
               className="mb-3 flex items-center gap-1.5 overflow-x-auto pb-1 no-scrollbar"
@@ -832,17 +910,13 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(
                 <Hash className="w-3 h-3" style={{ color: 'var(--accent-primary)' }} />
                 Sections
               </span>
-              {headings.map((h) => {
-                const baseSlug = slugifyHeading(h.text);
-                const occ = slugOccurrenceMap.get(baseSlug) || 0;
-                slugOccurrenceMap.set(baseSlug, occ + 1);
-                const pillKey = `${baseSlug}-${occ}`;
-                const isActive = activeSlug === pillKey;
+              {sectionNavItems.map((item) => {
+                const isActive = activeSlug === item.pillKey;
                 return (
                   <button
-                    key={h.slug}
+                    key={item.key}
                     type="button"
-                    onClick={() => handleJumpToSection(baseSlug, occ)}
+                    onClick={() => handleJumpToSection(item.baseSlug, item.occ)}
                     className="inline-flex items-center px-2.5 py-1 rounded-full border text-[11px] font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer"
                     style={{
                       backgroundColor: isActive ? 'var(--accent-soft)' : 'var(--bg-elevated)',
@@ -850,21 +924,21 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(
                       color: isActive ? 'var(--text-primary)' : 'var(--text-secondary)',
                     }}
                   >
-                    {h.text}
+                    {item.text}
                   </button>
                 );
               })}
             </nav>
           )}
 
-          <div className="space-y-3.5 min-w-0">
+          <div className="space-y-3.5 min-w-0 max-w-full">
             {parsedMentor.segments.map((segment, idx) => {
               if (segment.type === 'goal-card') {
                 return (
                   <GoalHighlightCard
                     key={segment.key}
                     data={segment.data}
-                    reducedMotion={reducedMotion}
+                    reducedMotion={effectiveReducedMotion}
                   />
                 );
               }
@@ -875,7 +949,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(
                     data={segment.data}
                     onSubmit={onSubmitClarification}
                     disabled={clarificationDisabled || isStreaming}
-                    reducedMotion={reducedMotion}
+                    reducedMotion={effectiveReducedMotion}
                   />
                 );
               }
@@ -883,25 +957,14 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(
               const isTrailingMarkdown =
                 idx === lastMarkdownIdx && !parsedMentor.pendingBlock;
               const segStreamClass = isTrailingMarkdown ? streamClass : '';
-              const mdText =
-                isStreaming && isTrailingMarkdown
-                  ? stabilizeStreamingMarkdown(segment.content)
-                  : segment.content;
 
               return (
-                <div
+                <MarkdownSegment
                   key={segment.key}
-                  className={`ultron-prose text-[15px] leading-[1.72] space-y-3.5 break-words${segStreamClass}`}
-                  style={{ color: 'var(--text-primary)' }}
-                >
-                  <ReactMarkdown
-                    remarkPlugins={REMARK_PLUGINS}
-                    rehypePlugins={REHYPE_PLUGINS}
-                    components={MARKDOWN_COMPONENTS}
-                  >
-                    {mdText}
-                  </ReactMarkdown>
-                </div>
+                  content={segment.content}
+                  shouldStabilize={isStreaming && isTrailingMarkdown}
+                  streamClass={segStreamClass}
+                />
               );
             })}
 

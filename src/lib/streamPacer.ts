@@ -239,6 +239,17 @@ export function stabilizeStreamingMarkdown(raw: string): string {
   const displayMathDelims = withoutCode.match(/\$\$/g);
   if (displayMathDelims && displayMathDelims.length % 2 === 1) {
     result = `${result}\n$$`;
+    return result;
+  }
+
+  // Close a lone unclosed inline code backtick on the active trailing line so partial tokens don't flicker
+  const lastNewline = withoutCode.lastIndexOf('\n');
+  const trailingLine = withoutCode.slice(lastNewline + 1);
+  if (trailingLine && !trailingLine.trimStart().startsWith('`')) {
+    const singleTicks = trailingLine.match(/(?<!`)`(?!`)/g);
+    if (singleTicks && singleTicks.length % 2 === 1) {
+      result = `${result}\``;
+    }
   }
 
   return result;

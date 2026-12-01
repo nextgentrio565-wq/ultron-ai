@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { AnimatePresence, motion } from 'motion/react';
+import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import {
   AlertTriangle,
   BookOpen,
@@ -9,9 +9,12 @@ import {
   Copy,
   FileDown,
   GitBranch,
+  RefreshCw,
   Scale,
   ShieldCheck,
   Square,
+  ThumbsDown,
+  ThumbsUp,
   Users,
   Volume2,
   Zap,
@@ -80,6 +83,10 @@ interface DebateVerdictCardProps {
   onDownloadPdf: () => void;
   onBranch?: () => void;
   onCreateStudyPack?: () => void;
+  onRegenerate?: () => void;
+  disableRegenerate?: boolean;
+  feedbackKind?: 'sharp' | 'missed' | null;
+  onRate?: (kind: 'sharp' | 'missed') => void;
   animateFooter?: boolean;
   reducedMotion?: boolean;
 }
@@ -111,27 +118,40 @@ interface PerspectiveGroup {
   fallbackUsed: boolean;
 }
 
-export const DebateVerdictCard: React.FC<DebateVerdictCardProps> = ({
-  message,
-  isStreaming,
-  isCopied,
-  isSpeakingThis,
-  activeSpeakingSpeakerId,
-  onCopy,
-  onSpeakToggle,
-  onSpeakStep,
-  onDownloadPdf,
-  onBranch,
-  onCreateStudyPack,
-  animateFooter = false,
-  reducedMotion = false,
-}) => {
-  const [activeTab, setActiveTab] = useState<DebateTab>('synthesis');
-  const [highlightedRound, setHighlightedRound] = useState<'r1' | 'r2' | null>(null);
+export const DebateVerdictCard: React.FC<DebateVerdictCardProps> = React.memo(
+  ({
+    message,
+    isStreaming,
+    isCopied,
+    isSpeakingThis,
+    activeSpeakingSpeakerId,
+    onCopy,
+    onSpeakToggle,
+    onSpeakStep,
+    onDownloadPdf,
+    onBranch,
+    onCreateStudyPack,
+    onRegenerate,
+    disableRegenerate = false,
+    feedbackKind = null,
+    onRate,
+    animateFooter = false,
+    reducedMotion = false,
+  }) => {
+    const [activeTab, setActiveTab] = useState<DebateTab>('synthesis');
+    const [highlightedRound, setHighlightedRound] = useState<'r1' | 'r2' | null>(null);
+    const osReducedMotion = useReducedMotion();
+    const effectiveReducedMotion = Boolean(reducedMotion || osReducedMotion);
 
-  const steps = message.thinkingSteps || [];
-  const judgeStep = steps.find((s) => (s.id || inferMemberId(s.role)) === 'judge');
-  const councilSteps = steps.filter((s) => (s.id || inferMemberId(s.role)) !== 'judge');
+    const steps = useMemo(() => message.thinkingSteps || [], [message.thinkingSteps]);
+    const judgeStep = useMemo(
+      () => steps.find((s) => (s.id || inferMemberId(s.role)) === 'judge'),
+      [steps],
+    );
+    const councilSteps = useMemo(
+      () => steps.filter((s) => (s.id || inferMemberId(s.role)) !== 'judge'),
+      [steps],
+    );
 
   const perspectives = useMemo<PerspectiveGroup[]>(() => {
     const order: CouncilMemberId[] = ['logic', 'challenger', 'verifier'];
@@ -229,17 +249,16 @@ export const DebateVerdictCard: React.FC<DebateVerdictCardProps> = ({
 
   return (
     <motion.div
-      initial={reducedMotion ? false : { opacity: 0, y: 10 }}
+      initial={effectiveReducedMotion ? false : { opacity: 0, y: 10 }}
       animate={{ opacity: 1, y: 0 }}
-      transition={reducedMotion ? { duration: 0.01 } : { duration: 0.26, ease: EASE_PANEL }}
-      className="rounded-2xl border overflow-hidden shadow-lg"
+      transition={effectiveReducedMotion ? { duration: 0.01 } : { duration: 0.26, ease: EASE_PANEL }}
+      className="min-w-0 max-w-full rounded-2xl border overflow-hidden shadow-lg"
       style={{
         backgroundColor: 'var(--bg-surface)',
         borderColor: judgeSpeaking ? 'rgba(244,63,94,0.6)' : 'var(--accent-border)',
         boxShadow: judgeSpeaking
           ? '0 0 28px -8px rgba(244,63,94,0.42)'
           : '0 10px 28px -18px rgba(0,0,0,0.65)',
-        willChange: 'transform, opacity',
       }}
     >
       {/* Header Bar */}
@@ -291,7 +310,7 @@ export const DebateVerdictCard: React.FC<DebateVerdictCardProps> = ({
 
         {/* Structured View Switcher */}
         <div
-          className="inline-flex items-center gap-1 p-1 rounded-xl border"
+          className="inline-flex items-center gap-1 p-1 rounded-xl border max-w-full overflow-x-auto no-scrollbar"
           style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)' }}
           role="tablist"
           aria-label="Debate analysis views"
@@ -311,7 +330,7 @@ export const DebateVerdictCard: React.FC<DebateVerdictCardProps> = ({
                 {active && (
                   <motion.span
                     layoutId={`debate-tab-${message.id}`}
-                    transition={reducedMotion ? { duration: 0.08 } : TAB_SPRING}
+                    transition={effectiveReducedMotion ? { duration: 0.08 } : TAB_SPRING}
                     className="absolute inset-0 rounded-lg border"
                     style={{
                       backgroundColor: 'var(--bg-elevated)',
@@ -446,23 +465,24 @@ export const DebateVerdictCard: React.FC<DebateVerdictCardProps> = ({
       )}
 
       {/* Tab Content */}
-      <div className="px-4 py-4">
+      <div className="px-4 py-4 min-w-0">
         <AnimatePresence mode="wait" initial={false}>
           {activeTab === 'synthesis' && (
             <motion.div
               key="synthesis"
-              initial={reducedMotion ? false : { opacity: 0, y: 6 }}
+              initial={effectiveReducedMotion ? false : { opacity: 0, y: 6 }}
               animate={{ opacity: 1, y: 0 }}
-              exit={reducedMotion ? undefined : { opacity: 0, y: -4 }}
-              transition={{ duration: reducedMotion ? 0.01 : 0.2, ease: EASE_PANEL }}
-              style={{ willChange: 'transform, opacity' }}
+              exit={effectiveReducedMotion ? undefined : { opacity: 0, y: -4 }}
+              transition={{ duration: effectiveReducedMotion ? 0.01 : 0.2, ease: EASE_PANEL }}
+              className="min-w-0"
             >
               {message.content ? (
                 <>
                   <MarkdownRenderer
                     content={message.content}
+                    isStreaming={isStreaming}
                     justFinished={animateFooter}
-                    reducedMotion={reducedMotion}
+                    reducedMotion={effectiveReducedMotion}
                   />
                   <GroundedCitationsBar citations={message.citations} />
                 </>
@@ -479,12 +499,11 @@ export const DebateVerdictCard: React.FC<DebateVerdictCardProps> = ({
           {activeTab === 'perspectives' && (
             <motion.div
               key="perspectives"
-              initial={reducedMotion ? false : { opacity: 0, y: 6 }}
+              initial={effectiveReducedMotion ? false : { opacity: 0, y: 6 }}
               animate={{ opacity: 1, y: 0 }}
-              exit={reducedMotion ? undefined : { opacity: 0, y: -4 }}
-              transition={{ duration: reducedMotion ? 0.01 : 0.2, ease: EASE_PANEL }}
-              className="grid grid-cols-1 gap-3"
-              style={{ willChange: 'transform, opacity' }}
+              exit={effectiveReducedMotion ? undefined : { opacity: 0, y: -4 }}
+              transition={{ duration: effectiveReducedMotion ? 0.01 : 0.2, ease: EASE_PANEL }}
+              className="grid grid-cols-1 gap-3 min-w-0"
             >
               {perspectives.length === 0 ? (
                 <p className="text-[13px]" style={{ color: 'var(--text-muted)' }}>
@@ -587,12 +606,11 @@ export const DebateVerdictCard: React.FC<DebateVerdictCardProps> = ({
           {activeTab === 'caveats' && (
             <motion.div
               key="caveats"
-              initial={reducedMotion ? false : { opacity: 0, y: 6 }}
+              initial={effectiveReducedMotion ? false : { opacity: 0, y: 6 }}
               animate={{ opacity: 1, y: 0 }}
-              exit={reducedMotion ? undefined : { opacity: 0, y: -4 }}
-              transition={{ duration: reducedMotion ? 0.01 : 0.2, ease: EASE_PANEL }}
-              className="space-y-3"
-              style={{ willChange: 'transform, opacity' }}
+              exit={effectiveReducedMotion ? undefined : { opacity: 0, y: -4 }}
+              transition={{ duration: effectiveReducedMotion ? 0.01 : 0.2, ease: EASE_PANEL }}
+              className="space-y-3 min-w-0"
             >
               {/* Consensus Verifier Banner */}
               <div
@@ -660,15 +678,15 @@ export const DebateVerdictCard: React.FC<DebateVerdictCardProps> = ({
       {!isStreaming && message.content && (
         <motion.div
           variants={FOOTER_CONTAINER_VARIANTS}
-          initial={animateFooter && !reducedMotion ? 'hidden' : false}
+          initial={animateFooter && !effectiveReducedMotion ? 'hidden' : false}
           animate="visible"
           className="px-4 py-2.5 border-t flex flex-wrap items-center gap-2"
           style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-canvas)' }}
         >
           <motion.button
             variants={FOOTER_ITEM_VARIANTS}
-            whileHover={reducedMotion ? undefined : { y: -1, scale: 1.02 }}
-            whileTap={reducedMotion ? undefined : TACTILE_TAP}
+            whileHover={effectiveReducedMotion ? undefined : { y: -1, scale: 1.02 }}
+            whileTap={effectiveReducedMotion ? undefined : TACTILE_TAP}
             transition={TACTILE_TRANSITION}
             type="button"
             onClick={onCopy}
@@ -677,7 +695,6 @@ export const DebateVerdictCard: React.FC<DebateVerdictCardProps> = ({
               backgroundColor: 'var(--bg-surface)',
               borderColor: 'var(--border-subtle)',
               color: 'var(--text-muted)',
-              willChange: 'transform',
             }}
           >
             {isCopied ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
@@ -686,8 +703,8 @@ export const DebateVerdictCard: React.FC<DebateVerdictCardProps> = ({
 
           <motion.button
             variants={FOOTER_ITEM_VARIANTS}
-            whileHover={reducedMotion ? undefined : { y: -1, scale: 1.02 }}
-            whileTap={reducedMotion ? undefined : TACTILE_TAP}
+            whileHover={effectiveReducedMotion ? undefined : { y: -1, scale: 1.02 }}
+            whileTap={effectiveReducedMotion ? undefined : TACTILE_TAP}
             transition={TACTILE_TRANSITION}
             type="button"
             onClick={onSpeakToggle}
@@ -696,18 +713,39 @@ export const DebateVerdictCard: React.FC<DebateVerdictCardProps> = ({
               backgroundColor: isSpeakingThis ? 'var(--accent-soft)' : 'var(--bg-surface)',
               borderColor: isSpeakingThis ? 'var(--accent-border)' : 'var(--border-subtle)',
               color: isSpeakingThis ? 'var(--accent-primary)' : 'var(--text-muted)',
-              willChange: 'transform',
             }}
           >
             {isSpeakingThis ? <Square className="w-3 h-3" /> : <Volume2 className="w-3.5 h-3.5" />}
             {isSpeakingThis ? 'Stop Voice' : 'Listen (Debate & Verdict)'}
           </motion.button>
 
+          {onRegenerate && (
+            <motion.button
+              variants={FOOTER_ITEM_VARIANTS}
+              whileHover={effectiveReducedMotion || disableRegenerate ? undefined : { y: -1, scale: 1.02 }}
+              whileTap={effectiveReducedMotion || disableRegenerate ? undefined : TACTILE_TAP}
+              transition={TACTILE_TRANSITION}
+              type="button"
+              disabled={disableRegenerate}
+              onClick={onRegenerate}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-[11px] whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+              style={{
+                backgroundColor: 'var(--bg-surface)',
+                borderColor: 'var(--border-subtle)',
+                color: 'var(--text-muted)',
+              }}
+              title="Run this council debate again"
+            >
+              <RefreshCw className="w-3 h-3" />
+              Regenerate
+            </motion.button>
+          )}
+
           {onBranch && (
             <motion.button
               variants={FOOTER_ITEM_VARIANTS}
-              whileHover={reducedMotion ? undefined : { y: -1, scale: 1.02 }}
-              whileTap={reducedMotion ? undefined : TACTILE_TAP}
+              whileHover={effectiveReducedMotion ? undefined : { y: -1, scale: 1.02 }}
+              whileTap={effectiveReducedMotion ? undefined : TACTILE_TAP}
               transition={TACTILE_TRANSITION}
               type="button"
               onClick={onBranch}
@@ -716,7 +754,6 @@ export const DebateVerdictCard: React.FC<DebateVerdictCardProps> = ({
                 backgroundColor: 'var(--bg-surface)',
                 borderColor: 'var(--border-subtle)',
                 color: 'var(--text-muted)',
-                willChange: 'transform',
               }}
             >
               <GitBranch className="w-3.5 h-3.5" />
@@ -727,8 +764,8 @@ export const DebateVerdictCard: React.FC<DebateVerdictCardProps> = ({
           {onCreateStudyPack && (
             <motion.button
               variants={FOOTER_ITEM_VARIANTS}
-              whileHover={reducedMotion ? undefined : { y: -1, scale: 1.02 }}
-              whileTap={reducedMotion ? undefined : TACTILE_TAP}
+              whileHover={effectiveReducedMotion ? undefined : { y: -1, scale: 1.02 }}
+              whileTap={effectiveReducedMotion ? undefined : TACTILE_TAP}
               transition={TACTILE_TRANSITION}
               type="button"
               onClick={onCreateStudyPack}
@@ -737,7 +774,6 @@ export const DebateVerdictCard: React.FC<DebateVerdictCardProps> = ({
                 backgroundColor: 'var(--bg-surface)',
                 borderColor: 'var(--border-subtle)',
                 color: 'var(--text-muted)',
-                willChange: 'transform',
               }}
             >
               <BookOpen className="w-3.5 h-3.5" />
@@ -745,20 +781,65 @@ export const DebateVerdictCard: React.FC<DebateVerdictCardProps> = ({
             </motion.button>
           )}
 
+          {onRate && (
+            <>
+              <motion.button
+                variants={FOOTER_ITEM_VARIANTS}
+                whileHover={effectiveReducedMotion ? undefined : { y: -1, scale: 1.02 }}
+                whileTap={effectiveReducedMotion ? undefined : TACTILE_TAP}
+                transition={TACTILE_TRANSITION}
+                type="button"
+                onClick={() => onRate('sharp')}
+                aria-pressed={feedbackKind === 'sharp'}
+                title="Helpful verdict — reinforce this quality"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-[11px] whitespace-nowrap shrink-0 cursor-pointer touch-manipulation"
+                style={{
+                  backgroundColor: feedbackKind === 'sharp' ? 'var(--accent-soft)' : 'var(--bg-surface)',
+                  borderColor: feedbackKind === 'sharp' ? 'var(--accent-border)' : 'var(--border-subtle)',
+                  color: feedbackKind === 'sharp' ? 'var(--accent-primary)' : 'var(--text-muted)',
+                }}
+              >
+                <ThumbsUp className="w-3 h-3" />
+                Helpful
+              </motion.button>
+
+              <motion.button
+                variants={FOOTER_ITEM_VARIANTS}
+                whileHover={effectiveReducedMotion ? undefined : { y: -1, scale: 1.02 }}
+                whileTap={effectiveReducedMotion ? undefined : TACTILE_TAP}
+                transition={TACTILE_TRANSITION}
+                type="button"
+                onClick={() => onRate('missed')}
+                aria-pressed={feedbackKind === 'missed'}
+                title="Missed the mark — mark for improvement"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-[11px] whitespace-nowrap shrink-0 cursor-pointer touch-manipulation"
+                style={{
+                  backgroundColor:
+                    feedbackKind === 'missed' ? 'rgba(244, 63, 94, 0.12)' : 'var(--bg-surface)',
+                  borderColor:
+                    feedbackKind === 'missed' ? 'rgba(244, 63, 94, 0.35)' : 'var(--border-subtle)',
+                  color: feedbackKind === 'missed' ? '#fb7185' : 'var(--text-muted)',
+                }}
+              >
+                <ThumbsDown className="w-3 h-3" />
+                Missed
+              </motion.button>
+            </>
+          )}
+
           {message.pdfRequested && (
             <motion.button
               variants={FOOTER_ITEM_VARIANTS}
-              whileHover={reducedMotion ? undefined : { y: -1, scale: 1.02 }}
-              whileTap={reducedMotion ? undefined : TACTILE_TAP}
+              whileHover={effectiveReducedMotion ? undefined : { y: -1, scale: 1.02 }}
+              whileTap={effectiveReducedMotion ? undefined : TACTILE_TAP}
               transition={TACTILE_TRANSITION}
               type="button"
               onClick={onDownloadPdf}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-[11px] whitespace-nowrap shrink-0 cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-[11px] whitespace-nowrap shrink-0 cursor-pointer touch-manipulation"
               style={{
                 backgroundColor: 'var(--accent-soft)',
                 borderColor: 'var(--accent-border)',
                 color: 'var(--text-primary)',
-                willChange: 'transform',
               }}
             >
               <FileDown className="w-3.5 h-3.5" />
@@ -769,4 +850,6 @@ export const DebateVerdictCard: React.FC<DebateVerdictCardProps> = ({
       )}
     </motion.div>
   );
-};
+  },
+);
+DebateVerdictCard.displayName = 'DebateVerdictCard';
