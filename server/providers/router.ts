@@ -1325,10 +1325,19 @@ export class ModelRouter {
           const requestedWebSearch =
             opts.enableWebGrounding ?? candidate.useWebSearch ?? baseReq.useWebSearch;
           const effectiveWebSearch = Boolean(adapterSupportsGrounding && requestedWebSearch);
+          let effectiveSystemInstruction = baseReq.systemInstruction;
+          if (!effectiveWebSearch && effectiveSystemInstruction.includes('LIVE WEB GROUNDING')) {
+            effectiveSystemInstruction = effectiveSystemInstruction
+              .replace(
+                /\nLIVE WEB GROUNDING[^\n]*\n(?:-[^\n]*\n?)*/g,
+                '\nLIVE WEB GROUNDING UNAVAILABLE:\nLive web search is not available on this model. Do not output search queries or tool-call JSON; answer directly in plain prose and clearly state any uncertainty on recent dates or versions.\n',
+              );
+          }
 
           const streamRes = await adapter.streamChat(
             {
               ...baseReq,
+              systemInstruction: effectiveSystemInstruction,
               prompt: promptText,
               userPrompt: promptText,
               model: candidate.model,

@@ -1,14 +1,39 @@
+import net from 'node:net';
 import {
   isPinnedMemory,
   isSuspiciousInstructionLikeMemory,
   MEMORY_PIN_PREFIX,
   stripMemoryPin,
 } from '../src/types/ultron.ts';
+import { isBlockedIp } from './urlSafety.ts';
 
 export interface GroundedCitation {
   title: string;
   uri: string;
   domain: string;
+  canonicalUri?: string;
+  supportedClaimCount?: number;
+  sourceType?: 'web_search' | 'fetched_url';
+}
+
+export interface GroundedClaimSupport {
+  claimText: string;
+  citationIndices: number[];
+  citationUris: string[];
+  confidenceScore?: number;
+}
+
+export interface ResearchGroundingReport {
+  status: 'grounded' | 'grounded_no_sources' | 'partial' | 'unavailable' | 'not_requested';
+  searchExecuted: boolean;
+  searchQueries: string[];
+  verifiedSourceCount: number;
+  duplicateSourcesFiltered: number;
+  unsafeSourcesRejected: number;
+  supportedClaimCount: number;
+  unverifiedUrlsInText: string[];
+  retrievedEvidenceDomains: string[];
+  attachedUrlSources: string[];
 }
 
 export interface MemorySelectionResult {
@@ -467,51 +492,306 @@ export function needsWebGrounding(prompt: string): boolean {
   );
 }
 
+const CITATION_ALLOWED_PORTS = new Set(['', '80', '443']);
+const TRACKING_QUERY_PARAMS = new Set([
+  'fbclid',
+  'gclid',
+  'dclid',
+  'msclkid',
+  'mc_cid',
+  'mc_eid',
+  'igshid',
+  'ref_src',
+  '_hsenc',
+  '_hsmi',
+  'si',
+]);
+
 /**
- * Validates and deduplicates Google Search grounding citations.
+ * Validates that a citation URL is a safe public http(s) URL (blocking credentials,
+ * non-standard ports, localhost/internal domains, and private/loopback/metadata IP literals)
+ * and produces a canonical deduplication key with tracking params and fragments removed.
  */
-export function extractSafeCitationsFromChunks(rawChunks: unknown): GroundedCitation[] {
-  if (!Array.isArray(rawChunks)) return [];
+export function validateAndCanonicalizeCitationUrl(
+  rawUrl: string,
+): { uri: string; canonicalUri: string; domain: string } | null {
+  const trimmed = typeof rawUrl === 'string' ? rawUrl.trim() : '';
+  if (!trimmed || trimmed.length > 2_048) return null;
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    return null;
+  }
+  if (parsed.username || parsed.password) {
+    return null;
+  }
+  if (parsed.port && !CITATION_ALLOWED_PORTS.has(parsed.port)) {
+    return null;
+  }
+
+  const rawHost = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  const normalizedHost = rawHost.replace(/\.+$/, '');
+  if (
+    !normalizedHost ||
+    normalizedHost === 'localhost' ||
+    normalizedHost.endsWith('.localhost') ||
+    normalizedHost.endsWith('.local') ||
+    normalizedHost.endsWith('.internal') ||
+    normalizedHost === 'metadata.google.internal' ||
+    normalizedHost === 'metadata'
+  ) {
+    return null;
+  }
+
+  if (net.isIP(normalizedHost) > 0 && isBlockedIp(normalizedHost)) {
+    return null;
+  }
+
+  const domain = normalizedHost.replace(/^www\./i, '');
+  const canonicalUrl = new URL(parsed.toString());
+  canonicalUrl.hash = '';
+  if (
+    (canonicalUrl.protocol === 'http:' && canonicalUrl.port === '80') ||
+    (canonicalUrl.protocol === 'https:' && canonicalUrl.port === '443')
+  ) {
+    canonicalUrl.port = '';
+  }
+
+  // Remove tracking parameters and sort remaining query parameters for deterministic deduplication
+  const keptParams: Array<[string, string]> = [];
+  canonicalUrl.searchParams.forEach((value, key) => {
+    const lowerKey = key.toLowerCase();
+    if (lowerKey.startsWith('utm_') || TRACKING_QUERY_PARAMS.has(lowerKey)) {
+      return;
+    }
+    keptParams.push([key, value]);
+  });
+  keptParams.sort(([aKey, aVal], [bKey, bVal]) =>
+    aKey === bKey ? aVal.localeCompare(bVal) : aKey.localeCompare(bKey),
+  );
+  canonicalUrl.search = '';
+  for (const [k, v] of keptParams) {
+    canonicalUrl.searchParams.append(k, v);
+  }
+
+  const normalizedPath =
+    canonicalUrl.pathname.length > 1
+      ? canonicalUrl.pathname.replace(/\/+$/, '') || '/'
+      : canonicalUrl.pathname;
+  const canonicalUri = `${canonicalUrl.protocol}//${domain}${
+    canonicalUrl.port ? `:${canonicalUrl.port}` : ''
+  }${normalizedPath}${canonicalUrl.search}`;
+
+  return {
+    uri: parsed.toString(),
+    canonicalUri,
+    domain,
+  };
+}
+
+export interface CitationExtractionResult {
+  citations: GroundedCitation[];
+  chunkIndexToCanonicalUri: Map<number, string>;
+  duplicateCount: number;
+  unsafeCount: number;
+}
+
+/**
+ * Validates and deduplicates Google Search grounding chunks while recording
+ * chunk-index mappings (for claim-to-source attribution), duplicates filtered,
+ * and unsafe URLs rejected.
+ */
+export function extractSafeCitationsFromChunksWithStats(
+  rawChunks: unknown,
+  maxItems = 8,
+): CitationExtractionResult {
+  const chunkIndexToCanonicalUri = new Map<number, string>();
+  if (!Array.isArray(rawChunks)) {
+    return { citations: [], chunkIndexToCanonicalUri, duplicateCount: 0, unsafeCount: 0 };
+  }
+
   const seen = new Set<string>();
   const citations: GroundedCitation[] = [];
+  let duplicateCount = 0;
+  let unsafeCount = 0;
 
-  for (const chunk of rawChunks) {
+  for (let idx = 0; idx < rawChunks.length; idx += 1) {
+    const chunk = rawChunks[idx];
     const web = (chunk as { web?: { uri?: unknown; title?: unknown } })?.web;
     if (!web || typeof web.uri !== 'string') continue;
     const rawUri = web.uri.trim();
     if (!rawUri) continue;
 
-    let parsed: URL;
-    try {
-      parsed = new URL(rawUri);
-    } catch {
+    const validated = validateAndCanonicalizeCitationUrl(rawUri);
+    if (!validated) {
+      unsafeCount += 1;
       continue;
     }
 
-    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    chunkIndexToCanonicalUri.set(idx, validated.canonicalUri);
+
+    if (seen.has(validated.canonicalUri)) {
+      duplicateCount += 1;
       continue;
     }
+    seen.add(validated.canonicalUri);
 
-    const normalizedUri = parsed.toString();
-    if (seen.has(normalizedUri)) continue;
-    seen.add(normalizedUri);
-
-    const domain = parsed.hostname.replace(/^www\./i, '');
     const title =
       typeof web.title === 'string' && web.title.trim()
         ? web.title.trim().slice(0, 140)
-        : domain;
+        : validated.domain;
 
-    citations.push({
-      title,
-      uri: normalizedUri,
-      domain,
-    });
-
-    if (citations.length >= 8) break;
+    if (citations.length < maxItems) {
+      citations.push({
+        title,
+        uri: validated.uri,
+        domain: validated.domain,
+        canonicalUri: validated.canonicalUri,
+        sourceType: 'web_search',
+      });
+    }
   }
 
-  return citations;
+  return { citations, chunkIndexToCanonicalUri, duplicateCount, unsafeCount };
+}
+
+/**
+ * Validates and deduplicates Google Search grounding citations.
+ */
+export function extractSafeCitationsFromChunks(rawChunks: unknown): GroundedCitation[] {
+  return extractSafeCitationsFromChunksWithStats(rawChunks, 8).citations;
+}
+
+export interface GeminiGroundingMetadataExtraction {
+  citations: GroundedCitation[];
+  searchQueries: string[];
+  claimSupports: GroundedClaimSupport[];
+  duplicateCount: number;
+  unsafeCount: number;
+  searchExecuted: boolean;
+}
+
+/**
+ * Extracts validated citations, executed web search queries, and claim-to-source
+ * attribution supports from Gemini `groundingMetadata`.
+ */
+export function extractGroundingDetailsFromGeminiMetadata(
+  rawMetadata: unknown,
+  maxItems = 8,
+): GeminiGroundingMetadataExtraction {
+  if (!rawMetadata || typeof rawMetadata !== 'object') {
+    return {
+      citations: [],
+      searchQueries: [],
+      claimSupports: [],
+      duplicateCount: 0,
+      unsafeCount: 0,
+      searchExecuted: false,
+    };
+  }
+
+  const meta = rawMetadata as {
+    webSearchQueries?: unknown;
+    groundingChunks?: unknown;
+    groundingSupports?: unknown;
+    searchEntryPoint?: unknown;
+  };
+
+  const searchQueries: string[] = [];
+  if (Array.isArray(meta.webSearchQueries)) {
+    const seenQueries = new Set<string>();
+    for (const q of meta.webSearchQueries) {
+      if (typeof q !== 'string') continue;
+      const clean = q.replace(/\s+/g, ' ').trim().slice(0, 200);
+      if (!clean) continue;
+      const key = clean.toLowerCase();
+      if (seenQueries.has(key)) continue;
+      seenQueries.add(key);
+      searchQueries.push(clean);
+    }
+  }
+
+  const chunkResult = extractSafeCitationsFromChunksWithStats(meta.groundingChunks, maxItems);
+  const byCanonical = new Map<string, { idx: number; citation: GroundedCitation }>();
+  chunkResult.citations.forEach((c, idx) => {
+    if (c.canonicalUri) {
+      byCanonical.set(c.canonicalUri, { idx, citation: c });
+    }
+  });
+
+  const claimSupports: GroundedClaimSupport[] = [];
+  if (Array.isArray(meta.groundingSupports)) {
+    for (const rawSupport of meta.groundingSupports) {
+      if (!rawSupport || typeof rawSupport !== 'object') continue;
+      const sup = rawSupport as {
+        segment?: { text?: unknown };
+        groundingChunkIndices?: unknown;
+        confidenceScores?: unknown;
+      };
+      const claimText =
+        typeof sup.segment?.text === 'string'
+          ? sup.segment.text.replace(/\s+/g, ' ').trim().slice(0, 320)
+          : '';
+      const rawIndices = Array.isArray(sup.groundingChunkIndices)
+        ? sup.groundingChunkIndices.filter((n): n is number => typeof n === 'number' && n >= 0)
+        : [];
+      if (rawIndices.length === 0) continue;
+
+      const matchedIndices: number[] = [];
+      const matchedUris: string[] = [];
+      const seenMatched = new Set<number>();
+
+      for (const chunkIdx of rawIndices) {
+        const canonical = chunkResult.chunkIndexToCanonicalUri.get(chunkIdx);
+        if (!canonical) continue;
+        const found = byCanonical.get(canonical);
+        if (!found || seenMatched.has(found.idx)) continue;
+        seenMatched.add(found.idx);
+        matchedIndices.push(found.idx);
+        matchedUris.push(found.citation.uri);
+        found.citation.supportedClaimCount = (found.citation.supportedClaimCount ?? 0) + 1;
+      }
+
+      if (matchedIndices.length === 0) continue;
+
+      const scores = Array.isArray(sup.confidenceScores)
+        ? sup.confidenceScores.filter((s): s is number => typeof s === 'number' && Number.isFinite(s))
+        : [];
+      const confidenceScore =
+        scores.length > 0
+          ? Number((scores.reduce((a, b) => a + b, 0) / scores.length).toFixed(3))
+          : undefined;
+
+      claimSupports.push({
+        claimText: claimText || '(grounded claim segment)',
+        citationIndices: matchedIndices,
+        citationUris: matchedUris,
+        ...(confidenceScore !== undefined ? { confidenceScore } : {}),
+      });
+    }
+  }
+
+  const hasRawChunks = Array.isArray(meta.groundingChunks) && meta.groundingChunks.length > 0;
+  const searchExecuted =
+    searchQueries.length > 0 ||
+    chunkResult.citations.length > 0 ||
+    hasRawChunks ||
+    Boolean(meta.searchEntryPoint);
+
+  return {
+    citations: chunkResult.citations,
+    searchQueries,
+    claimSupports,
+    duplicateCount: chunkResult.duplicateCount,
+    unsafeCount: chunkResult.unsafeCount,
+    searchExecuted,
+  };
 }
 
 /**
@@ -878,35 +1158,83 @@ export function validateModelContextConstraints(params: {
 
 
 /**
- * Deduplicates and caps grounded web citations to a maximum of 8 unique URIs.
+ * Deduplicates and caps grounded web citations to a maximum of 8 unique canonical URIs.
+ * Merges supported claim counts when an identical canonical source is seen across chunks,
+ * and prioritizes sources with verified claim-to-source support while preserving retrieval order on ties.
  */
 export function mergeUniqueCitations(
   existing: GroundedCitation[],
   incoming: GroundedCitation[],
   maxItems = 8,
 ): GroundedCitation[] {
-  const seen = new Set(existing.map((c) => c.uri));
-  const merged = [...existing];
-  for (const item of incoming) {
-    if (!item?.uri || seen.has(item.uri)) continue;
-    seen.add(item.uri);
-    merged.push(item);
-    if (merged.length >= maxItems) break;
+  const byKey = new Map<string, GroundedCitation>();
+  const order: string[] = [];
+
+  const ingest = (item: GroundedCitation | undefined) => {
+    if (!item?.uri) return;
+    const validated = validateAndCanonicalizeCitationUrl(item.uri);
+    if (!validated) return;
+    const key = item.canonicalUri || validated.canonicalUri;
+    const prev = byKey.get(key);
+    if (prev) {
+      const mergedClaims = Math.max(
+        prev.supportedClaimCount ?? 0,
+        item.supportedClaimCount ?? 0,
+      );
+      if (mergedClaims > 0) {
+        prev.supportedClaimCount = mergedClaims;
+      }
+      if ((!prev.title || prev.title === prev.domain) && item.title && item.title !== validated.domain) {
+        prev.title = item.title;
+      }
+      return;
+    }
+    const normalized: GroundedCitation = {
+      title: item.title || validated.domain,
+      uri: validated.uri,
+      domain: item.domain || validated.domain,
+      canonicalUri: validated.canonicalUri,
+      ...(typeof item.supportedClaimCount === 'number' && item.supportedClaimCount > 0
+        ? { supportedClaimCount: item.supportedClaimCount }
+        : {}),
+      ...(item.sourceType ? { sourceType: item.sourceType } : {}),
+    };
+    byKey.set(key, normalized);
+    order.push(key);
+  };
+
+  for (const item of existing) ingest(item);
+  for (const item of incoming) ingest(item);
+
+  const list = order.map((k, idx) => ({ item: byKey.get(k)!, idx }));
+  // Rank claim-backed citations ahead of unsupported chunks while preserving original order on ties
+  const hasAnyClaimCounts = list.some((x) => (x.item.supportedClaimCount ?? 0) > 0);
+  if (hasAnyClaimCounts) {
+    list.sort((a, b) => {
+      const diff = (b.item.supportedClaimCount ?? 0) - (a.item.supportedClaimCount ?? 0);
+      return diff !== 0 ? diff : a.idx - b.idx;
+    });
   }
-  return merged;
+
+  return list.slice(0, maxItems).map((x) => x.item);
 }
 
 /**
  * Sanitizes raw citation URLs or `{ title, url }` search result objects (e.g., from Perplexity)
- * into safe `GroundedCitation[]` records restricted to `http:` / `https:` URLs.
+ * into safe `GroundedCitation[]` records restricted to safe public `http:` / `https:` URLs
+ * with canonical deduplication.
  */
-export function extractSafeCitationsFromUrlList(
+export function extractSafeCitationsFromUrlListWithStats(
   rawItems: unknown,
   maxItems = 8,
-): GroundedCitation[] {
-  if (!Array.isArray(rawItems)) return [];
+): { citations: GroundedCitation[]; duplicateCount: number; unsafeCount: number } {
+  if (!Array.isArray(rawItems)) {
+    return { citations: [], duplicateCount: 0, unsafeCount: 0 };
+  }
   const seen = new Set<string>();
   const citations: GroundedCitation[] = [];
+  let duplicateCount = 0;
+  let unsafeCount = 0;
 
   for (const entry of rawItems) {
     let rawUrl = '';
@@ -927,31 +1255,115 @@ export function extractSafeCitationsFromUrlList(
 
     if (!rawUrl) continue;
 
-    let parsed: URL;
-    try {
-      parsed = new URL(rawUrl);
-    } catch {
+    const validated = validateAndCanonicalizeCitationUrl(rawUrl);
+    if (!validated) {
+      unsafeCount += 1;
       continue;
     }
 
-    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    if (seen.has(validated.canonicalUri)) {
+      duplicateCount += 1;
       continue;
     }
+    seen.add(validated.canonicalUri);
 
-    const normalizedUri = parsed.toString();
-    if (seen.has(normalizedUri)) continue;
-    seen.add(normalizedUri);
-
-    const domain = parsed.hostname.replace(/^www\./i, '');
-    citations.push({
-      title: rawTitle ? rawTitle.slice(0, 140) : domain,
-      uri: normalizedUri,
-      domain,
-    });
-
-    if (citations.length >= maxItems) break;
+    if (citations.length < maxItems) {
+      citations.push({
+        title: rawTitle ? rawTitle.slice(0, 140) : validated.domain,
+        uri: validated.uri,
+        domain: validated.domain,
+        canonicalUri: validated.canonicalUri,
+        sourceType: 'web_search',
+      });
+    }
   }
 
-  return citations;
+  return { citations, duplicateCount, unsafeCount };
+}
+
+export function extractSafeCitationsFromUrlList(
+  rawItems: unknown,
+  maxItems = 8,
+): GroundedCitation[] {
+  return extractSafeCitationsFromUrlListWithStats(rawItems, maxItems).citations;
+}
+
+/**
+ * Audits inline URLs emitted inside model response text against verified retrieved citations
+ * and user-attached webpage URLs. Detects potentially fabricated/unretrieved URLs without
+ * ever promoting model-generated URLs into verified citations.
+ */
+export function auditGroundedResponseUrls(
+  responseText: string,
+  verifiedCitations: GroundedCitation[],
+  attachedUrlSources: string[] = [],
+): { unverifiedUrlsInText: string[]; matchedVerifiedUrls: string[] } {
+  if (!responseText) {
+    return { unverifiedUrlsInText: [], matchedVerifiedUrls: [] };
+  }
+
+  const verifiedCanonical = new Set<string>();
+  const vertexRedirectPublisherDomains = new Set<string>();
+
+  for (const cite of verifiedCitations) {
+    const validated = validateAndCanonicalizeCitationUrl(cite.uri);
+    if (validated) {
+      verifiedCanonical.add(cite.canonicalUri || validated.canonicalUri);
+      // Gemini Google Search grounding returns vertexaisearch.cloud.google.com redirect URIs
+      // whose `title` carries the actual publisher domain (e.g. "nodejs.org").
+      if (validated.domain === 'vertexaisearch.cloud.google.com' && cite.title) {
+        const titleDomain = cite.title
+          .trim()
+          .toLowerCase()
+          .replace(/^https?:\/\//, '')
+          .replace(/^www\./, '')
+          .split('/')[0];
+        if (/^[a-z0-9.-]+\.[a-z]{2,}$/i.test(titleDomain)) {
+          vertexRedirectPublisherDomains.add(titleDomain);
+        }
+      }
+    }
+  }
+
+  for (const rawAttached of attachedUrlSources) {
+    const validated = validateAndCanonicalizeCitationUrl(rawAttached);
+    if (validated) {
+      verifiedCanonical.add(validated.canonicalUri);
+    }
+  }
+
+  // Extract inline URLs from Markdown links and bare http(s) references
+  const urlMatches = responseText.match(/https?:\/\/[^\s<>()[\]"'`]+/gi) || [];
+  const seenFound = new Set<string>();
+  const unverifiedUrlsInText: string[] = [];
+  const matchedVerifiedUrls: string[] = [];
+
+  for (const raw of urlMatches) {
+    const cleaned = raw.replace(/[.,;:!?)]+$/, '');
+    const validated = validateAndCanonicalizeCitationUrl(cleaned);
+    const dedupeKey = validated?.canonicalUri || cleaned.toLowerCase();
+    if (seenFound.has(dedupeKey)) continue;
+    seenFound.add(dedupeKey);
+
+    if (!validated) {
+      unverifiedUrlsInText.push(cleaned);
+      continue;
+    }
+
+    const matchesExact = verifiedCanonical.has(validated.canonicalUri);
+    const matchesVertexPublisher =
+      vertexRedirectPublisherDomains.has(validated.domain) ||
+      Array.from(vertexRedirectPublisherDomains).some((d) =>
+        validated.domain.endsWith(`.${d}`),
+      );
+
+    if (matchesExact || matchesVertexPublisher) {
+      matchedVerifiedUrls.push(validated.uri);
+    } else {
+      unverifiedUrlsInText.push(validated.uri);
+    }
+  }
+
+  return { unverifiedUrlsInText, matchedVerifiedUrls };
 }
 

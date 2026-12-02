@@ -1,11 +1,12 @@
 import { GoogleGenAI, ThinkingLevel, type Content } from '@google/genai';
 import {
-  extractSafeCitationsFromChunks,
-  extractSafeCitationsFromUrlList,
+  extractGroundingDetailsFromGeminiMetadata,
+  extractSafeCitationsFromUrlListWithStats,
   formatContentsForGemini,
   formatMessagesForAnthropic,
   formatMessagesForOpenAI,
   type GroundedCitation,
+  type GroundedClaimSupport,
   mergeUniqueCitations,
 } from '../contextBudget.ts';
 import {
@@ -533,12 +534,16 @@ async function streamOpenAICompatibleChat(
     }
     ttftMs = Date.now() - startedAt;
     opts.callbacks?.onDelta?.(rawText, rawText);
-    const citations = opts.extractPerplexityCitations
-      ? mergeUniqueCitations(
-          extractSafeCitationsFromUrlList(data.search_results),
-          extractSafeCitationsFromUrlList(data.citations),
-        )
-      : [];
+    let citations: GroundedCitation[] = [];
+    let unsafeCitationsRejected = 0;
+    let duplicateCitationsFiltered = 0;
+    if (opts.extractPerplexityCitations) {
+      const fromSearch = extractSafeCitationsFromUrlListWithStats(data.search_results);
+      const fromList = extractSafeCitationsFromUrlListWithStats(data.citations);
+      unsafeCitationsRejected = fromSearch.unsafeCount + fromList.unsafeCount;
+      duplicateCitationsFiltered = fromSearch.duplicateCount + fromList.duplicateCount;
+      citations = mergeUniqueCitations(fromSearch.citations, fromList.citations);
+    }
     if (citations.length > 0) {
       opts.callbacks?.onCitations?.(citations);
     }
@@ -552,6 +557,13 @@ async function streamOpenAICompatibleChat(
       ...(observedUpstreamModel ? { actualModel: observedUpstreamModel } : {}),
       latencyMs: Date.now() - startedAt,
       ttftMs,
+      ...(opts.extractPerplexityCitations
+        ? {
+            searchExecuted: citations.length > 0,
+            unsafeCitationsRejected,
+            duplicateCitationsFiltered,
+          }
+        : {}),
     };
   }
 
@@ -560,6 +572,8 @@ async function streamOpenAICompatibleChat(
   let lineBuffer = '';
   let fullText = '';
   let citations: GroundedCitation[] = [];
+  let unsafeCitationsRejected = 0;
+  let duplicateCitationsFiltered = 0;
   const thinkStripper = opts.stripThinkTags ? createThinkTagStripper() : null;
 
   const emitVisible = (piece: string) => {
@@ -614,11 +628,13 @@ async function streamOpenAICompatibleChat(
           }
 
           if (opts.extractPerplexityCitations) {
-            const fromSearch = extractSafeCitationsFromUrlList(parsed.search_results);
-            const fromList = extractSafeCitationsFromUrlList(parsed.citations);
+            const fromSearch = extractSafeCitationsFromUrlListWithStats(parsed.search_results);
+            const fromList = extractSafeCitationsFromUrlListWithStats(parsed.citations);
+            unsafeCitationsRejected += fromSearch.unsafeCount + fromList.unsafeCount;
+            duplicateCitationsFiltered += fromSearch.duplicateCount + fromList.duplicateCount;
             const merged = mergeUniqueCitations(citations, [
-              ...fromSearch,
-              ...fromList,
+              ...fromSearch.citations,
+              ...fromList.citations,
             ]);
             if (merged.length > citations.length) {
               citations = merged;
@@ -681,6 +697,13 @@ async function streamOpenAICompatibleChat(
     ...(observedUpstreamModel ? { actualModel: observedUpstreamModel } : {}),
     latencyMs: Date.now() - startedAt,
     ttftMs,
+    ...(opts.extractPerplexityCitations
+      ? {
+          searchExecuted: citations.length > 0,
+          unsafeCitationsRejected,
+          duplicateCitationsFiltered,
+        }
+      : {}),
   };
 }
 
@@ -797,6 +820,13 @@ export class GeminiAdapter implements LLMProviderAdapter {
 
     let fullText = '';
     let citations: GroundedCitation[] = [];
+    const searchQuerySet = new Set<string>();
+    const searchQueries: string[] = [];
+    const claimSupports: GroundedClaimSupport[] = [];
+    const seenSupportKeys = new Set<string>();
+    let searchExecuted = false;
+    let unsafeCitationsRejected = 0;
+    let duplicateCitationsFiltered = 0;
 
     let abortReject: ((err: Error) => void) | null = null;
     const onSignalAbort = () => {
@@ -842,16 +872,40 @@ export class GeminiAdapter implements LLMProviderAdapter {
           callbacks?.onDelta?.(delta, fullText);
         }
 
-        const groundingChunks =
-          chunk.candidates?.[0]?.groundingMetadata?.groundingChunks;
-        if (Array.isArray(groundingChunks) && groundingChunks.length > 0) {
-          const nextCitations = mergeUniqueCitations(
-            citations,
-            extractSafeCitationsFromChunks(groundingChunks),
-          );
-          if (nextCitations.length > citations.length) {
-            citations = nextCitations;
-            callbacks?.onCitations?.(citations);
+        const groundingMetadata = chunk.candidates?.[0]?.groundingMetadata;
+        if (groundingMetadata) {
+          const extracted = extractGroundingDetailsFromGeminiMetadata(groundingMetadata, 8);
+          if (extracted.searchExecuted) {
+            searchExecuted = true;
+          }
+          unsafeCitationsRejected += extracted.unsafeCount;
+          duplicateCitationsFiltered += extracted.duplicateCount;
+
+          for (const q of extracted.searchQueries) {
+            const lower = q.toLowerCase();
+            if (!searchQuerySet.has(lower)) {
+              searchQuerySet.add(lower);
+              searchQueries.push(q);
+            }
+          }
+
+          for (const support of extracted.claimSupports) {
+            const supKey = `${support.claimText}::${support.citationUris.join('|')}`;
+            if (!seenSupportKeys.has(supKey)) {
+              seenSupportKeys.add(supKey);
+              claimSupports.push(support);
+            }
+          }
+
+          if (extracted.citations.length > 0) {
+            const prevCount = citations.length;
+            const prevClaimSum = citations.reduce((s, c) => s + (c.supportedClaimCount ?? 0), 0);
+            const nextCitations = mergeUniqueCitations(citations, extracted.citations, 8);
+            const nextClaimSum = nextCitations.reduce((s, c) => s + (c.supportedClaimCount ?? 0), 0);
+            if (nextCitations.length > prevCount || nextClaimSum > prevClaimSum) {
+              citations = nextCitations;
+              callbacks?.onCitations?.(citations);
+            }
           }
         }
       }
@@ -883,6 +937,15 @@ export class GeminiAdapter implements LLMProviderAdapter {
       actualModel: requestedModel,
       latencyMs: Date.now() - startedAt,
       ttftMs,
+      ...(req.useWebSearch
+        ? {
+            searchExecuted,
+            searchQueries,
+            claimSupports,
+            unsafeCitationsRejected,
+            duplicateCitationsFiltered,
+          }
+        : {}),
     };
   }
 }

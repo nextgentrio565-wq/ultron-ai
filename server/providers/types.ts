@@ -1,11 +1,13 @@
 import type {
   AttachmentPayload,
   GroundedCitation,
+  GroundedClaimSupport,
   HistoryItem,
+  ResearchGroundingReport,
   SkillPayload,
 } from '../contextBudget.ts';
 
-export type { GroundedCitation };
+export type { GroundedCitation, GroundedClaimSupport, ResearchGroundingReport };
 
 export type ProviderId =
   | 'gemini'
@@ -303,6 +305,16 @@ export interface ProviderStreamResult {
   actualModel?: string;
   latencyMs?: number;
   ttftMs?: number;
+  /** True when the provider actually executed web search / returned grounding metadata; false when search was enabled but did not run. */
+  searchExecuted?: boolean;
+  /** Actual search queries executed by the grounded search tool (if reported by the provider). */
+  searchQueries?: string[];
+  /** Claim-to-source attribution links extracted from provider grounding supports. */
+  claimSupports?: GroundedClaimSupport[];
+  /** Count of unsafe/private/malformed citation URLs rejected during extraction. */
+  unsafeCitationsRejected?: number;
+  /** Count of duplicate citation URLs collapsed during extraction. */
+  duplicateCitationsFiltered?: number;
 }
 
 export interface AdapterCapabilities {

@@ -41,6 +41,29 @@ export interface ValidatedPublicUrl {
   pinnedAddress: ResolvedPublicAddress;
 }
 
+export type UrlFetchErrorCode =
+  | 'validation_error'
+  | 'ssrf_blocked'
+  | 'dns_error'
+  | 'timeout'
+  | 'aborted'
+  | 'upstream_http_error'
+  | 'unsupported_content'
+  | 'network_error'
+  | 'too_many_redirects';
+
+export class UrlFetchError extends Error {
+  readonly code: UrlFetchErrorCode;
+  readonly upstreamStatus?: number;
+
+  constructor(code: UrlFetchErrorCode, message: string, upstreamStatus?: number) {
+    super(message);
+    this.name = 'UrlFetchError';
+    this.code = code;
+    this.upstreamStatus = upstreamStatus;
+  }
+}
+
 export type DnsAllLookupFn = (
   hostname: string,
 ) => Promise<Array<{ address: string; family: number }>>;
@@ -234,7 +257,7 @@ async function lookupWithTimeout(
   signal?: AbortSignal,
 ): Promise<Array<{ address: string; family: number }>> {
   if (signal?.aborted) {
-    throw new Error('Request aborted while resolving URL.');
+    throw new UrlFetchError('aborted', 'Request aborted while resolving URL.');
   }
 
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -242,10 +265,11 @@ async function lookupWithTimeout(
 
   const timeoutPromise = new Promise<never>((_, reject) => {
     timer = setTimeout(() => {
-      reject(new Error('DNS lookup timed out while validating URL.'));
+      reject(new UrlFetchError('timeout', 'DNS lookup timed out while validating URL.'));
     }, timeoutMs);
     if (signal) {
-      onAbort = () => reject(new Error('Request aborted while resolving URL.'));
+      onAbort = () =>
+        reject(new UrlFetchError('aborted', 'Request aborted while resolving URL.'));
       signal.addEventListener('abort', onAbort, { once: true });
     }
   });
@@ -268,33 +292,39 @@ export async function resolveAndValidatePublicUrl(
   dnsTimeoutMs = DNS_TIMEOUT_MS,
 ): Promise<ValidatedPublicUrl> {
   if (signal?.aborted) {
-    throw new Error('Request aborted while validating URL.');
+    throw new UrlFetchError('aborted', 'Request aborted while validating URL.');
   }
 
   let parsed: URL;
   try {
     parsed = new URL(rawUrl.trim());
   } catch {
-    throw new Error('Please enter a valid http(s) URL.');
+    throw new UrlFetchError('validation_error', 'Please enter a valid http(s) URL.');
   }
 
   if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-    throw new Error('Only http and https URLs are supported.');
+    throw new UrlFetchError('validation_error', 'Only http and https URLs are supported.');
   }
   if (githubOnly && parsed.protocol !== 'https:') {
-    throw new Error('GitHub skill URLs must use https.');
+    throw new UrlFetchError('validation_error', 'GitHub skill URLs must use https.');
   }
   if (parsed.username || parsed.password) {
-    throw new Error('URLs with embedded credentials are not permitted.');
+    throw new UrlFetchError('validation_error', 'URLs with embedded credentials are not permitted.');
   }
 
   // Restrict outbound requests to standard web ports (prevent internal service port scanning)
   if (githubOnly) {
     if (parsed.port && parsed.port !== '443') {
-      throw new Error('GitHub skill URLs must use standard HTTPS port 443.');
+      throw new UrlFetchError(
+        'validation_error',
+        'GitHub skill URLs must use standard HTTPS port 443.',
+      );
     }
   } else if (parsed.port && !ALLOWED_WEB_PORTS.has(parsed.port)) {
-    throw new Error('Only standard HTTP (80) and HTTPS (443) ports are permitted.');
+    throw new UrlFetchError(
+      'validation_error',
+      'Only standard HTTP (80) and HTTPS (443) ports are permitted.',
+    );
   }
 
   const rawHost = stripIpv6Brackets(parsed.hostname.toLowerCase());
@@ -308,17 +338,26 @@ export async function resolveAndValidatePublicUrl(
     normalizedHost === 'metadata.google.internal' ||
     normalizedHost === 'metadata'
   ) {
-    throw new Error('Private or internal network addresses are not permitted.');
+    throw new UrlFetchError(
+      'ssrf_blocked',
+      'Private or internal network addresses are not permitted.',
+    );
   }
 
   if (githubOnly && !GITHUB_ALLOWED_HOSTS.has(normalizedHost)) {
-    throw new Error('Only public github.com or raw.githubusercontent.com URLs are allowed for skills.');
+    throw new UrlFetchError(
+      'validation_error',
+      'Only public github.com or raw.githubusercontent.com URLs are allowed for skills.',
+    );
   }
 
   const ipVersion = net.isIP(normalizedHost);
   if (ipVersion === 4 || ipVersion === 6) {
     if (isBlockedIp(normalizedHost)) {
-      throw new Error('Private or loopback IP addresses are not permitted.');
+      throw new UrlFetchError(
+        'ssrf_blocked',
+        'Private or loopback IP addresses are not permitted.',
+      );
     }
     return {
       url: parsed,
@@ -334,16 +373,25 @@ export async function resolveAndValidatePublicUrl(
     addresses = await lookupWithTimeout(normalizedHost, lookupAll, dnsTimeoutMs, signal);
   } catch (err) {
     if (
+      err instanceof UrlFetchError &&
+      (err.code === 'timeout' || err.code === 'aborted')
+    ) {
+      throw err;
+    }
+    if (
       err instanceof Error &&
       (err.message.includes('timed out') || err.message.includes('aborted'))
     ) {
       throw err;
     }
-    throw new Error(`Could not resolve hostname: ${normalizedHost}`);
+    throw new UrlFetchError('dns_error', `Could not resolve hostname: ${normalizedHost}`);
   }
 
   if (!addresses.length || addresses.some((entry) => isBlockedIp(entry.address))) {
-    throw new Error('Target host resolves to a restricted network address.');
+    throw new UrlFetchError(
+      'ssrf_blocked',
+      'Target host resolves to a restricted network address.',
+    );
   }
 
   // Prefer validated IPv4 when available, otherwise validated IPv6
@@ -352,7 +400,10 @@ export async function resolveAndValidatePublicUrl(
     addresses.find((entry) => (entry.family === 4 || entry.family === 6) && net.isIP(entry.address) > 0);
 
   if (!chosen) {
-    throw new Error('Target host did not resolve to a valid public IP address.');
+    throw new UrlFetchError(
+      'dns_error',
+      'Target host did not resolve to a valid public IP address.',
+    );
   }
 
   return {
@@ -413,7 +464,7 @@ function executePinnedHttpRequest(
   signal?: AbortSignal,
 ): Promise<PinnedHttpResponse> {
   if (signal?.aborted) {
-    return Promise.reject(new Error('Request aborted while fetching URL.'));
+    return Promise.reject(new UrlFetchError('aborted', 'Request aborted while fetching URL.'));
   }
 
   return new Promise<PinnedHttpResponse>((resolve, reject) => {
@@ -488,12 +539,12 @@ function executePinnedHttpRequest(
       : http.request(baseOptions);
 
     const deadlineTimer = setTimeout(() => {
-      req.destroy(new Error('Request timed out while fetching URL.'));
+      req.destroy(new UrlFetchError('timeout', 'Request timed out while fetching URL.'));
     }, timeoutMs);
 
     if (signal) {
       onAbort = () => {
-        req.destroy(new Error('Request aborted while fetching URL.'));
+        req.destroy(new UrlFetchError('aborted', 'Request aborted while fetching URL.'));
       };
       signal.addEventListener('abort', onAbort, { once: true });
     }
@@ -503,13 +554,23 @@ function executePinnedHttpRequest(
       socket.on('connect', () => {
         const remote = socket.remoteAddress;
         if (remote && isBlockedIp(remote)) {
-          req.destroy(new Error('Outbound connection resolved to a blocked network address.'));
+          req.destroy(
+            new UrlFetchError(
+              'ssrf_blocked',
+              'Outbound connection resolved to a blocked network address.',
+            ),
+          );
         }
       });
     });
 
     req.on('error', (err) => {
-      finishError(err instanceof Error ? err : new Error(String(err)));
+      if (err instanceof UrlFetchError) {
+        finishError(err);
+      } else {
+        const msg = err instanceof Error ? err.message : String(err);
+        finishError(new UrlFetchError('network_error', msg));
+      }
     });
 
     req.on('response', (res) => {
@@ -530,7 +591,10 @@ function executePinnedHttpRequest(
       if (statusCode >= 200 && statusCode < 300 && isBlockedBinaryContentType(res.headers['content-type'])) {
         res.destroy();
         finishError(
-          new Error('Unsupported binary content type. Only text, HTML, Markdown, and JSON pages can be read.'),
+          new UrlFetchError(
+            'unsupported_content',
+            'Unsupported binary content type. Only text, HTML, Markdown, and JSON pages can be read.',
+          ),
         );
         return;
       }
@@ -568,7 +632,12 @@ function executePinnedHttpRequest(
 
       res.on('error', (err) => {
         if (!truncated) {
-          finishError(err instanceof Error ? err : new Error(String(err)));
+          if (err instanceof UrlFetchError) {
+            finishError(err);
+          } else {
+            const msg = err instanceof Error ? err.message : String(err);
+            finishError(new UrlFetchError('network_error', msg));
+          }
         }
       });
     });
@@ -582,7 +651,7 @@ export async function safeFetchText(
   options: SafeFetchOptions = {},
 ): Promise<{ text: string; finalUrl: string; contentType: string }> {
   if (options.signal?.aborted) {
-    throw new Error('Request aborted while fetching URL.');
+    throw new UrlFetchError('aborted', 'Request aborted while fetching URL.');
   }
 
   let currentUrl = options.githubOnly ? normalizeGitHubRawUrl(rawUrl) : rawUrl.trim();
@@ -593,7 +662,7 @@ export async function safeFetchText(
 
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
     if (options.signal?.aborted) {
-      throw new Error('Request aborted while fetching URL.');
+      throw new UrlFetchError('aborted', 'Request aborted while fetching URL.');
     }
 
     const { url: validated, pinnedAddress } = await resolveAndValidatePublicUrl(
@@ -610,32 +679,42 @@ export async function safeFetchText(
       const rawLocation = res.headers.location;
       const location = Array.isArray(rawLocation) ? rawLocation[0] : rawLocation;
       if (!location || !location.trim()) {
-        throw new Error('Redirect response missing Location header.');
+        throw new UrlFetchError('network_error', 'Redirect response missing Location header.');
       }
       let nextParsed: URL;
       try {
         nextParsed = new URL(location.trim(), validated);
       } catch {
-        throw new Error('Redirect destination URL is malformed.');
+        throw new UrlFetchError('validation_error', 'Redirect destination URL is malformed.');
       }
       if (nextParsed.protocol !== 'https:' && nextParsed.protocol !== 'http:') {
-        throw new Error('Unsafe redirect protocol is not permitted.');
+        throw new UrlFetchError('ssrf_blocked', 'Unsafe redirect protocol is not permitted.');
       }
       // Prevent protocol downgrade from HTTPS to HTTP on redirect
       if (validated.protocol === 'https:' && nextParsed.protocol === 'http:') {
-        throw new Error('Unsafe HTTPS-to-HTTP protocol downgrade on redirect is not permitted.');
+        throw new UrlFetchError(
+          'ssrf_blocked',
+          'Unsafe HTTPS-to-HTTP protocol downgrade on redirect is not permitted.',
+        );
       }
       currentUrl = nextParsed.toString();
       continue;
     }
 
     if (res.statusCode < 200 || res.statusCode >= 300) {
-      throw new Error(`Remote server responded with HTTP ${res.statusCode}.`);
+      throw new UrlFetchError(
+        'upstream_http_error',
+        `Remote server responded with HTTP ${res.statusCode}.`,
+        res.statusCode,
+      );
     }
 
     const rawContentType = res.headers['content-type'];
     if (isBlockedBinaryContentType(rawContentType)) {
-      throw new Error('Unsupported binary content type. Only text, HTML, Markdown, and JSON pages can be read.');
+      throw new UrlFetchError(
+        'unsupported_content',
+        'Unsupported binary content type. Only text, HTML, Markdown, and JSON pages can be read.',
+      );
     }
     const contentType =
       (Array.isArray(rawContentType) ? rawContentType[0] : rawContentType) || 'text/plain';
@@ -644,12 +723,76 @@ export async function safeFetchText(
     return { text, finalUrl: validated.toString(), contentType };
   }
 
-  throw new Error('Too many redirects while fetching URL.');
+  throw new UrlFetchError('too_many_redirects', 'Too many redirects while fetching URL.');
 }
 
-export function stripHtmlToCleanText(html: string): { title: string; content: string } {
+function extractHtmlMetaContent(html: string, attrNames: string[]): string | undefined {
+  for (const attrName of attrNames) {
+    const escaped = attrName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const patterns = [
+      new RegExp(
+        `<meta[^>]+(?:name|property)=["']${escaped}["'][^>]+content=["']([^"']+)["'][^>]*>`,
+        'i',
+      ),
+      new RegExp(
+        `<meta[^>]+content=["']([^"']+)["'][^>]+(?:name|property)=["']${escaped}["'][^>]*>`,
+        'i',
+      ),
+    ];
+    for (const pattern of patterns) {
+      const match = html.match(pattern);
+      if (match?.[1]?.trim()) {
+        return decodeBasicEntities(match[1]).trim();
+      }
+    }
+  }
+  return undefined;
+}
+
+export function stripHtmlToCleanText(html: string): {
+  title: string;
+  content: string;
+  description?: string;
+  publishedDate?: string;
+  canonicalUrl?: string;
+} {
   const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
   const title = titleMatch ? decodeBasicEntities(titleMatch[1]).trim().slice(0, 140) : '';
+
+  const description = extractHtmlMetaContent(html, ['description', 'og:description'])?.slice(
+    0,
+    300,
+  );
+  const metaPublished = extractHtmlMetaContent(html, [
+    'article:published_time',
+    'og:updated_time',
+    'article:modified_time',
+    'pubdate',
+    'publish-date',
+    'date',
+    'dc.date',
+    'dc.date.issued',
+  ]);
+  const timeMatch = !metaPublished
+    ? html.match(/<time[^>]+datetime=["']([^"']+)["'][^>]*>/i)
+    : null;
+  const rawPublishedDate = (metaPublished || timeMatch?.[1] || '').trim().slice(0, 64);
+  const publishedDate = rawPublishedDate || undefined;
+
+  const canonicalMatch =
+    html.match(/<link[^>]+rel=["']canonical["'][^>]+href=["']([^"']+)["'][^>]*>/i) ||
+    html.match(/<link[^>]+href=["']([^"']+)["'][^>]+rel=["']canonical["'][^>]*>/i);
+  let canonicalUrl: string | undefined;
+  if (canonicalMatch?.[1]) {
+    try {
+      const parsed = new URL(decodeBasicEntities(canonicalMatch[1]).trim());
+      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+        canonicalUrl = parsed.toString().slice(0, 400);
+      }
+    } catch {
+      canonicalUrl = undefined;
+    }
+  }
 
   const cleaned = html
     .replace(/<!--[\s\S]*?-->/g, ' ')
@@ -667,6 +810,9 @@ export function stripHtmlToCleanText(html: string): { title: string; content: st
   return {
     title,
     content: decoded.slice(0, 18_000),
+    ...(description ? { description } : {}),
+    ...(publishedDate ? { publishedDate } : {}),
+    ...(canonicalUrl ? { canonicalUrl } : {}),
   };
 }
 

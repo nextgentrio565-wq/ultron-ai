@@ -49,6 +49,7 @@ import {
   safeFetchText,
   sanitizeMarkdownSkill,
   stripHtmlToCleanText,
+  UrlFetchError,
 } from './server/urlSafety.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -1308,10 +1309,20 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
       const isHtml = contentType.includes('text/html') || text.trimStart().startsWith('<');
       const parsed = isHtml
         ? stripHtmlToCleanText(text)
-        : { title: new URL(finalUrl).hostname, content: text.slice(0, 18_000) };
+        : {
+            title: new URL(finalUrl).hostname,
+            content: text.slice(0, 18_000),
+            description: undefined,
+            publishedDate: undefined,
+            canonicalUrl: undefined,
+          };
 
       if (!parsed.content) {
-        res.status(422).json({ error: 'No readable text could be extracted from this page.' });
+        res.status(422).json({
+          error: 'No readable text could be extracted from this page.',
+          unreachable: false,
+          reason: 'empty_content',
+        });
         return;
       }
 
@@ -1319,15 +1330,54 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
         title: parsed.title || new URL(finalUrl).hostname,
         url: finalUrl,
         content: parsed.content,
+        ...(parsed.description ? { description: parsed.description } : {}),
+        ...(parsed.publishedDate ? { publishedDate: parsed.publishedDate } : {}),
+        ...(parsed.canonicalUrl ? { canonicalUrl: parsed.canonicalUrl } : {}),
+        retrievedAt: new Date().toISOString(),
+        sourceType: 'fetched_url',
       });
     } catch (err) {
       if (guard.clientAborted() || res.headersSent) return;
       const message = redactSensitiveSecrets(
         err instanceof Error ? err.message : 'Unable to read webpage.',
       );
-      if (guard.timedOut() || /timed out/i.test(message)) {
-        res.status(504).json({ error: 'Reading the webpage timed out. Please try again.' });
+      if (
+        guard.timedOut() ||
+        (err instanceof UrlFetchError && err.code === 'timeout') ||
+        /timed out/i.test(message)
+      ) {
+        res.status(504).json({
+          error: 'Reading the webpage timed out. Please try again.',
+          unreachable: true,
+          reason: 'timeout',
+        });
         return;
+      }
+      if (err instanceof UrlFetchError) {
+        if (err.code === 'unsupported_content') {
+          res.status(422).json({
+            error: message,
+            unreachable: false,
+            reason: err.code,
+          });
+          return;
+        }
+        if (
+          err.code === 'dns_error' ||
+          err.code === 'upstream_http_error' ||
+          err.code === 'network_error' ||
+          err.code === 'too_many_redirects'
+        ) {
+          res.status(502).json({
+            error: message,
+            unreachable: true,
+            reason: err.code,
+            ...(typeof err.upstreamStatus === 'number'
+              ? { upstreamStatus: err.upstreamStatus }
+              : {}),
+          });
+          return;
+        }
       }
       res.status(400).json({ error: message });
     } finally {
