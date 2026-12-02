@@ -689,41 +689,186 @@ test('Secrets & OAuth', 'redacts provider keys and tokens from errors/logs and e
   }
 });
 
-test('Bounded Rate Store', 'consumeEndpointRateLimit enforces sliding window recovery cleanly', async () => {
+test('Bounded Rate Store', 'consumeEndpointRateLimit enforces sliding window recovery cleanly and NEVER silently evicts active records under bucket saturation', async () => {
   resetRateLimitStoresForTesting();
-  const fakeReq = {
-    ip: '198.51.100.77',
-    header: () => undefined,
-  } as unknown as import('express').Request;
+  const makeReq = (ip: string) =>
+    ({
+      ip,
+      header: () => undefined,
+    }) as unknown as import('express').Request;
 
   const t0 = 1_700_000_000_000;
-  const r1 = await consumeEndpointRateLimit('unit-window', fakeReq, {
+  const reqA = makeReq('198.51.100.77');
+  const reqB = makeReq('198.51.100.78');
+  const reqC = makeReq('198.51.100.79');
+
+  // Caller A exhausts its 2-request quota in a store capped at maxBuckets: 2
+  const a1 = await consumeEndpointRateLimit('unit-window', reqA, {
     maxRequests: 2,
     windowMs: 10_000,
     nowMs: t0,
+    maxBuckets: 2,
   });
-  const r2 = await consumeEndpointRateLimit('unit-window', fakeReq, {
+  const a2 = await consumeEndpointRateLimit('unit-window', reqA, {
     maxRequests: 2,
     windowMs: 10_000,
     nowMs: t0 + 1000,
+    maxBuckets: 2,
   });
-  const r3 = await consumeEndpointRateLimit('unit-window', fakeReq, {
+  const a3 = await consumeEndpointRateLimit('unit-window', reqA, {
     maxRequests: 2,
     windowMs: 10_000,
     nowMs: t0 + 2000,
+    maxBuckets: 2,
   });
-  const r4 = await consumeEndpointRateLimit('unit-window', fakeReq, {
+  assert.equal(a1.ok, true);
+  assert.equal(a2.ok, true);
+  assert.equal(a3.ok, false);
+  assert.equal(a3.status, 429);
+  assert.equal(a3.retryAfterSec, 8);
+
+  // Caller B fills the 2nd bucket slot while Caller A is still active
+  const b1 = await consumeEndpointRateLimit('unit-window', reqB, {
+    maxRequests: 2,
+    windowMs: 10_000,
+    nowMs: t0 + 2500,
+    maxBuckets: 2,
+  });
+  assert.equal(b1.ok, true);
+
+  // Caller C arrives while both A and B are active at maxBuckets=2:
+  // Store MUST fail closed with 429 and MUST NOT evict Caller A's active quota record!
+  const c1 = await consumeEndpointRateLimit('unit-window', reqC, {
+    maxRequests: 2,
+    windowMs: 10_000,
+    nowMs: t0 + 3000,
+    maxBuckets: 2,
+  });
+  assert.equal(c1.ok, false);
+  assert.equal(c1.status, 429, 'Saturated active bucket store must fail closed with 429');
+
+  // Verify Caller A was NOT evicted and remains rate-limited at t0 + 3500
+  const a4StillBlocked = await consumeEndpointRateLimit('unit-window', reqA, {
+    maxRequests: 2,
+    windowMs: 10_000,
+    nowMs: t0 + 3500,
+    maxBuckets: 2,
+  });
+  assert.equal(a4StillBlocked.ok, false, 'Active record for Caller A must never be evicted early');
+  assert.equal(a4StillBlocked.status, 429);
+
+  // Once both A's window (t0+1000) and B's window (t0+2500) expire (> t0+12_500), expired buckets are pruned and both A and C succeed
+  const a5Recovered = await consumeEndpointRateLimit('unit-window', reqA, {
     maxRequests: 2,
     windowMs: 10_000,
     nowMs: t0 + 11_000,
+    maxBuckets: 2,
+  });
+  const c2Recovered = await consumeEndpointRateLimit('unit-window', reqC, {
+    maxRequests: 2,
+    windowMs: 10_000,
+    nowMs: t0 + 13_000,
+    maxBuckets: 2,
+  });
+  assert.equal(a5Recovered.ok, true);
+  assert.equal(c2Recovered.ok, true);
+});
+
+test('Media Stream & Async Error Handling', 'handles createReadStream errors before and after headers are sent on both full and Range paths, and routes pre-try async rejections to error middleware', async () => {
+  resetRateLimitStoresForTesting();
+  const { Readable } = await import('node:stream');
+
+  let streamMode: 'pre-header-error' | 'mid-stream-error' | 'pre-try-throw' = 'pre-header-error';
+
+  const srv = await startTestServer({
+    resolveMediaAssetPath: (assetId: string) => {
+      if (streamMode === 'pre-try-throw') {
+        throw new Error('Simulated unexpected pre-try failure in resolveMediaAssetPath');
+      }
+      return {
+        assetId,
+        filePath: '/tmp/fake-asset.mp4',
+        mimeType: 'video/mp4',
+        ext: 'mp4',
+        size: 100,
+      };
+    },
+    createReadStream: ((_filePath: fs.PathLike, options?: unknown) => {
+      const isRange = Boolean(options && typeof options === 'object' && 'start' in options);
+      if (streamMode === 'pre-header-error') {
+        const s = new Readable({
+          read() {
+            // Do nothing; error emitted on next tick before any data chunk flushes headers
+          },
+        });
+        process.nextTick(() => {
+          s.emit('error', new Error(isRange ? 'Range disk read failure' : 'Full disk read failure'));
+        });
+        return s as unknown as fs.ReadStream;
+      }
+
+      // mid-stream-error: push first chunk so headers + partial body flush, then emit stream error
+      let pushed = false;
+      const s = new Readable({
+        read() {
+          if (!pushed) {
+            pushed = true;
+            this.push(Buffer.from('PARTIAL_MEDIA_BYTES'));
+            setTimeout(() => {
+              this.emit('error', new Error(isRange ? 'Mid-stream range I/O error' : 'Mid-stream full I/O error'));
+            }, 15);
+          }
+        },
+      });
+      return s as unknown as fs.ReadStream;
+    }) as typeof fs.createReadStream,
   });
 
-  assert.equal(r1.ok, true);
-  assert.equal(r2.ok, true);
-  assert.equal(r3.ok, false);
-  assert.equal(r3.status, 429);
-  assert.equal(r3.retryAfterSec, 8);
-  assert.equal(r4.ok, true);
+  try {
+    // 1. Pre-header stream error on full asset path -> returns clean HTTP 500 JSON
+    streamMode = 'pre-header-error';
+    const fullPreErr = await fetch(`${srv.baseUrl}/api/media/assets/a1b2c3d4e5f6a1b2`);
+    assert.equal(fullPreErr.status, 500);
+    const fullPreJson = (await fullPreErr.json()) as { error?: string };
+    assert.match(fullPreJson.error || '', /Error streaming media asset/i);
+
+    // 2. Pre-header stream error on Range (206) path -> returns clean HTTP 500 JSON
+    const rangePreErr = await fetch(`${srv.baseUrl}/api/media/assets/a1b2c3d4e5f6a1b2`, {
+      headers: { Range: 'bytes=0-49' },
+    });
+    assert.equal(rangePreErr.status, 500);
+    const rangePreJson = (await rangePreErr.json()) as { error?: string };
+    assert.match(rangePreJson.error || '', /Error streaming media asset/i);
+
+    // 3. Mid-stream error AFTER headers/chunk sent on full asset path -> terminates stream cleanly without crashing server
+    streamMode = 'mid-stream-error';
+    try {
+      const fullMidRes = await fetch(`${srv.baseUrl}/api/media/assets/a1b2c3d4e5f6a1b2`);
+      await fullMidRes.text();
+    } catch {
+      // Expected premature socket/chunk close after headers were already flushed
+    }
+
+    // 4. Mid-stream error AFTER headers/chunk sent on Range (206) path -> terminates stream cleanly without crashing server
+    try {
+      const rangeMidRes = await fetch(`${srv.baseUrl}/api/media/assets/a1b2c3d4e5f6a1b2`, {
+        headers: { Range: 'bytes=0-49' },
+      });
+      await rangeMidRes.text();
+    } catch {
+      // Expected premature socket/chunk close after 206 headers were already flushed
+    }
+
+    // 5. Pre-try synchronous/async rejection inside asyncHandler route reaches central Express error middleware (HTTP 500 JSON)
+    streamMode = 'pre-try-throw';
+    const asyncErrRes = await fetch(`${srv.baseUrl}/api/media/assets/a1b2c3d4e5f6a1b2`);
+    assert.equal(asyncErrRes.status, 500);
+    assert.match(asyncErrRes.headers.get('content-type') || '', /application\/json/i);
+    const asyncErrJson = (await asyncErrRes.json()) as { error?: string };
+    assert.match(asyncErrJson.error || '', /unexpected server error/i);
+  } finally {
+    await srv.close();
+  }
 });
 
 async function runAll() {
@@ -749,3 +894,4 @@ async function runAll() {
 }
 
 void runAll();
+

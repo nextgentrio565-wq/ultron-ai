@@ -56,6 +56,8 @@ export interface EndpointRateLimitOptions extends CallerVerificationOptions {
   errorMessage?: string;
   /** Optional custom clock for deterministic tests. */
   nowMs?: number;
+  /** Optional custom bucket capacity cap for deterministic tests (defaults to MAX_BUCKETS_PER_ENDPOINT = 10,000). */
+  maxBuckets?: number;
 }
 
 /**
@@ -92,14 +94,17 @@ export function extractNormalizedClientIp(req: Request): string {
 /**
  * In-Memory Endpoint Rate-Limit Store.
  *
- * NOTE ON MULTI-INSTANCE & EVICTION LIMITATIONS:
- * 1. Distributed Scaling: State lives entirely in local Node memory. In a multi-instance
- *    horizontal scale-out (e.g. Cloud Run multi-container instances), counters are isolated
- *    per instance and do not share quota state across instances.
- * 2. Bucket Eviction: When `MAX_BUCKETS_PER_ENDPOINT` (10,000) is exceeded, oldest accessed
- *    buckets are evicted. While stale buckets are pruned first, an active client under extreme
- *    unique-IP flood conditions could theoretically have its rate-limit counter evicted early,
- *    resetting its window count. This is an intentional fail-open trade-off to protect server RAM.
+ * NOTE ON MULTI-INSTANCE & CAPACITY LIMITATIONS:
+ * 1. Distributed Scaling & Restart Persistence: State lives in local Node process memory.
+ *    A server restart clears in-memory buckets, and in a multi-instance horizontal scale-out
+ *    (e.g. multiple Cloud Run container instances), counters are isolated per instance unless
+ *    backed by external shared storage (such as Redis / Cloud Memorystore).
+ * 2. Active-Bucket Protection (No Silent Active Eviction): Each endpoint bucket store is capped
+ *    at `MAX_BUCKETS_PER_ENDPOINT` (10,000) to bound server RAM. When the cap is reached,
+ *    ONLY expired buckets (`requestTimestamps.length === 0 && updatedAt < cutoff`) are evicted.
+ *    Active records with timestamps in the current window are NEVER evicted to prevent quota-reset
+ *    bypasses. If all 10,000 buckets for an endpoint are simultaneously active within the current
+ *    window, new unrecorded callers fail closed with HTTP 429 until active windows expire.
  */
 const endpointRateStores = new Map<string, EndpointRateStore>();
 
@@ -305,28 +310,29 @@ export async function resolveCallerIdentity(
   };
 }
 
-function getOrCreateRecord(store: EndpointRateStore, key: string, now: number): RateLimitRecord {
+function getOrCreateRecord(
+  store: EndpointRateStore,
+  key: string,
+  now: number,
+  maxBuckets = MAX_BUCKETS_PER_ENDPOINT,
+): RateLimitRecord | null {
   const existing = store.buckets.get(key);
   if (existing) {
-    // Refresh insertion order for O(1) oldest-entry eviction under cap
-    store.buckets.delete(key);
-    store.buckets.set(key, existing);
     return existing;
   }
 
-  if (store.buckets.size >= MAX_BUCKETS_PER_ENDPOINT) {
+  if (store.buckets.size >= maxBuckets) {
     const cutoff = now - store.windowMs;
     for (const [candidateKey, record] of store.buckets.entries()) {
       record.requestTimestamps = record.requestTimestamps.filter((ts) => ts > cutoff);
-      if (record.requestTimestamps.length === 0 && record.updatedAt < cutoff) {
+      if (record.requestTimestamps.length === 0 && record.updatedAt <= cutoff) {
         store.buckets.delete(candidateKey);
       }
-      if (store.buckets.size < MAX_BUCKETS_PER_ENDPOINT) break;
+      if (store.buckets.size < maxBuckets) break;
     }
-    while (store.buckets.size >= MAX_BUCKETS_PER_ENDPOINT) {
-      const oldestKey = store.buckets.keys().next().value;
-      if (oldestKey === undefined) break;
-      store.buckets.delete(oldestKey);
+    // Never evict active records whose timestamps are still within the active window (prevents quota-reset bypass).
+    if (store.buckets.size >= maxBuckets) {
+      return null;
     }
   }
 
@@ -354,6 +360,7 @@ export async function consumeEndpointRateLimit(
 ): Promise<RateCheckResult> {
   const windowMs = options.windowMs ?? RATE_WINDOW_MS;
   const maxRequests = Math.max(1, Math.trunc(options.maxRequests));
+  const maxBuckets = Math.max(1, Math.trunc(options.maxBuckets ?? MAX_BUCKETS_PER_ENDPOINT));
   const caller = await resolveCallerIdentity(req, options);
   if (caller.authFailed) {
     return {
@@ -368,7 +375,20 @@ export async function consumeEndpointRateLimit(
 
   const now = options.nowMs ?? Date.now();
   const store = getOrCreateEndpointStore(bucketName, windowMs);
-  const record = getOrCreateRecord(store, caller.key, now);
+  const record = getOrCreateRecord(store, caller.key, now, maxBuckets);
+  if (!record) {
+    return {
+      ok: false,
+      status: 429,
+      error:
+        options.errorMessage ||
+        'Server rate-limit capacity is temporarily saturated. Please retry in a few seconds.',
+      caller,
+      rateLimitRemaining: 0,
+      rateLimitMax: maxRequests,
+      retryAfterSec: Math.max(1, Math.ceil(windowMs / 1000)),
+    };
+  }
   pruneWindow(record, now, windowMs);
 
   if (record.requestTimestamps.length >= maxRequests) {

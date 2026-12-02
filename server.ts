@@ -108,6 +108,7 @@ export interface ApiAppDeps {
   generateStudioVideo: typeof generateStudioVideo;
   safeFetchText: typeof safeFetchText;
   resolveMediaAssetPath: typeof resolveMediaAssetPath;
+  createReadStream: typeof fs.createReadStream;
 }
 
 function attachSseKeepalive(
@@ -204,6 +205,7 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
     generateStudioVideo,
     safeFetchText,
     resolveMediaAssetPath,
+    createReadStream: fs.createReadStream,
     ...customDeps,
   };
   const timeouts: ApiRouteTimeouts = {
@@ -828,14 +830,14 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
         res.status(206);
         res.setHeader('Content-Range', `bytes ${start}-${end}/${resolved.size}`);
         res.setHeader('Content-Length', String(end - start + 1));
-        const stream = fs.createReadStream(resolved.filePath, { start, end });
+        const stream = deps.createReadStream(resolved.filePath, { start, end });
         stream.on('error', streamErrorListener);
         stream.pipe(res);
         return;
       }
 
       res.setHeader('Content-Length', String(resolved.size));
-      const stream = fs.createReadStream(resolved.filePath);
+      const stream = deps.createReadStream(resolved.filePath);
       stream.on('error', streamErrorListener);
       stream.pipe(res);
     }),

@@ -143,14 +143,45 @@ type DockModeId = 'normal' | 'fast' | 'debate' | 'image' | 'video';
 const DOCK_MODES: {
   id: DockModeId;
   label: string;
+  tooltip: string;
   tint: string;
   icon: React.ReactNode;
 }[] = [
-  { id: 'normal', label: 'Normal', tint: 'var(--accent-primary)', icon: <Sparkles className="w-3.5 h-3.5" /> },
-  { id: 'fast', label: 'Fast', tint: '#06B6D4', icon: <Zap className="w-3.5 h-3.5" /> },
-  { id: 'debate', label: 'Debate', tint: '#A855F7', icon: <Scale className="w-3.5 h-3.5" /> },
-  { id: 'image', label: 'Image', tint: '#10B981', icon: <ImageIcon className="w-3.5 h-3.5" /> },
-  { id: 'video', label: 'Video', tint: '#F59E0B', icon: <Film className="w-3.5 h-3.5" /> },
+  {
+    id: 'normal',
+    label: 'Normal',
+    tooltip: 'Normal mode · Balanced synthesis',
+    tint: 'var(--accent-primary)',
+    icon: <Sparkles className="w-3.5 h-3.5" />,
+  },
+  {
+    id: 'fast',
+    label: 'Fast',
+    tooltip: 'Fast mode · Instant low-latency response',
+    tint: '#06B6D4',
+    icon: <Zap className="w-3.5 h-3.5" />,
+  },
+  {
+    id: 'debate',
+    label: 'Debate',
+    tooltip: 'Debate mode · 4-AI council synthesis',
+    tint: '#A855F7',
+    icon: <Scale className="w-3.5 h-3.5" />,
+  },
+  {
+    id: 'image',
+    label: 'Image',
+    tooltip: 'Image mode · Visual & SVG diagram studio',
+    tint: '#10B981',
+    icon: <ImageIcon className="w-3.5 h-3.5" />,
+  },
+  {
+    id: 'video',
+    label: 'Video',
+    tooltip: 'Video mode · Cinematic motion synthesis',
+    tint: '#F59E0B',
+    icon: <Film className="w-3.5 h-3.5" />,
+  },
 ];
 
 function pickSupportedAudioMimeType(): string | undefined {
@@ -214,7 +245,7 @@ const AnimatedMicButton: React.FC<AnimatedMicButtonProps> = React.memo(({
             : 'Voice dictation'
       }
       aria-label={isMicActive ? 'Stop voice dictation' : 'Start voice dictation'}
-      className="relative w-10 h-10 rounded-full flex items-center justify-center border transition-colors shrink-0 cursor-pointer touch-manipulation disabled:cursor-wait"
+      className="relative w-9 h-9 rounded-full flex items-center justify-center border transition-colors shrink-0 cursor-pointer touch-manipulation disabled:cursor-wait hover:bg-white/10"
       style={{
         backgroundColor: showWave ? accentColor : 'transparent',
         borderColor: showWave ? accentColor : 'var(--border-subtle)',
@@ -359,7 +390,7 @@ const LaunchSendButton: React.FC<LaunchSendButtonProps> = React.memo(({
       type="button"
       onClick={handleClick}
       disabled={!isGenerating && !canSend}
-      whileHover={isInteractive && !prefersReducedMotion ? { y: -1, scale: 1.02 } : undefined}
+      whileHover={isInteractive && !prefersReducedMotion ? { y: -1, scale: 1.04 } : undefined}
       whileTap={isInteractive && !prefersReducedMotion ? TACTILE_TAP : undefined}
       transition={TACTILE_TRANSITION}
       title={
@@ -376,7 +407,7 @@ const LaunchSendButton: React.FC<LaunchSendButtonProps> = React.memo(({
             ? 'Coming soon in the next version'
             : 'Send message'
       }
-      className="relative w-10 h-10 rounded-full flex items-center justify-center shrink-0 border transition-[background-color,border-color,color,opacity] duration-200 cursor-pointer touch-manipulation disabled:opacity-40 disabled:cursor-not-allowed overflow-visible"
+      className="relative w-9 h-9 sm:w-10 sm:h-10 rounded-full flex items-center justify-center shrink-0 border transition-[background-color,border-color,color,opacity,box-shadow] duration-200 cursor-pointer touch-manipulation disabled:opacity-35 disabled:cursor-not-allowed overflow-visible"
       style={{
         backgroundColor: isGenerating
           ? 'var(--bg-elevated)'
@@ -396,7 +427,7 @@ const LaunchSendButton: React.FC<LaunchSendButtonProps> = React.memo(({
         boxShadow: isGenerating
           ? `0 0 18px -2px ${accentGlow}`
           : canSend
-            ? `0 4px 20px -2px ${accentGlow}`
+            ? `0 6px 22px -2px ${accentGlow}, inset 0 1px 0 rgba(255,255,255,0.28)`
             : 'none',
       }}
     >
@@ -1298,9 +1329,9 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
           <motion.div
             aria-hidden="true"
             initial={{ opacity: 0, scale: 0.992 }}
-            animate={{ opacity: [0, 0.72, 0], scale: [0.992, 1.01, 1.016] }}
+            animate={{ opacity: [0, 0.68, 0], scale: [0.992, 1.008, 1.014] }}
             transition={{ duration: 0.56, delay: 0.44, ease: EASE_OUT_EXPO }}
-            className="pointer-events-none absolute -inset-[2px] rounded-[26px] border-[1.5px]"
+            className="pointer-events-none absolute -inset-[2px] rounded-[28px] border-[1.5px]"
             style={{
               borderColor: modeTintColor,
               willChange: 'transform, opacity',
@@ -1310,22 +1341,22 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
 
         {/* Main Floating Glassmorphic Capsule */}
         <div
-          className="relative rounded-[24px] border transition-[border-color,box-shadow] duration-200 ultron-dock-glass"
+          className="relative rounded-[26px] border transition-[border-color,box-shadow] duration-200 ultron-dock-glass"
           style={{
             borderColor: dockBorderColor,
             boxShadow: isFocused
-              ? `0 16px 40px -8px rgba(0, 0, 0, 0.28), 0 0 0 1px ${dockBorderColor}, inset 0 1px 0 rgba(255, 255, 255, 0.14)`
+              ? `0 24px 56px -12px rgba(0, 0, 0, 0.42), 0 0 0 1px ${dockBorderColor}, 0 0 28px -10px ${dockUnderGlow}, inset 0 1px 0 rgba(255, 255, 255, 0.16)`
               : undefined,
           }}
         >
           {/* Brief Border Light Sweep on Focus (pure GPU transform + opacity, zero blur) */}
           <div
             aria-hidden="true"
-            className="pointer-events-none absolute inset-x-4 top-0 h-[1.5px] overflow-hidden rounded-t-[24px]"
+            className="pointer-events-none absolute inset-x-5 top-0 h-[1.5px] overflow-hidden rounded-t-[26px]"
           >
             <motion.div
               className="w-full h-full"
-              animate={{ opacity: isFocused ? 0.75 : 0 }}
+              animate={{ opacity: isFocused ? 0.85 : 0.22 }}
               transition={{ duration: 0.22 }}
               style={{
                 background: `linear-gradient(90deg, transparent 5%, ${modeTintColor} 50%, transparent 95%)`,
@@ -1358,7 +1389,7 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
                   animate={{ opacity: 1, y: 0 }}
                   exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: -4 }}
                   transition={{ duration: 0.18, ease: EASE_OUT_EXPO }}
-                  className="px-3.5 pt-2.5 pb-1.5 border-b flex flex-wrap items-center gap-1.5"
+                  className="px-4 pt-2.5 pb-1.5 border-b flex flex-wrap items-center gap-1.5"
                   style={{ borderColor: 'var(--border-subtle)' }}
                 >
                   <span
@@ -1411,7 +1442,7 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
                 animate={{ opacity: 1, y: 0 }}
                 exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: -4 }}
                 transition={{ duration: 0.18, ease: EASE_OUT_EXPO }}
-                className="overflow-hidden rounded-t-[23px]"
+                className="overflow-hidden rounded-t-[25px]"
               >
                 <MediaStudioBar
                   outputType={outputType}
@@ -1457,7 +1488,7 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
                 animate={{ opacity: 1, y: 0 }}
                 exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: -6 }}
                 transition={{ duration: 0.16, ease: EASE_OUT_EXPO }}
-                className="px-3.5 sm:px-4 pt-3 flex flex-wrap gap-1.5"
+                className="px-4 sm:px-5 pt-3 flex flex-wrap gap-1.5"
               >
                 <AnimatePresence mode="popLayout" initial={false}>
                   {attachments.map((att, idx) => (
@@ -1519,7 +1550,7 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
           </AnimatePresence>
 
           {/* Auto-Expanding Fluid Textarea */}
-          <div className="relative px-4 sm:px-5 pt-3 sm:pt-3.5 pb-1">
+          <div className="relative px-4 sm:px-5 pt-3.5 sm:pt-4 pb-1">
             {/* Crisp Zero-Blur Polish Highlight Flash */}
             {polishPulseSeq > 0 && !prefersReducedMotion && (
               <motion.div
@@ -1536,15 +1567,15 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
               />
             )}
             {!input && (
-              <div className="pointer-events-none absolute inset-x-4 sm:inset-x-5 top-3 sm:top-3.5 h-[40px] flex items-center overflow-hidden">
+              <div className="pointer-events-none absolute inset-x-4 sm:inset-x-5 top-3.5 sm:top-4 h-[40px] flex items-center overflow-hidden">
                 <AnimatePresence mode="wait" initial={false}>
                   <motion.span
                     key={placeholderText}
                     initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: 4 }}
-                    animate={{ opacity: isFocused ? 0.56 : 0.78, y: 0 }}
+                    animate={{ opacity: isFocused ? 0.54 : 0.76, y: 0 }}
                     exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: -4 }}
                     transition={{ duration: 0.16, ease: EASE_OUT_EXPO }}
-                    className="text-[15px] leading-relaxed truncate"
+                    className="text-[15px] sm:text-[15.5px] leading-relaxed truncate"
                     style={{ color: 'var(--text-muted)' }}
                   >
                     {placeholderText}
@@ -1588,9 +1619,9 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
             </motion.div>
           </div>
 
-          {/* Clean Single-Row Bottom Action Bar */}
-          <div className="px-3 sm:px-3.5 pb-3 pt-1 flex items-center justify-between gap-2">
-            {/* Left Side: Compact + Attachment/Tools Trigger + Single-Row Mode Selector */}
+          {/* Minimal, Icon-First Bottom Control Bar */}
+          <div className="px-3 sm:px-4 pb-3 pt-1 flex items-center justify-between gap-2">
+            {/* Left Cluster: Compact + Attachment/Tools Trigger + Subtle Divider + Minimal Mode Selector */}
             <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
               <div ref={plusMenuRef} className="relative shrink-0">
                 <motion.button
@@ -1601,9 +1632,9 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
                   onClick={() => setPlusMenuOpen((prev) => !prev)}
                   aria-expanded={plusMenuOpen}
                   aria-haspopup="menu"
-                  aria-label="Attachments and options"
-                  title="Attach files, images, camera, Google Drive, or tools"
-                  className="w-10 h-10 rounded-full border flex items-center justify-center transition-colors hover:bg-white/10 cursor-pointer touch-manipulation"
+                  aria-label="Attachments and workspace tools"
+                  title="Attach files, images, camera, Google Drive, or workspace options"
+                  className="relative w-9 h-9 rounded-full border flex items-center justify-center transition-colors hover:bg-white/10 cursor-pointer touch-manipulation"
                   style={{
                     backgroundColor: plusMenuOpen ? 'var(--accent-soft)' : 'transparent',
                     borderColor: plusMenuOpen ? 'var(--accent-border)' : 'var(--border-subtle)',
@@ -1617,6 +1648,13 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
                   >
                     <Plus className="w-4 h-4" />
                   </motion.span>
+                  {(attachments.length > 0 || enabledSkillsCount > 0) && !plusMenuOpen && (
+                    <span
+                      aria-hidden="true"
+                      className="absolute -top-0.5 -right-0.5 w-2 h-2 rounded-full"
+                      style={{ backgroundColor: modeTintColor }}
+                    />
+                  )}
                 </motion.button>
 
                 {/* Crisp Glassmorphic + Attachment & Secondary Controls Popover */}
@@ -1836,11 +1874,18 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
                 </AnimatePresence>
               </div>
 
-              {/* Clean Single-Row Mode / Output Pill Selector with layoutId Spring Indicator */}
+              {/* Subtle Vertical Separator */}
+              <span
+                aria-hidden="true"
+                className="h-4 w-[1px] shrink-0 hidden sm:inline-block"
+                style={{ backgroundColor: 'var(--border-subtle)' }}
+              />
+
+              {/* Compact Mode / Output Pill Selector with layoutId Spring Indicator & Tooltips */}
               <div
                 role="tablist"
                 aria-label="Composer mode"
-                className="flex items-center gap-0.5 p-1 rounded-full border overflow-x-auto no-scrollbar min-w-0"
+                className="flex items-center gap-0.5 p-0.5 rounded-full border overflow-x-auto no-scrollbar min-w-0"
                 style={{
                   backgroundColor: 'var(--bg-input)',
                   borderColor: 'var(--border-subtle)',
@@ -1854,11 +1899,15 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
                       type="button"
                       role="tab"
                       aria-selected={active}
+                      title={opt.tooltip}
+                      aria-label={opt.label}
                       onClick={() => handleSelectDockMode(opt.id)}
                       whileHover={prefersReducedMotion ? undefined : TACTILE_HOVER}
                       whileTap={prefersReducedMotion ? undefined : TACTILE_TAP}
                       transition={TACTILE_TRANSITION}
-                      className="relative min-h-[34px] px-3 sm:px-3.5 py-1.5 rounded-full text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer touch-manipulation transition-colors"
+                      className={`relative min-h-[32px] ${
+                        active ? 'px-2.5 sm:px-3' : 'px-2 sm:px-2.5'
+                      } py-1 rounded-full text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer touch-manipulation transition-colors`}
                       style={{
                         color: active ? 'var(--text-primary)' : 'var(--text-muted)',
                       }}
@@ -1878,7 +1927,7 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
                       )}
                       <span className="relative z-10 inline-flex items-center gap-1.5">
                         <span style={{ color: active ? opt.tint : undefined }}>{opt.icon}</span>
-                        <span className={isCompactViewport && !active ? 'hidden sm:inline' : ''}>
+                        <span className={active ? 'inline' : 'hidden md:inline'}>
                           {opt.label}
                         </span>
                       </span>
@@ -1886,31 +1935,10 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
                   );
                 })}
               </div>
-
-              {/* Direct 1-Tap Streaming Auto-Voice Toggle Button */}
-              <button
-                type="button"
-                onClick={cycleAutoVoice}
-                title={`Conversational Voice Output: ${autoVoiceLabel[autoVoiceMode]} (click to cycle)`}
-                aria-label={`Conversational Voice Output: ${autoVoiceLabel[autoVoiceMode]}`}
-                className="hidden md:inline-flex min-h-[36px] items-center gap-1.5 px-3 py-1.5 rounded-full border text-xs font-medium transition-colors hover:bg-white/10 shrink-0 cursor-pointer touch-manipulation"
-                style={{
-                  backgroundColor: autoVoiceMode !== 'off' ? 'var(--accent-soft)' : 'transparent',
-                  borderColor: autoVoiceMode !== 'off' ? 'var(--accent-border)' : 'var(--border-subtle)',
-                  color: autoVoiceMode !== 'off' ? 'var(--text-primary)' : 'var(--text-muted)',
-                }}
-              >
-                {autoVoiceMode === 'off' ? (
-                  <VolumeX className="w-3.5 h-3.5 shrink-0" />
-                ) : (
-                  <Volume2 className="w-3.5 h-3.5 shrink-0" style={{ color: modeTintColor }} />
-                )}
-                <span>{autoVoiceLabel[autoVoiceMode]}</span>
-              </button>
             </div>
 
-            {/* Right Side: Compact Keyboard Dismiss (Mobile), Live Voice Transport (Pause/Resume/Stop), Voice Mic, Primary Send/Stop */}
-            <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            {/* Right Cluster: Contextual Polish, Compact Audio/Voice Icons, Dictation Mic, Launch Send */}
+            <div className="flex items-center gap-1.5 shrink-0">
               {showKeyboardDismiss && (
                 <button
                   type="button"
@@ -1918,7 +1946,7 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
                   onClick={() => textareaRef.current?.blur()}
                   title="Dismiss keyboard"
                   aria-label="Dismiss keyboard"
-                  className="w-10 h-10 rounded-full border flex items-center justify-center ultron-press hover:bg-white/10 shrink-0 cursor-pointer"
+                  className="w-9 h-9 rounded-full border flex items-center justify-center ultron-press hover:bg-white/10 shrink-0 cursor-pointer"
                   style={{
                     borderColor: 'var(--border-subtle)',
                     color: 'var(--text-muted)',
@@ -1947,7 +1975,7 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
                       onClick={onTogglePauseSpeaking}
                       title={isSpeechPaused ? 'Resume voice playback' : 'Pause voice playback'}
                       aria-label={isSpeechPaused ? 'Resume voice playback' : 'Pause voice playback'}
-                      className="min-h-[34px] px-2.5 rounded-full text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer touch-manipulation"
+                      className="min-h-[32px] px-2.5 rounded-full text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer touch-manipulation"
                       style={{
                         backgroundColor: isSpeechPaused ? 'var(--accent-soft)' : 'transparent',
                         color: 'var(--text-primary)',
@@ -2050,6 +2078,43 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
                   </motion.div>
                 )}
               </AnimatePresence>
+
+              {/* Compact Icon-Only Auto-Voice Toggle with Tooltip & Active State */}
+              <motion.button
+                type="button"
+                onClick={cycleAutoVoice}
+                whileHover={prefersReducedMotion ? undefined : TACTILE_HOVER}
+                whileTap={prefersReducedMotion ? undefined : TACTILE_TAP}
+                transition={TACTILE_TRANSITION}
+                title={`Conversational Voice Output: ${autoVoiceLabel[autoVoiceMode]} (click to cycle)`}
+                aria-label={`Conversational Voice Output: ${autoVoiceLabel[autoVoiceMode]}`}
+                className="hidden sm:inline-flex relative w-9 h-9 rounded-full border items-center justify-center transition-colors hover:bg-white/10 shrink-0 cursor-pointer touch-manipulation"
+                style={{
+                  backgroundColor: autoVoiceMode !== 'off' ? 'var(--accent-soft)' : 'transparent',
+                  borderColor: autoVoiceMode !== 'off' ? 'var(--accent-border)' : 'var(--border-subtle)',
+                  color: autoVoiceMode !== 'off' ? modeTintColor : 'var(--text-muted)',
+                }}
+              >
+                {autoVoiceMode === 'off' ? (
+                  <VolumeX className="w-4 h-4 shrink-0" />
+                ) : (
+                  <Volume2 className="w-4 h-4 shrink-0" />
+                )}
+                {autoVoiceMode !== 'off' && (
+                  <span
+                    aria-hidden="true"
+                    className="absolute -top-0.5 -right-0.5 w-2 h-2 rounded-full"
+                    style={{ backgroundColor: modeTintColor }}
+                  />
+                )}
+              </motion.button>
+
+              {/* Subtle Vertical Separator */}
+              <span
+                aria-hidden="true"
+                className="h-4 w-[1px] shrink-0 hidden sm:inline-block"
+                style={{ backgroundColor: 'var(--border-subtle)' }}
+              />
 
               <AnimatedMicButton
                 isMicActive={isMicActive}
