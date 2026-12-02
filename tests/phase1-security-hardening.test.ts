@@ -585,6 +585,13 @@ test('Reliability & Boundaries', 'enforces per-route JSON size limits (413 JSON)
     assert.doesNotMatch(healthText, /\bAIza[0-9A-Za-z_-]{20,}\b/);
     assert.doesNotMatch(healthText, /\bsk-[0-9A-Za-z_-]{16,}\b/);
 
+    // 1b. Unmatched /api/* returns JSON 404 (never SPA HTML 200)
+    const missingApiRes = await fetch(`${srv.baseUrl}/api/nonexistent-route-xyz`);
+    assert.equal(missingApiRes.status, 404);
+    assert.match(missingApiRes.headers.get('content-type') || '', /application\/json/i);
+    const missingApiJson = (await missingApiRes.json()) as { error?: string };
+    assert.match(missingApiJson.error || '', /not found/i);
+
     // 2. Oversized >128KB payload to /api/fetch-url returns clean JSON 413
     const oversizedSmall = JSON.stringify({ url: 'https://example.com', pad: 'x'.repeat(200_000) });
     const res413Small = await fetch(`${srv.baseUrl}/api/fetch-url`, {

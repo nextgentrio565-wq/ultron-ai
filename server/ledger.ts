@@ -89,6 +89,18 @@ export function extractNormalizedClientIp(req: Request): string {
   return sanitized || 'unknown';
 }
 
+/**
+ * In-Memory Endpoint Rate-Limit Store.
+ *
+ * NOTE ON MULTI-INSTANCE & EVICTION LIMITATIONS:
+ * 1. Distributed Scaling: State lives entirely in local Node memory. In a multi-instance
+ *    horizontal scale-out (e.g. Cloud Run multi-container instances), counters are isolated
+ *    per instance and do not share quota state across instances.
+ * 2. Bucket Eviction: When `MAX_BUCKETS_PER_ENDPOINT` (10,000) is exceeded, oldest accessed
+ *    buckets are evicted. While stale buckets are pruned first, an active client under extreme
+ *    unique-IP flood conditions could theoretically have its rate-limit counter evicted early,
+ *    resetting its window count. This is an intentional fail-open trade-off to protect server RAM.
+ */
 const endpointRateStores = new Map<string, EndpointRateStore>();
 
 function getOrCreateEndpointStore(bucketName: string, windowMs: number): EndpointRateStore {

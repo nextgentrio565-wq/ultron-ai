@@ -759,59 +759,87 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
     'time-lapse',
   ]);
 
+  // Helper for Express 4 async route error wrapping
+  const asyncHandler = (
+    fn: (req: express.Request, res: express.Response, next: express.NextFunction) => Promise<unknown>,
+  ) => {
+    return (req: express.Request, res: express.Response, next: express.NextFunction) => {
+      fn(req, res, next).catch(next);
+    };
+  };
+
   // Serve cached HD image & MP4 binary assets with Range support, auth fail-closed check & rate limiting
-  app.get('/api/media/assets/:assetId', async (req, res) => {
-    const gate = await enforceEndpointGate(
-      req,
-      res,
-      'media-asset',
-      120,
-      'Too many media asset requests. Please wait a moment.',
-    );
-    if (!gate) return;
-
-    const resolved = deps.resolveMediaAssetPath(req.params.assetId);
-    if (!resolved) {
-      res.status(404).json({ error: 'Media asset not found.' });
-      return;
-    }
-
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Content-Type', resolved.mimeType);
-    res.setHeader('Cache-Control', 'public, max-age=86400, immutable');
-    res.setHeader('Accept-Ranges', 'bytes');
-
-    if (req.query.download === '1') {
-      const shortId = resolved.assetId.slice(0, 10);
-      res.setHeader(
-        'Content-Disposition',
-        `attachment; filename="ultron-studio-${shortId}.${resolved.ext}"`,
+  app.get(
+    '/api/media/assets/:assetId',
+    asyncHandler(async (req, res) => {
+      const gate = await enforceEndpointGate(
+        req,
+        res,
+        'media-asset',
+        120,
+        'Too many media asset requests. Please wait a moment.',
       );
-    }
+      if (!gate) return;
 
-    const rangeHeader = req.headers.range;
-    if (rangeHeader && /^bytes=\d*-\d*$/.test(rangeHeader)) {
-      const [startStr, endStr] = rangeHeader.replace('bytes=', '').split('-');
-      const start = startStr ? Math.max(0, Number.parseInt(startStr, 10)) : 0;
-      const end = endStr
-        ? Math.min(resolved.size - 1, Number.parseInt(endStr, 10))
-        : resolved.size - 1;
-
-      if (Number.isNaN(start) || Number.isNaN(end) || start > end || start >= resolved.size) {
-        res.status(416).setHeader('Content-Range', `bytes */${resolved.size}`).end();
+      const resolved = deps.resolveMediaAssetPath(req.params.assetId);
+      if (!resolved) {
+        res.status(404).json({ error: 'Media asset not found.' });
         return;
       }
 
-      res.status(206);
-      res.setHeader('Content-Range', `bytes ${start}-${end}/${resolved.size}`);
-      res.setHeader('Content-Length', String(end - start + 1));
-      fs.createReadStream(resolved.filePath, { start, end }).pipe(res);
-      return;
-    }
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Content-Type', resolved.mimeType);
+      res.setHeader('Cache-Control', 'public, max-age=86400, immutable');
+      res.setHeader('Accept-Ranges', 'bytes');
 
-    res.setHeader('Content-Length', String(resolved.size));
-    fs.createReadStream(resolved.filePath).pipe(res);
-  });
+      if (req.query.download === '1') {
+        const shortId = resolved.assetId.slice(0, 10);
+        res.setHeader(
+          'Content-Disposition',
+          `attachment; filename="ultron-studio-${shortId}.${resolved.ext}"`,
+        );
+      }
+
+      const streamErrorListener = (err: Error) => {
+        if (!res.headersSent) {
+          res.status(500).json({ error: 'Error streaming media asset.' });
+        } else if (!res.writableEnded) {
+          try {
+            res.end();
+          } catch {
+            // Ignore socket closure errors
+          }
+        }
+      };
+
+      const rangeHeader = req.headers.range;
+      if (rangeHeader && /^bytes=\d*-\d*$/.test(rangeHeader)) {
+        const [startStr, endStr] = rangeHeader.replace('bytes=', '').split('-');
+        const start = startStr ? Math.max(0, Number.parseInt(startStr, 10)) : 0;
+        const end = endStr
+          ? Math.min(resolved.size - 1, Number.parseInt(endStr, 10))
+          : resolved.size - 1;
+
+        if (Number.isNaN(start) || Number.isNaN(end) || start > end || start >= resolved.size) {
+          res.status(416).setHeader('Content-Range', `bytes */${resolved.size}`).end();
+          return;
+        }
+
+        res.status(206);
+        res.setHeader('Content-Range', `bytes ${start}-${end}/${resolved.size}`);
+        res.setHeader('Content-Length', String(end - start + 1));
+        const stream = fs.createReadStream(resolved.filePath, { start, end });
+        stream.on('error', streamErrorListener);
+        stream.pipe(res);
+        return;
+      }
+
+      res.setHeader('Content-Length', String(resolved.size));
+      const stream = fs.createReadStream(resolved.filePath);
+      stream.on('error', streamErrorListener);
+      stream.pipe(res);
+    }),
+  );
 
   // Image & Diagram Creation Studio Endpoint (supports JSON and SSE progress streaming)
   app.post('/api/media/image', jsonSmall, async (req, res) => {
@@ -1248,6 +1276,12 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
 
 async function startServer() {
   const app = createApiApp();
+
+  // Ensure unmatched /api/* routes return JSON 404 and never fall through to the SPA catch-all
+  app.all('/api/*', (_req, res) => {
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.status(404).json({ error: 'API endpoint not found.' });
+  });
 
   const isProd = process.env.NODE_ENV === 'production';
   if (!isProd) {
