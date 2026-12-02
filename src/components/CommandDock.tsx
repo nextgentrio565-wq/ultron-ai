@@ -44,7 +44,14 @@ import {
   VideoAspectRatio,
   VideoMotionPreset,
 } from '../types/ultron';
-import { sanitizeSpokenTranscript } from '../lib/voiceEngine';
+import {
+  classifyVoiceCaptureError,
+  MAX_RECORDING_BYTES,
+  MAX_RECORDING_DURATION_MS,
+  pickSupportedAudioRecorderMimeType,
+  sanitizeSpokenTranscript,
+  TRANSCRIBE_FETCH_TIMEOUT_MS,
+} from '../lib/voiceEngine';
 import { cycleTonePresetId, detectTonePresetId, getTonePreset } from '../lib/cleanText';
 import { auth } from '../lib/firebase';
 import { buildAuthApiHeaders } from '../lib/storage';
@@ -583,6 +590,8 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
   const audioChunksRef = useRef<Blob[]>([]);
   const micSessionIdRef = useRef<number>(0);
   const discardBackupRef = useRef<boolean>(false);
+  const transcribeAbortRef = useRef<AbortController | null>(null);
+  const maxDurationTimerRef = useRef<number | null>(null);
 
   const [isStartingMic, setIsStartingMic] = useState(false);
   const [isListening, setIsListening] = useState(false);
@@ -787,6 +796,18 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
 
   const stopBackupAudioRecorder = useCallback((discard = false) => {
     discardBackupRef.current = discard;
+    if (maxDurationTimerRef.current) {
+      window.clearTimeout(maxDurationTimerRef.current);
+      maxDurationTimerRef.current = null;
+    }
+    if (discard && transcribeAbortRef.current) {
+      try {
+        transcribeAbortRef.current.abort();
+      } catch {
+        // ignore
+      }
+      transcribeAbortRef.current = null;
+    }
     const recorder = mediaRecorderRef.current;
     if (recorder) {
       if (discard) {
@@ -807,7 +828,14 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
       }
     }
     if (discard && activeStreamRef.current) {
-      activeStreamRef.current.getTracks().forEach((t) => t.stop());
+      activeStreamRef.current.getTracks().forEach((t) => {
+        t.onended = null;
+        try {
+          t.stop();
+        } catch {
+          // ignore
+        }
+      });
       activeStreamRef.current = null;
     }
     setIsRecordingBackup(false);
@@ -854,7 +882,19 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
         return;
       }
 
-      const preferredMime = pickSupportedAudioMimeType();
+      const audioTracks = typeof stream.getAudioTracks === 'function'
+        ? stream.getAudioTracks()
+        : stream.getTracks();
+      if (
+        !audioTracks ||
+        audioTracks.length === 0 ||
+        audioTracks.every((t) => t.readyState === 'ended')
+      ) {
+        stream.getTracks().forEach((t) => t.stop());
+        throw new DOMException('No active audio input track available.', 'NotFoundError');
+      }
+
+      const preferredMime = pickSupportedAudioRecorderMimeType();
       const recorder = preferredMime
         ? new MediaRecorder(stream, { mimeType: preferredMime })
         : new MediaRecorder(stream);
@@ -862,7 +902,22 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
 
       activeStreamRef.current = stream;
       audioChunksRef.current = [];
+      let totalRecordedBytes = 0;
       const baseSnapshot = inputRef.current.trim();
+
+      audioTracks.forEach((track) => {
+        track.onended = () => {
+          if (sessionId !== micSessionIdRef.current) return;
+          if (mediaRecorderRef.current === recorder && recorder.state !== 'inactive') {
+            setVoiceStatus('Microphone disconnected — transcribing captured audio…');
+            try {
+              recorder.stop();
+            } catch {
+              // ignore
+            }
+          }
+        };
+      });
 
       recorder.onstart = () => {
         if (mediaRecorderRef.current !== recorder || sessionId !== micSessionIdRef.current) return;
@@ -872,11 +927,28 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
       };
 
       recorder.ondataavailable = (e) => {
-        if (e.data.size > 0) audioChunksRef.current.push(e.data);
+        if (e.data && e.data.size > 0) {
+          totalRecordedBytes += e.data.size;
+          audioChunksRef.current.push(e.data);
+          if (totalRecordedBytes >= MAX_RECORDING_BYTES && recorder.state === 'recording') {
+            try {
+              recorder.stop();
+            } catch {
+              // ignore
+            }
+          }
+        }
       };
 
       recorder.onerror = () => {
-        stream.getTracks().forEach((t) => t.stop());
+        if (maxDurationTimerRef.current) {
+          window.clearTimeout(maxDurationTimerRef.current);
+          maxDurationTimerRef.current = null;
+        }
+        stream.getTracks().forEach((t) => {
+          t.onended = null;
+          t.stop();
+        });
         if (activeStreamRef.current === stream) activeStreamRef.current = null;
         if (mediaRecorderRef.current === recorder) {
           mediaRecorderRef.current = null;
@@ -887,7 +959,14 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
       };
 
       recorder.onstop = async () => {
-        stream.getTracks().forEach((t) => t.stop());
+        if (maxDurationTimerRef.current) {
+          window.clearTimeout(maxDurationTimerRef.current);
+          maxDurationTimerRef.current = null;
+        }
+        stream.getTracks().forEach((t) => {
+          t.onended = null;
+          t.stop();
+        });
         if (activeStreamRef.current === stream) activeStreamRef.current = null;
 
         const wasActiveRecorder = mediaRecorderRef.current === recorder;
@@ -897,7 +976,7 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
           setIsRecordingBackup(false);
         }
 
-        if (discardBackupRef.current || !wasActiveRecorder) {
+        if (discardBackupRef.current || !wasActiveRecorder || sessionId !== micSessionIdRef.current) {
           audioChunksRef.current = [];
           return;
         }
@@ -908,8 +987,20 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
           setVoiceStatus('Recording was too short. Try again.');
           return;
         }
+        if (blob.size > MAX_RECORDING_BYTES) {
+          setVoiceStatus('Audio clip exceeds the 5MB safety limit. Please record a shorter clip.');
+          return;
+        }
+
         setIsTranscribingBackup(true);
         setVoiceStatus('Transcribing recording…');
+
+        const abortController = new AbortController();
+        transcribeAbortRef.current = abortController;
+        const timeoutId = window.setTimeout(() => {
+          abortController.abort();
+        }, TRANSCRIBE_FETCH_TIMEOUT_MS);
+
         try {
           const base64 = await new Promise<string>((resolve, reject) => {
             const reader = new FileReader();
@@ -921,14 +1012,21 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
             reader.readAsDataURL(blob);
           });
 
+          if (sessionId !== micSessionIdRef.current || abortController.signal.aborted) {
+            return;
+          }
+
           const headers = await buildAuthApiHeaders(auth.currentUser);
           const res = await fetch('/api/transcribe', {
             method: 'POST',
             headers,
+            signal: abortController.signal,
             body: JSON.stringify({ audioBase64: base64, mimeType: resolvedMime }),
           });
-          const data = await res.json();
-          if (!res.ok) throw new Error(data.error || 'Transcription failed.');
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) throw new Error(data.error || `Transcription failed (HTTP ${res.status}).`);
+          if (sessionId !== micSessionIdRef.current) return;
+
           const text = sanitizeSpokenTranscript(String(data.transcript || ''));
           if (text) {
             onInputChange(baseSnapshot ? `${baseSnapshot} ${text}` : text);
@@ -937,14 +1035,35 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
             setVoiceStatus('No clear speech detected in that clip.');
           }
         } catch (err) {
-          setVoiceStatus(err instanceof Error ? err.message : 'Unable to transcribe audio.');
+          if (sessionId !== micSessionIdRef.current) return;
+          if (abortController.signal.aborted) {
+            setVoiceStatus('Transcription timed out — please try a shorter clip.');
+          } else {
+            setVoiceStatus(err instanceof Error ? err.message : 'Unable to transcribe audio.');
+          }
         } finally {
-          setIsTranscribingBackup(false);
+          window.clearTimeout(timeoutId);
+          if (transcribeAbortRef.current === abortController) {
+            transcribeAbortRef.current = null;
+          }
+          if (sessionId === micSessionIdRef.current) {
+            setIsTranscribingBackup(false);
+          }
         }
       };
 
       mediaRecorderRef.current = recorder;
       recorder.start();
+      maxDurationTimerRef.current = window.setTimeout(() => {
+        if (mediaRecorderRef.current === recorder && recorder.state === 'recording') {
+          try {
+            recorder.stop();
+          } catch {
+            // ignore
+          }
+        }
+      }, MAX_RECORDING_DURATION_MS);
+
       if (recorder.state === 'recording') {
         setIsStartingMic(false);
         setIsRecordingBackup(true);
@@ -954,14 +1073,8 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
       if (sessionId === micSessionIdRef.current) {
         setIsStartingMic(false);
         setIsRecordingBackup(false);
-        const name = err instanceof DOMException ? err.name : '';
-        if (name === 'NotAllowedError' || name === 'SecurityError') {
-          setVoiceStatus(VOICE_ERROR_MESSAGES['not-allowed']);
-        } else if (name === 'NotFoundError' || name === 'NotReadableError') {
-          setVoiceStatus(VOICE_ERROR_MESSAGES['audio-capture']);
-        } else {
-          setVoiceStatus('Unable to access microphone — check browser permissions.');
-        }
+        const classified = classifyVoiceCaptureError(err);
+        setVoiceStatus(classified.userMessage);
       }
     }
   }, [onInputChange, stopSpeechRecognition, stopBackupAudioRecorder]);

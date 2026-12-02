@@ -18,6 +18,165 @@ export function setVoiceAuthHeadersProvider(provider: VoiceAuthHeadersProvider |
   voiceAuthHeadersProvider = provider;
 }
 
+export const MAX_RECORDING_DURATION_MS = 120_000; // 2 minutes max clip duration
+export const MAX_RECORDING_BYTES = 5 * 1024 * 1024; // 5 MB max clip size
+export const TRANSCRIBE_FETCH_TIMEOUT_MS = 32_000; // 32s bounded client fetch timeout
+
+export type VoiceCaptureErrorCategory =
+  | 'permission_denied'
+  | 'device_not_found'
+  | 'device_busy'
+  | 'unsupported_browser'
+  | 'network_error'
+  | 'no_speech'
+  | 'aborted'
+  | 'unknown';
+
+export interface VoiceCaptureDiagnosis {
+  category: VoiceCaptureErrorCategory;
+  userMessage: string;
+  canFallbackToRecorder: boolean;
+}
+
+/**
+ * Classifies browser getUserMedia, MediaRecorder, or SpeechRecognition errors
+ * into truthful, user-facing diagnostics without falsely blaming microphone permissions
+ * when hardware is missing, busy, or unsupported.
+ */
+export function classifyVoiceCaptureError(err: unknown): VoiceCaptureDiagnosis {
+  const rawName =
+    err && typeof err === 'object' && 'name' in err && typeof (err as { name?: unknown }).name === 'string'
+      ? (err as { name: string }).name
+      : '';
+  const rawCode =
+    err && typeof err === 'object' && 'error' in err && typeof (err as { error?: unknown }).error === 'string'
+      ? (err as { error: string }).error
+      : '';
+  const rawMsg =
+    err instanceof Error
+      ? err.message
+      : typeof err === 'string'
+        ? err
+        : rawCode || rawName || 'Unknown audio error';
+
+  const token = `${rawName} ${rawCode} ${rawMsg}`.toLowerCase();
+
+  if (
+    rawName === 'NotAllowedError' ||
+    rawName === 'PermissionDeniedError' ||
+    rawName === 'SecurityError' ||
+    rawCode === 'not-allowed' ||
+    rawCode === 'service-not-allowed' ||
+    token.includes('permission denied') ||
+    token.includes('not-allowed')
+  ) {
+    return {
+      category: 'permission_denied',
+      userMessage: 'Microphone permission denied — allow mic access in browser settings.',
+      canFallbackToRecorder: false,
+    };
+  }
+
+  if (
+    rawName === 'NotFoundError' ||
+    rawName === 'DevicesNotFoundError' ||
+    rawName === 'OverconstrainedError' ||
+    token.includes('notfounderror') ||
+    token.includes('requested device not found') ||
+    token.includes('no audio input')
+  ) {
+    return {
+      category: 'device_not_found',
+      userMessage: 'No microphone device found — connect an audio input device and try again.',
+      canFallbackToRecorder: false,
+    };
+  }
+
+  if (
+    rawName === 'NotReadableError' ||
+    rawName === 'TrackStartError' ||
+    rawName === 'AbortError' ||
+    rawCode === 'audio-capture' ||
+    token.includes('notreadableerror') ||
+    token.includes('hardware') ||
+    token.includes('could not start audio source')
+  ) {
+    return {
+      category: 'device_busy',
+      userMessage: 'Microphone hardware is unavailable or in use by another application.',
+      canFallbackToRecorder: rawCode === 'audio-capture',
+    };
+  }
+
+  if (
+    rawName === 'NotSupportedError' ||
+    token.includes('not supported') ||
+    token.includes('mediarecorder')
+  ) {
+    return {
+      category: 'unsupported_browser',
+      userMessage: 'Audio recording is not supported in this browser environment.',
+      canFallbackToRecorder: false,
+    };
+  }
+
+  if (rawCode === 'no-speech' || token.includes('no-speech')) {
+    return {
+      category: 'no_speech',
+      userMessage: 'No speech detected yet — try speaking closer or use Record & Transcribe.',
+      canFallbackToRecorder: true,
+    };
+  }
+
+  if (rawCode === 'network' || token.includes('network')) {
+    return {
+      category: 'network_error',
+      userMessage: 'Browser speech service unavailable — switching to Record & Transcribe backup.',
+      canFallbackToRecorder: true,
+    };
+  }
+
+  if (rawCode === 'aborted') {
+    return {
+      category: 'aborted',
+      userMessage: 'Voice capture stopped.',
+      canFallbackToRecorder: false,
+    };
+  }
+
+  return {
+    category: 'unknown',
+    userMessage: 'Unable to access microphone — check your audio device and browser permissions.',
+    canFallbackToRecorder: false,
+  };
+}
+
+export function pickSupportedAudioRecorderMimeType(
+  isTypeSupported?: (mime: string) => boolean,
+): string | undefined {
+  const checker =
+    isTypeSupported ||
+    (typeof MediaRecorder !== 'undefined' && typeof MediaRecorder.isTypeSupported === 'function'
+      ? (m: string) => MediaRecorder.isTypeSupported(m)
+      : undefined);
+  if (!checker) return undefined;
+  const candidates = [
+    'audio/webm;codecs=opus',
+    'audio/webm',
+    'audio/mp4',
+    'audio/ogg;codecs=opus',
+    'audio/ogg',
+  ];
+  for (const candidate of candidates) {
+    try {
+      if (checker(candidate)) return candidate;
+    } catch {
+      // Ignore browser mime check quirks
+    }
+  }
+  return undefined;
+}
+
 export type HumanVoiceName = 'Zephyr' | 'Kore' | 'Puck' | 'Charon' | 'Fenrir';
 export type VoiceStylePreset = 'conversational' | 'warm-calm' | 'expressive' | 'studio';
 export type VoiceEngineMode = 'neural' | 'browser';
@@ -565,9 +724,21 @@ function releaseActiveAudio(): void {
 
 export type SpeechPlaybackState = 'idle' | 'speaking' | 'paused';
 
+export interface VoiceDiagnosticEvent {
+  kind: 'tts_timeout' | 'tts_http_error' | 'tts_fallback_to_browser' | 'tts_unavailable' | 'playback_error';
+  message: string;
+  timestamp: number;
+}
+
+const CLIENT_TTS_FETCH_TIMEOUT_MS = 18_000;
+const CLIENT_AUDIO_PLAYBACK_MAX_MS = 90_000;
+const CLIENT_BROWSER_UTTERANCE_MAX_MS = 45_000;
+
 let currentPlaybackState: SpeechPlaybackState = 'idle';
+let lastVoiceDiagnostic: VoiceDiagnosticEvent | null = null;
 let pauseResumeResolvers: Array<() => void> = [];
 const speechStateListeners = new Set<(state: SpeechPlaybackState) => void>();
+const voiceDiagnosticListeners = new Set<(diag: VoiceDiagnosticEvent | null) => void>();
 
 function setSpeechPlaybackState(next: SpeechPlaybackState): void {
   if (currentPlaybackState === next) return;
@@ -579,6 +750,60 @@ function setSpeechPlaybackState(next: SpeechPlaybackState): void {
       // Ignore subscriber errors
     }
   }
+}
+
+function recordVoiceDiagnostic(
+  kind: VoiceDiagnosticEvent['kind'],
+  message: string,
+): VoiceDiagnosticEvent {
+  const ev: VoiceDiagnosticEvent = {
+    kind,
+    message,
+    timestamp: Date.now(),
+  };
+  lastVoiceDiagnostic = ev;
+  for (const listener of voiceDiagnosticListeners) {
+    try {
+      listener(ev);
+    } catch {
+      // Ignore subscriber errors
+    }
+  }
+  return ev;
+}
+
+export function getLastVoiceDiagnostic(): VoiceDiagnosticEvent | null {
+  return lastVoiceDiagnostic;
+}
+
+export function clearVoiceDiagnostic(): void {
+  lastVoiceDiagnostic = null;
+  for (const listener of voiceDiagnosticListeners) {
+    try {
+      listener(null);
+    } catch {
+      // Ignore subscriber errors
+    }
+  }
+}
+
+export function subscribeVoiceDiagnostic(
+  listener: (diag: VoiceDiagnosticEvent | null) => void,
+): () => void {
+  voiceDiagnosticListeners.add(listener);
+  return () => {
+    voiceDiagnosticListeners.delete(listener);
+  };
+}
+
+export function isBrowserSpeechSynthesisAvailable(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    'speechSynthesis' in window &&
+    Boolean(window.speechSynthesis) &&
+    typeof window.speechSynthesis.speak === 'function' &&
+    typeof SpeechSynthesisUtterance !== 'undefined'
+  );
 }
 
 function flushPauseResolvers(): void {
@@ -623,7 +848,7 @@ export function pauseSpeech(): void {
     }
   }
 
-  if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+  if (isBrowserSpeechSynthesisAvailable()) {
     try {
       if (window.speechSynthesis.speaking && !window.speechSynthesis.paused) {
         window.speechSynthesis.pause();
@@ -647,7 +872,7 @@ export function resumeSpeech(): void {
     }
   }
 
-  if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+  if (isBrowserSpeechSynthesisAvailable()) {
     try {
       if (window.speechSynthesis.paused) {
         window.speechSynthesis.resume();
@@ -675,9 +900,14 @@ async function waitWhilePaused(token: number): Promise<void> {
   }
 }
 
+let activeSequenceCancelCallback: (() => void) | null = null;
+
 export function stopAllSpeech(): void {
+  const prevSession = activeStreamingSession;
+  const prevSequenceCancel = activeSequenceCancelCallback;
   activeQueueToken++;
   activeStreamingSession = null;
+  activeSequenceCancelCallback = null;
   flushPauseResolvers();
   setSpeechPlaybackState('idle');
 
@@ -697,6 +927,22 @@ export function stopAllSpeech(): void {
       window.speechSynthesis.cancel();
     } catch {
       // Ignore cancel errors in restricted iframes
+    }
+  }
+
+  if (prevSession) {
+    try {
+      prevSession.onSpeakerChange?.(null, null);
+    } catch {
+      // Ignore callback errors
+    }
+  }
+
+  if (prevSequenceCancel) {
+    try {
+      prevSequenceCancel();
+    } catch {
+      // Ignore callback errors
     }
   }
 }
@@ -735,6 +981,7 @@ async function fetchNeuralAudioBlob(
   item: SpeechQueueItem,
   tuning: VoiceTuning,
   token: number,
+  timeoutMs = CLIENT_TTS_FETCH_TIMEOUT_MS,
 ): Promise<Blob> {
   const prefs = getVoiceStudioPrefs();
   const voiceName = resolveNeuralVoiceForSpeaker(item.speakerId, tuning);
@@ -753,11 +1000,26 @@ async function fetchNeuralAudioBlob(
 
   const controller = new AbortController();
   activeAbortControllers.add(controller);
+  let didTimeout = false;
+  const timeoutTimer = setTimeout(() => {
+    didTimeout = true;
+    try {
+      controller.abort();
+    } catch {
+      // Ignore abort error
+    }
+  }, timeoutMs);
+  (timeoutTimer as unknown as { unref?: () => void })?.unref?.();
 
   try {
     const authHeaders = voiceAuthHeadersProvider
       ? await voiceAuthHeadersProvider().catch(() => ({} as Record<string, string>))
       : {};
+
+    if (token !== activeQueueToken) {
+      throw new DOMException('Speech canceled', 'AbortError');
+    }
+
     const res = await fetch('/api/tts', {
       method: 'POST',
       headers: {
@@ -780,18 +1042,27 @@ async function fetchNeuralAudioBlob(
     }
 
     if (!res.ok) {
+      recordVoiceDiagnostic('tts_http_error', `Neural TTS returned HTTP ${res.status}.`);
       throw new Error(`TTS HTTP ${res.status}`);
     }
 
     const blob = await res.blob();
-    if (!blob || blob.size < 44) {
+    if (!blob || blob.size <= 44) {
+      recordVoiceDiagnostic('tts_http_error', 'Neural TTS returned an empty or truncated audio clip.');
       throw new Error('Empty audio payload');
     }
 
     const wavBlob = blob.type.includes('audio') ? blob : new Blob([blob], { type: 'audio/wav' });
     setCachedAudio(cacheKey, wavBlob);
     return wavBlob;
+  } catch (err) {
+    if (didTimeout && token === activeQueueToken) {
+      recordVoiceDiagnostic('tts_timeout', `Neural TTS request timed out after ${timeoutMs}ms.`);
+      throw new Error(`TTS request timed out after ${timeoutMs}ms`);
+    }
+    throw err;
   } finally {
+    clearTimeout(timeoutTimer);
     activeAbortControllers.delete(controller);
   }
 }
@@ -809,6 +1080,11 @@ function playAudioBlob(
     }
 
     releaseActiveAudio();
+    if (typeof Audio === 'undefined' || typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') {
+      reject(new Error('HTMLAudioElement playback is unavailable in this environment.'));
+      return;
+    }
+
     const url = URL.createObjectURL(blob);
     const audio = new Audio(url) as HTMLAudioElement & {
       preservesPitch?: boolean;
@@ -825,36 +1101,67 @@ function playAudioBlob(
     activeAudioEl = audio;
     activeAudioObjectUrl = url;
 
-    audio.onended = () => {
+    let settled = false;
+    const watchdog = setTimeout(() => {
+      if (settled) return;
+      settled = true;
       if (activeAudioEl === audio) {
         releaseActiveAudio();
       }
-      resolve();
+      recordVoiceDiagnostic('playback_error', 'Audio playback stalled and timed out.');
+      reject(new Error('Audio element playback timed out'));
+    }, CLIENT_AUDIO_PLAYBACK_MAX_MS);
+    (watchdog as unknown as { unref?: () => void })?.unref?.();
+
+    const finish = (err?: unknown) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(watchdog);
+      if (activeAudioEl === audio) {
+        releaseActiveAudio();
+      }
+      if (err) {
+        reject(err instanceof Error ? err : new Error(String(err)));
+      } else {
+        resolve();
+      }
+    };
+
+    audio.onended = () => {
+      finish();
     };
 
     audio.onerror = () => {
-      if (activeAudioEl === audio) {
-        releaseActiveAudio();
-      }
-      reject(new Error('Audio element playback error'));
+      recordVoiceDiagnostic('playback_error', 'Audio element encountered a media decoding error.');
+      finish(new Error('Audio element playback error'));
     };
 
-    audio
-      .play()
-      .then(() => {
+    try {
+      const playPromise = audio.play();
+      if (playPromise && typeof playPromise.then === 'function') {
+        playPromise
+          .then(() => {
+            if (token !== activeQueueToken) {
+              finish();
+              return;
+            }
+            if (currentPlaybackState === 'paused') {
+              audio.pause();
+            }
+            onStart?.();
+          })
+          .catch((err) => {
+            recordVoiceDiagnostic('playback_error', 'Browser blocked or failed audio element playback.');
+            finish(err);
+          });
+      } else {
         if (token === activeQueueToken) {
-          if (currentPlaybackState === 'paused') {
-            audio.pause();
-          }
           onStart?.();
         }
-      })
-      .catch((err) => {
-        if (activeAudioEl === audio) {
-          releaseActiveAudio();
-        }
-        reject(err);
-      });
+      }
+    } catch (err) {
+      finish(err);
+    }
   });
 }
 
@@ -863,47 +1170,71 @@ function playSingleBrowserChunk(
   tuning: VoiceTuning,
   token: number,
   onStart?: (item: SpeechQueueItem) => void,
-): Promise<void> {
-  return new Promise<void>((resolve) => {
-    if (
-      token !== activeQueueToken ||
-      typeof window === 'undefined' ||
-      !('speechSynthesis' in window)
-    ) {
-      resolve();
+): Promise<boolean> {
+  return new Promise<boolean>((resolve) => {
+    if (token !== activeQueueToken) {
+      resolve(false);
+      return;
+    }
+    if (!isBrowserSpeechSynthesisAvailable()) {
+      recordVoiceDiagnostic('tts_unavailable', 'Browser speechSynthesis is unavailable in this environment.');
+      resolve(false);
       return;
     }
 
     const voices = preloadVoices();
     const subChunks = splitIntoSpeechChunks(item.text, 'browser');
     if (subChunks.length === 0) {
-      resolve();
+      resolve(false);
       return;
     }
 
     let subIdx = 0;
+    let anySpoken = false;
     const speakNextSub = () => {
       if (token !== activeQueueToken || subIdx >= subChunks.length) {
-        resolve();
+        resolve(anySpoken);
         return;
       }
       const utterance = buildUtterance(subChunks[subIdx], item.speakerId, tuning, voices);
+      let subSettled = false;
+
+      const subWatchdog = setTimeout(() => {
+        if (subSettled) return;
+        subSettled = true;
+        try {
+          window.speechSynthesis.cancel();
+        } catch {
+          // ignore
+        }
+        subIdx += 1;
+        speakNextSub();
+      }, CLIENT_BROWSER_UTTERANCE_MAX_MS);
+      (subWatchdog as unknown as { unref?: () => void })?.unref?.();
+
       utterance.onstart = () => {
+        anySpoken = true;
         if (token === activeQueueToken && subIdx === 0) {
           onStart?.(item);
         }
       };
       utterance.onend = () => {
+        if (subSettled) return;
+        subSettled = true;
+        clearTimeout(subWatchdog);
         if (token !== activeQueueToken) {
-          resolve();
+          resolve(anySpoken);
           return;
         }
         subIdx += 1;
         speakNextSub();
       };
       utterance.onerror = () => {
+        if (subSettled) return;
+        subSettled = true;
+        clearTimeout(subWatchdog);
         if (token !== activeQueueToken) {
-          resolve();
+          resolve(anySpoken);
           return;
         }
         subIdx += 1;
@@ -911,11 +1242,14 @@ function playSingleBrowserChunk(
       };
       try {
         window.speechSynthesis.speak(utterance);
+        anySpoken = true;
         if (currentPlaybackState === 'paused' && !window.speechSynthesis.paused) {
           window.speechSynthesis.pause();
         }
       } catch {
-        resolve();
+        clearTimeout(subWatchdog);
+        recordVoiceDiagnostic('tts_unavailable', 'Browser speechSynthesis threw while speaking.');
+        resolve(anySpoken);
       }
     };
 
@@ -931,10 +1265,16 @@ function playQueueWithBrowserFallback(
   callbacks: {
     onItemStart?: (item: SpeechQueueItem) => void;
     onComplete?: () => void;
+    onError?: (err: Error) => void;
   },
 ): void {
-  if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
+  if (!isBrowserSpeechSynthesisAvailable()) {
+    const diag = recordVoiceDiagnostic(
+      'tts_unavailable',
+      'Voice playback is unavailable: neural TTS failed and browser speech synthesis is not supported.',
+    );
     setSpeechPlaybackState('idle');
+    callbacks.onError?.(new Error(diag.message));
     callbacks.onComplete?.();
     return;
   }
@@ -960,6 +1300,8 @@ function playQueueWithBrowserFallback(
     setSpeechPlaybackState('speaking');
   }
 
+  let anyUtteranceSucceeded = false;
+
   const playNext = async (idx: number) => {
     if (token !== activeQueueToken) return;
     await waitWhilePaused(token);
@@ -967,27 +1309,60 @@ function playQueueWithBrowserFallback(
 
     if (idx >= expanded.length) {
       setSpeechPlaybackState('idle');
+      if (!anyUtteranceSucceeded) {
+        const diag = recordVoiceDiagnostic(
+          'tts_unavailable',
+          'Browser speech synthesis could not play the requested audio.',
+        );
+        callbacks.onError?.(new Error(diag.message));
+      }
       callbacks.onComplete?.();
       return;
     }
 
     const item = expanded[idx];
     const utterance = buildUtterance(item.text, item.speakerId, tuning, voices);
+    let settled = false;
+
+    const utteranceWatchdog = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try {
+        window.speechSynthesis.cancel();
+      } catch {
+        // ignore
+      }
+      if (token === activeQueueToken) void playNext(idx + 1);
+    }, CLIENT_BROWSER_UTTERANCE_MAX_MS);
+    (utteranceWatchdog as unknown as { unref?: () => void })?.unref?.();
+
     utterance.onstart = () => {
+      anyUtteranceSucceeded = true;
       if (token === activeQueueToken) {
         callbacks.onItemStart?.(item);
       }
     };
     utterance.onend = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(utteranceWatchdog);
+      anyUtteranceSucceeded = true;
       if (token === activeQueueToken) void playNext(idx + 1);
     };
     utterance.onerror = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(utteranceWatchdog);
       if (token === activeQueueToken) void playNext(idx + 1);
     };
 
     try {
       window.speechSynthesis.speak(utterance);
+      if (currentPlaybackState === 'paused' && !window.speechSynthesis.paused) {
+        window.speechSynthesis.pause();
+      }
     } catch {
+      clearTimeout(utteranceWatchdog);
       void playNext(idx + 1);
     }
   };
@@ -1002,6 +1377,7 @@ async function playQueueWithNeuralEngine(
   callbacks: {
     onItemStart?: (item: SpeechQueueItem) => void;
     onComplete?: () => void;
+    onError?: (err: Error) => void;
   },
 ): Promise<void> {
   const effectiveSpeed = computeEffectiveVoiceRate(1.0, tuning);
@@ -1028,11 +1404,6 @@ async function playQueueWithNeuralEngine(
     if (token !== activeQueueToken) return;
 
     try {
-      // Notify UI immediately when first speaker starts preparing so animations stay responsive
-      if (i === 0) {
-        callbacks.onItemStart?.(queue[i]);
-      }
-
       const blob = await requestChunk(i);
       if (token !== activeQueueToken) return;
       await waitWhilePaused(token);
@@ -1041,10 +1412,9 @@ async function playQueueWithNeuralEngine(
       // Lookahead-prefetch the next chunk in parallel while this chunk plays
       if (i + 1 < queue.length) {
         prefetchedIndex = i + 1;
-        prefetchedPromise = fetchNeuralAudioBlob(queue[i + 1], tuning, token).catch(() => {
-          // Handled cleanly when loop advances to i + 1
-          return new Blob();
-        });
+        prefetchedPromise = fetchNeuralAudioBlob(queue[i + 1], tuning, token);
+        // Suppress unhandled rejection while preserving the real rejection when awaited on next iteration
+        prefetchedPromise.catch(() => {});
       }
 
       await playAudioBlob(blob, effectiveSpeed, token, () => {
@@ -1053,6 +1423,13 @@ async function playQueueWithNeuralEngine(
     } catch (err) {
       if (token !== activeQueueToken) return;
       if (err instanceof DOMException && err.name === 'AbortError') return;
+
+      recordVoiceDiagnostic(
+        'tts_fallback_to_browser',
+        err instanceof Error
+          ? `Neural TTS failed (${err.message}); falling back to browser speech synthesis.`
+          : 'Neural TTS failed; falling back to browser speech synthesis.',
+      );
 
       // Seamless automatic fallback to browser speechSynthesis from the current chunk onward
       playQueueWithBrowserFallback(queue, i, tuning, token, callbacks);
@@ -1069,8 +1446,9 @@ async function playQueueWithNeuralEngine(
 // ============================================================================
 // INCREMENTAL STREAMING VOICE ARCHITECTURE
 // Buffers sentence/phrase segments as tokens arrive, begins speaking as soon as
-// the first natural segment is ready, preserves strict sequential order, avoids
-// speaking raw code fences or mentor directives, and supports pause/resume/stop.
+// the first natural segment is ready, preserves strict sequential order (council
+// debate steps ALWAYS play before final verdict segments), avoids speaking raw
+// code fences or mentor directives, and supports pause/resume/stop.
 // ============================================================================
 
 const ABBREVIATION_TAIL_RE = /\b(?:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|vs|etc|e\.g|i\.e|Fig|No|St)\.$/i;
@@ -1284,13 +1662,67 @@ interface ActiveStreamingSessionState {
   isFirstSegment: boolean;
   isFinalized: boolean;
   isPumping: boolean;
-  queue: SpeechQueueItem[];
-  cursor: number;
+  councilQueue: SpeechQueueItem[];
+  councilCursor: number;
+  enqueuedCouncilStepKeys: Set<string>;
+  verdictQueue: SpeechQueueItem[];
+  verdictCursor: number;
   onSpeakerChange?: (speakerId: CouncilMemberId | null, turnId?: string | null) => void;
   onComplete?: () => void;
+  onError?: (err: Error) => void;
 }
 
 let activeStreamingSession: ActiveStreamingSessionState | null = null;
+
+function hasMoreStreamingItems(session: ActiveStreamingSessionState): boolean {
+  return (
+    session.councilCursor < session.councilQueue.length ||
+    session.verdictCursor < session.verdictQueue.length
+  );
+}
+
+function peekNextStreamingItem(
+  session: ActiveStreamingSessionState,
+  offset = 0,
+): SpeechQueueItem | null {
+  const remainingCouncil = session.councilQueue.length - session.councilCursor;
+  if (offset < remainingCouncil) {
+    return session.councilQueue[session.councilCursor + offset] || null;
+  }
+  const verdictIdx = session.verdictCursor + (offset - Math.max(0, remainingCouncil));
+  if (verdictIdx < session.verdictQueue.length) {
+    return session.verdictQueue[verdictIdx] || null;
+  }
+  return null;
+}
+
+function advanceStreamingCursor(session: ActiveStreamingSessionState): void {
+  if (session.councilCursor < session.councilQueue.length) {
+    session.councilCursor += 1;
+  } else if (session.verdictCursor < session.verdictQueue.length) {
+    session.verdictCursor += 1;
+  }
+}
+
+export function getActiveStreamingQueueSnapshot(): {
+  councilQueued: number;
+  councilConsumed: number;
+  verdictQueued: number;
+  verdictConsumed: number;
+  orderedTexts: string[];
+} | null {
+  if (!activeStreamingSession) return null;
+  return {
+    councilQueued: activeStreamingSession.councilQueue.length,
+    councilConsumed: activeStreamingSession.councilCursor,
+    verdictQueued: activeStreamingSession.verdictQueue.length,
+    verdictConsumed: activeStreamingSession.verdictCursor,
+    orderedTexts: [
+      ...activeStreamingSession.councilQueue.map((i) => i.text),
+      ...activeStreamingSession.verdictQueue.map((i) => i.text),
+    ],
+  };
+}
 
 async function pumpActiveStreamingSession(session: ActiveStreamingSessionState): Promise<void> {
   if (session.isPumping || session.token !== activeQueueToken) return;
@@ -1303,13 +1735,12 @@ async function pumpActiveStreamingSession(session: ActiveStreamingSessionState):
   const effectiveSpeed = computeEffectiveVoiceRate(1.0, session.tuning);
 
   try {
-    while (session.cursor < session.queue.length && session.token === activeQueueToken) {
+    while (hasMoreStreamingItems(session) && session.token === activeQueueToken) {
       await waitWhilePaused(session.token);
       if (session.token !== activeQueueToken) return;
 
-      const idx = session.cursor;
-      const item = session.queue[idx];
-      session.onSpeakerChange?.(item.speakerId, item.turnId || null);
+      const item = peekNextStreamingItem(session, 0);
+      if (!item) break;
 
       if (session.engine === 'neural') {
         try {
@@ -1319,9 +1750,10 @@ async function pumpActiveStreamingSession(session: ActiveStreamingSessionState):
           if (session.token !== activeQueueToken) return;
 
           // Prefetch next queued segment while current segment plays
-          if (idx + 1 < session.queue.length) {
+          const lookaheadItem = peekNextStreamingItem(session, 1);
+          if (lookaheadItem) {
             void fetchNeuralAudioBlob(
-              session.queue[idx + 1],
+              lookaheadItem,
               session.tuning,
               session.token,
             ).catch(() => {});
@@ -1333,29 +1765,72 @@ async function pumpActiveStreamingSession(session: ActiveStreamingSessionState):
         } catch (err) {
           if (session.token !== activeQueueToken) return;
           if (err instanceof DOMException && err.name === 'AbortError') return;
+
+          recordVoiceDiagnostic(
+            'tts_fallback_to_browser',
+            err instanceof Error
+              ? `Neural TTS failed (${err.message}); falling back to browser speech synthesis.`
+              : 'Neural TTS failed; falling back to browser speech synthesis.',
+          );
+
           // Switch session to low-latency browser TTS fallback so text generation and remaining speech continue smoothly
           session.engine = 'browser';
-          await playSingleBrowserChunk(item, session.tuning, session.token, (startedItem) => {
-            session.onSpeakerChange?.(startedItem.speakerId, startedItem.turnId || null);
-          });
+          const ok = await playSingleBrowserChunk(
+            item,
+            session.tuning,
+            session.token,
+            (startedItem) => {
+              session.onSpeakerChange?.(startedItem.speakerId, startedItem.turnId || null);
+            },
+          );
+          if (!ok && session.token === activeQueueToken) {
+            const diag = recordVoiceDiagnostic(
+              'tts_unavailable',
+              'Both neural TTS and browser speech synthesis are unavailable.',
+            );
+            session.onError?.(new Error(diag.message));
+            // Abort remaining queue rather than silently pretending playback succeeded
+            activeStreamingSession = null;
+            setSpeechPlaybackState('idle');
+            session.onSpeakerChange?.(null, null);
+            session.onComplete?.();
+            return;
+          }
         }
       } else {
-        await playSingleBrowserChunk(item, session.tuning, session.token, (startedItem) => {
-          session.onSpeakerChange?.(startedItem.speakerId, startedItem.turnId || null);
-        });
+        const ok = await playSingleBrowserChunk(
+          item,
+          session.tuning,
+          session.token,
+          (startedItem) => {
+            session.onSpeakerChange?.(startedItem.speakerId, startedItem.turnId || null);
+          },
+        );
+        if (!ok && session.token === activeQueueToken && !isBrowserSpeechSynthesisAvailable()) {
+          const diag = recordVoiceDiagnostic(
+            'tts_unavailable',
+            'Browser speech synthesis is unavailable in this environment.',
+          );
+          session.onError?.(new Error(diag.message));
+          activeStreamingSession = null;
+          setSpeechPlaybackState('idle');
+          session.onSpeakerChange?.(null, null);
+          session.onComplete?.();
+          return;
+        }
       }
 
-      session.cursor += 1;
+      advanceStreamingCursor(session);
     }
   } finally {
     session.isPumping = false;
     // Check if new items arrived while finishing the loop iteration
-    if (session.token === activeQueueToken && session.cursor < session.queue.length) {
+    if (session.token === activeQueueToken && hasMoreStreamingItems(session)) {
       void pumpActiveStreamingSession(session);
     } else if (
       session.token === activeQueueToken &&
       session.isFinalized &&
-      session.cursor >= session.queue.length
+      !hasMoreStreamingItems(session)
     ) {
       activeStreamingSession = null;
       setSpeechPlaybackState('idle');
@@ -1372,6 +1847,7 @@ export function startStreamingSpeechSession(params: {
   tuning?: VoiceTuning;
   onSpeakerChange?: (speakerId: CouncilMemberId | null, turnId?: string | null) => void;
   onComplete?: () => void;
+  onError?: (err: Error) => void;
 }): void {
   stopAllSpeech();
   const token = activeQueueToken;
@@ -1394,10 +1870,14 @@ export function startStreamingSpeechSession(params: {
     isFirstSegment: true,
     isFinalized: false,
     isPumping: false,
-    queue: [],
-    cursor: 0,
+    councilQueue: [],
+    councilCursor: 0,
+    enqueuedCouncilStepKeys: new Set<string>(),
+    verdictQueue: [],
+    verdictCursor: 0,
     onSpeakerChange: params.onSpeakerChange,
     onComplete: params.onComplete,
+    onError: params.onError,
   };
 }
 
@@ -1412,6 +1892,12 @@ export function enqueueStreamingCouncilStep(step: {
   const session = activeStreamingSession;
   if (!session || session.token !== activeQueueToken || session.isFinalized) return;
 
+  // Deduplicate council steps by turnId or round+speakerId so retries/resets never duplicate audio
+  const stepKey = step.turnId || `r${step.round ?? 1}-${step.speakerId}-${step.role}`;
+  if (session.enqueuedCouncilStepKeys.has(stepKey)) {
+    return;
+  }
+
   const roundIntro =
     step.round === 2 && step.replyTo
       ? `${step.role}, replying to ${step.replyTo.replace(/^@/, '')}:`
@@ -1419,9 +1905,10 @@ export function enqueueStreamingCouncilStep(step: {
   const spoken = cleanTextForSpeech(step.summary).slice(0, 720);
   if (!spoken) return;
 
+  session.enqueuedCouncilStepKeys.add(stepKey);
   const chunks = splitIntoSpeechChunks(`${roundIntro} ${spoken}`, 'browser');
   for (const chunk of chunks) {
-    session.queue.push({
+    session.councilQueue.push({
       speakerId: step.speakerId,
       turnId: step.turnId,
       text: chunk,
@@ -1435,6 +1922,14 @@ export function feedStreamingSpeechText(cumulativeRawText: string, isFinal = fal
   const session = activeStreamingSession;
   if (!session || session.token !== activeQueueToken) return;
 
+  // Handle upstream stream reset (when cumulativeRawText shrinks below consumedIndex)
+  if (cumulativeRawText.length < session.consumedIndex) {
+    session.consumedIndex = 0;
+    session.isFirstSegment = true;
+    // Truncate unplayed verdict segments so stale partial text from a reset attempt is never spoken
+    session.verdictQueue.splice(session.verdictCursor);
+  }
+
   const { segments, nextConsumedIndex } = extractIncrementalSpeechSegments(
     cumulativeRawText,
     session.consumedIndex,
@@ -1446,7 +1941,7 @@ export function feedStreamingSpeechText(cumulativeRawText: string, isFinal = fal
   if (segments.length > 0) {
     session.isFirstSegment = false;
     for (const seg of segments) {
-      session.queue.push({
+      session.verdictQueue.push({
         speakerId: session.speakerId,
         turnId: session.turnId,
         text: seg,
@@ -1458,7 +1953,7 @@ export function feedStreamingSpeechText(cumulativeRawText: string, isFinal = fal
     session.isFinalized = true;
   }
 
-  if (session.queue.length > session.cursor) {
+  if (hasMoreStreamingItems(session)) {
     void pumpActiveStreamingSession(session);
   } else if (session.isFinalized && !session.isPumping) {
     activeStreamingSession = null;
@@ -1475,7 +1970,7 @@ export function finishStreamingSpeechSession(finalFullText?: string): void {
     feedStreamingSpeechText(finalFullText, true);
   } else {
     session.isFinalized = true;
-    if (!session.isPumping && session.cursor >= session.queue.length) {
+    if (!session.isPumping && !hasMoreStreamingItems(session)) {
       activeStreamingSession = null;
       setSpeechPlaybackState('idle');
       session.onSpeakerChange?.(null, null);
@@ -1498,7 +1993,7 @@ export function speakSingleSegment(
   text: string,
   speakerId: CouncilMemberId,
   tuning: VoiceTuning = { playbackSpeed: DEFAULT_PLAYBACK_SPEED, rateOffset: 0, pitchOffset: 0 },
-  callbacks?: { onStart?: () => void; onEnd?: () => void },
+  callbacks?: { onStart?: () => void; onEnd?: () => void; onError?: (err: Error) => void },
 ): void {
   if (typeof window === 'undefined') {
     callbacks?.onEnd?.();
@@ -1534,16 +2029,23 @@ export function speakSingleSegment(
       callbacks?.onEnd?.();
     }
   };
+  const handleError = (err: Error) => {
+    if (token === activeQueueToken) {
+      callbacks?.onError?.(err);
+    }
+  };
 
   if (engine === 'neural') {
     void playQueueWithNeuralEngine(queue, tuning, token, {
       onItemStart: handleItemStart,
       onComplete: handleComplete,
+      onError: handleError,
     });
   } else {
     playQueueWithBrowserFallback(queue, 0, tuning, token, {
       onItemStart: handleItemStart,
       onComplete: handleComplete,
+      onError: handleError,
     });
   }
 }
@@ -1553,17 +2055,23 @@ export function speakCouncilSequence(params: {
   verdictText: string;
   includeDebate: boolean;
   isDebateMode: boolean;
-  tuning: VoiceTuning;
+  tuning?: VoiceTuning;
   playbackSpeed?: number;
-  onSpeakerChange: (speakerId: CouncilMemberId | null, turnId?: string | null) => void;
+  onSpeakerChange?: (speakerId: CouncilMemberId | null, turnId?: string | null) => void;
+  onError?: (err: Error) => void;
 }): void {
+  const baseTuning: VoiceTuning = params.tuning || {
+    playbackSpeed: DEFAULT_PLAYBACK_SPEED,
+    rateOffset: 0,
+    pitchOffset: 0,
+  };
   const effectiveTuning: VoiceTuning =
     typeof params.playbackSpeed === 'number'
-      ? { ...params.tuning, playbackSpeed: params.playbackSpeed }
-      : params.tuning;
+      ? { ...baseTuning, playbackSpeed: params.playbackSpeed }
+      : baseTuning;
 
   if (typeof window === 'undefined') {
-    params.onSpeakerChange(null, null);
+    params.onSpeakerChange?.(null, null);
     return;
   }
 
@@ -1609,30 +2117,43 @@ export function speakCouncilSequence(params: {
   }
 
   if (queue.length === 0) {
-    params.onSpeakerChange(null, null);
+    params.onSpeakerChange?.(null, null);
     return;
   }
 
   const handleItemStart = (item: SpeechQueueItem) => {
     if (token === activeQueueToken) {
-      params.onSpeakerChange(item.speakerId, item.turnId || null);
+      params.onSpeakerChange?.(item.speakerId, item.turnId || null);
     }
   };
   const handleComplete = () => {
     if (token === activeQueueToken) {
-      params.onSpeakerChange(null, null);
+      activeSequenceCancelCallback = null;
+      params.onSpeakerChange?.(null, null);
     }
+  };
+  const handleError = (err: Error) => {
+    if (token === activeQueueToken) {
+      activeSequenceCancelCallback = null;
+      params.onSpeakerChange?.(null, null);
+      params.onError?.(err);
+    }
+  };
+  activeSequenceCancelCallback = () => {
+    params.onSpeakerChange?.(null, null);
   };
 
   if (engine === 'neural') {
     void playQueueWithNeuralEngine(queue, effectiveTuning, token, {
       onItemStart: handleItemStart,
       onComplete: handleComplete,
+      onError: handleError,
     });
   } else {
     playQueueWithBrowserFallback(queue, 0, effectiveTuning, token, {
       onItemStart: handleItemStart,
       onComplete: handleComplete,
+      onError: handleError,
     });
   }
 }

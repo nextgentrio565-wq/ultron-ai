@@ -4,8 +4,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  ALLOWED_AUDIO_MIMES,
   ALLOWED_HUMAN_VOICES,
   ALLOWED_VOICE_STYLES,
+  AudioValidationError,
   type ChatRequestPayload,
   type CouncilMemberId,
   distillTrainingRule,
@@ -63,16 +65,6 @@ import {
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT) || 3000;
-
-const ALLOWED_AUDIO_MIMES = new Set([
-  'audio/webm',
-  'audio/webm;codecs=opus',
-  'audio/mp4',
-  'audio/ogg',
-  'audio/ogg;codecs=opus',
-  'audio/wav',
-  'audio/mpeg',
-]);
 
 const SSE_KEEPALIVE_INTERVAL_MS = 15_000;
 const RATE_WINDOW_MS = 60_000;
@@ -680,12 +672,12 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
     const rawMime = typeof req.body?.mimeType === 'string' ? req.body.mimeType.trim().toLowerCase() : 'audio/webm';
     const baseMime = rawMime.split(';')[0] || 'audio/webm';
 
-    if (!audioBase64 || audioBase64.length > 6_500_000) {
+    if (!audioBase64 || audioBase64.length > 6_800_000) {
       res.status(400).json({ error: 'Audio recording is empty or too large (max ~5MB).' });
       return;
     }
     if (!ALLOWED_AUDIO_MIMES.has(rawMime) && !ALLOWED_AUDIO_MIMES.has(baseMime)) {
-      res.status(400).json({ error: 'Unsupported audio recording format.' });
+      res.status(400).json({ error: 'Unsupported audio recording format.', code: 'unsupported_mime' });
       return;
     }
 
@@ -693,10 +685,17 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
     try {
       const result = await deps.transcribeAudioBuffer(audioBase64, baseMime, guard.signal);
       if (!guard.clientAborted() && !res.headersSent) {
-        res.json(result);
+        res.json({
+          transcript: typeof result?.transcript === 'string' ? result.transcript : '',
+          modelUsed: typeof result?.modelUsed === 'string' ? result.modelUsed : 'unknown',
+        });
       }
     } catch (err) {
       if (guard.clientAborted() || res.headersSent) return;
+      if (err instanceof AudioValidationError) {
+        res.status(err.httpStatus).json({ error: err.message, code: err.code });
+        return;
+      }
       if (guard.timedOut()) {
         res.status(504).json({ error: 'Audio transcription timed out. Please try again.' });
         return;
@@ -955,7 +954,11 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
       });
 
       if (!guard.clientAborted() && !res.headersSent) {
-        res.setHeader('Content-Type', result.mimeType);
+        if (!result?.wavBuffer || result.wavBuffer.length < 44) {
+          res.status(503).json({ error: 'Voice synthesis produced an empty audio payload.' });
+          return;
+        }
+        res.setHeader('Content-Type', result.mimeType || 'audio/wav');
         res.setHeader('Cache-Control', 'private, max-age=300');
         res.setHeader('X-TTS-Voice', result.voiceName);
         res.setHeader('X-TTS-Model', result.modelUsed);
@@ -963,6 +966,10 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
       }
     } catch (err) {
       if (guard.clientAborted() || res.headersSent) return;
+      if (err instanceof AudioValidationError) {
+        res.status(err.httpStatus).json({ error: err.message, code: err.code });
+        return;
+      }
       if (guard.timedOut()) {
         res.status(504).json({ error: 'Voice synthesis timed out. Please try again.' });
         return;

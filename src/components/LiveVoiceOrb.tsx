@@ -1,7 +1,16 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Loader2, Mic, MicOff, Send, Volume2, VolumeX, X } from 'lucide-react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
-import { cleanTextForSpeech, sanitizeSpokenTranscript, stopAllSpeech } from '../lib/voiceEngine';
+import {
+  classifyVoiceCaptureError,
+  cleanTextForSpeech,
+  MAX_RECORDING_BYTES,
+  MAX_RECORDING_DURATION_MS,
+  pickSupportedAudioRecorderMimeType,
+  sanitizeSpokenTranscript,
+  stopAllSpeech,
+  TRANSCRIBE_FETCH_TIMEOUT_MS,
+} from '../lib/voiceEngine';
 import { auth } from '../lib/firebase';
 import { buildAuthApiHeaders } from '../lib/storage';
 import {
@@ -44,6 +53,7 @@ interface SpeechRecognitionLike {
   onend: (() => void) | null;
   start: () => void;
   stop: () => void;
+  abort?: () => void;
 }
 
 const AUTO_SEND_SILENCE_MS = 1200;
@@ -78,8 +88,12 @@ export const LiveVoiceOrb: React.FC<LiveVoiceOrbProps> = ({
   const watchdogRef = useRef<number | null>(null);
   const silenceTimerRef = useRef<number | null>(null);
   const autoResumeTimerRef = useRef<number | null>(null);
+  const maxDurationTimerRef = useRef<number | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const fallbackStreamRef = useRef<MediaStream | null>(null);
+  const discardFallbackRef = useRef(false);
+  const transcribeAbortRef = useRef<AbortController | null>(null);
+  const orbSessionIdRef = useRef(0);
   const audioChunksRef = useRef<Blob[]>([]);
   const audioContextRef = useRef<AudioContext | null>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
@@ -108,6 +122,10 @@ export const LiveVoiceOrb: React.FC<LiveVoiceOrbProps> = ({
     if (autoResumeTimerRef.current) {
       window.clearTimeout(autoResumeTimerRef.current);
       autoResumeTimerRef.current = null;
+    }
+    if (maxDurationTimerRef.current) {
+      window.clearTimeout(maxDurationTimerRef.current);
+      maxDurationTimerRef.current = null;
     }
   }, []);
 
@@ -146,7 +164,10 @@ export const LiveVoiceOrb: React.FC<LiveVoiceOrbProps> = ({
     }
 
     if (meterOwnedStreamRef.current) {
-      meterOwnedStreamRef.current.getTracks().forEach((track) => track.stop());
+      meterOwnedStreamRef.current.getTracks().forEach((track) => {
+        track.onended = null;
+        track.stop();
+      });
       meterOwnedStreamRef.current = null;
     }
 
@@ -273,9 +294,20 @@ export const LiveVoiceOrb: React.FC<LiveVoiceOrbProps> = ({
     [stopAmplitudeMeter],
   );
 
-  const cleanup = useCallback(() => {
+  const cleanup = useCallback((discardFallback = true) => {
+    orbSessionIdRef.current += 1;
     clearTimers();
     stopAmplitudeMeter();
+
+    if (transcribeAbortRef.current) {
+      try {
+        transcribeAbortRef.current.abort();
+      } catch {
+        // ignore
+      }
+      transcribeAbortRef.current = null;
+    }
+
     const rec = recognitionRef.current;
     recognitionRef.current = null;
     if (rec) {
@@ -288,19 +320,41 @@ export const LiveVoiceOrb: React.FC<LiveVoiceOrbProps> = ({
       try {
         rec.stop();
       } catch {
-        // ignore
+        try {
+          rec.abort?.();
+        } catch {
+          // ignore
+        }
       }
     }
-    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
-      try {
-        mediaRecorderRef.current.stop();
-      } catch {
-        // ignore
+
+    discardFallbackRef.current = discardFallback;
+    const recorder = mediaRecorderRef.current;
+    if (recorder) {
+      if (discardFallback) {
+        recorder.ondataavailable = null;
+        recorder.onstart = null;
+        recorder.onerror = null;
+        recorder.onstop = null;
+        mediaRecorderRef.current = null;
+        audioChunksRef.current = [];
+      }
+      if (recorder.state !== 'inactive') {
+        try {
+          recorder.stop();
+        } catch {
+          // ignore
+        }
+      } else if (discardFallback) {
+        mediaRecorderRef.current = null;
       }
     }
-    mediaRecorderRef.current = null;
-    if (fallbackStreamRef.current) {
-      fallbackStreamRef.current.getTracks().forEach((track) => track.stop());
+
+    if (discardFallback && fallbackStreamRef.current) {
+      fallbackStreamRef.current.getTracks().forEach((track) => {
+        track.onended = null;
+        track.stop();
+      });
       fallbackStreamRef.current = null;
     }
   }, [clearTimers, stopAmplitudeMeter]);
@@ -314,7 +368,7 @@ export const LiveVoiceOrb: React.FC<LiveVoiceOrbProps> = ({
       hasSubmittedTurnRef.current = true;
       latestTranscriptRef.current = '';
       finalTextRef.current = '';
-      cleanup();
+      cleanup(true);
       setTranscript('');
       setLastSentPrompt(cleaned);
       setPhase('sending');
@@ -325,42 +379,155 @@ export const LiveVoiceOrb: React.FC<LiveVoiceOrbProps> = ({
   );
 
   const startAudioFallback = useCallback(async () => {
-    cleanup();
+    cleanup(true);
+    const mySessionId = orbSessionIdRef.current;
+    discardFallbackRef.current = false;
     hasSubmittedTurnRef.current = false;
     latestTranscriptRef.current = '';
     finalTextRef.current = '';
     setTranscript('');
     setStatusMessage('Recording audio clip for Gemini transcription…');
 
+    if (
+      typeof navigator === 'undefined' ||
+      !navigator.mediaDevices?.getUserMedia ||
+      typeof MediaRecorder === 'undefined'
+    ) {
+      setPhase('idle');
+      setStatusMessage('Audio recording is not supported in this browser environment.');
+      return;
+    }
+
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      if (!isOpenRef.current) {
+      if (!isOpenRef.current || mySessionId !== orbSessionIdRef.current) {
         stream.getTracks().forEach((t) => t.stop());
         return;
       }
+
+      const audioTracks = stream.getAudioTracks();
+      if (audioTracks.length === 0 || audioTracks.every((t) => t.readyState === 'ended')) {
+        stream.getTracks().forEach((t) => t.stop());
+        setPhase('idle');
+        setStatusMessage('No active microphone audio track available. Check your audio input.');
+        return;
+      }
+
       fallbackStreamRef.current = stream;
       void startAmplitudeMeter(stream);
-      const mimeType = MediaRecorder.isTypeSupported('audio/webm') ? 'audio/webm' : 'audio/mp4';
-      const recorder = new MediaRecorder(stream, { mimeType });
+
+      const preferredMime = pickSupportedAudioRecorderMimeType();
+      const recorder = preferredMime
+        ? new MediaRecorder(stream, { mimeType: preferredMime })
+        : new MediaRecorder(stream);
+      const resolvedMime = recorder.mimeType || preferredMime || 'audio/webm';
+
       audioChunksRef.current = [];
+      let totalRecordedBytes = 0;
+
+      // Detect hardware disconnect mid-recording
+      audioTracks.forEach((track) => {
+        track.onended = () => {
+          if (mediaRecorderRef.current === recorder && recorder.state !== 'inactive') {
+            try {
+              recorder.stop();
+            } catch {
+              // ignore
+            }
+          }
+        };
+      });
+
       recorder.ondataavailable = (e) => {
-        if (e.data.size > 0) audioChunksRef.current.push(e.data);
+        if (e.data && e.data.size > 0) {
+          totalRecordedBytes += e.data.size;
+          audioChunksRef.current.push(e.data);
+          if (totalRecordedBytes >= MAX_RECORDING_BYTES && recorder.state === 'recording') {
+            try {
+              recorder.stop();
+            } catch {
+              // ignore
+            }
+          }
+        }
       };
-      recorder.onstop = async () => {
+
+      recorder.onerror = () => {
+        if (maxDurationTimerRef.current) {
+          window.clearTimeout(maxDurationTimerRef.current);
+          maxDurationTimerRef.current = null;
+        }
         stopAmplitudeMeter();
-        stream.getTracks().forEach((t) => t.stop());
+        stream.getTracks().forEach((t) => {
+          t.onended = null;
+          t.stop();
+        });
         if (fallbackStreamRef.current === stream) {
           fallbackStreamRef.current = null;
         }
-        if (!isOpenRef.current) return;
-        const blob = new Blob(audioChunksRef.current, { type: mimeType });
+        if (mediaRecorderRef.current === recorder) {
+          mediaRecorderRef.current = null;
+          setPhase('idle');
+          setStatusMessage('Microphone recording was interrupted — tap the orb to try again.');
+        }
+      };
+
+      recorder.onstop = async () => {
+        if (maxDurationTimerRef.current) {
+          window.clearTimeout(maxDurationTimerRef.current);
+          maxDurationTimerRef.current = null;
+        }
+        stopAmplitudeMeter();
+        stream.getTracks().forEach((t) => {
+          t.onended = null;
+          t.stop();
+        });
+        if (fallbackStreamRef.current === stream) {
+          fallbackStreamRef.current = null;
+        }
+
+        const wasActiveRecorder = mediaRecorderRef.current === recorder;
+        if (wasActiveRecorder) {
+          mediaRecorderRef.current = null;
+        }
+
+        if (
+          discardFallbackRef.current ||
+          !wasActiveRecorder ||
+          !isOpenRef.current ||
+          mySessionId !== orbSessionIdRef.current
+        ) {
+          audioChunksRef.current = [];
+          return;
+        }
+
+        const blob = new Blob(audioChunksRef.current, { type: resolvedMime });
+        audioChunksRef.current = [];
+
         if (blob.size < 200) {
           setPhase('idle');
           setStatusMessage('Recording was too short. Tap the orb to try again.');
           return;
         }
+        if (blob.size > MAX_RECORDING_BYTES) {
+          setPhase('idle');
+          setStatusMessage('Recording exceeded the 5MB size limit. Please record a shorter clip.');
+          return;
+        }
+
         setPhase('transcribing');
         setStatusMessage('Transcribing via Gemini…');
+
+        const controller = new AbortController();
+        transcribeAbortRef.current = controller;
+        const timeoutTimer = window.setTimeout(() => {
+          try {
+            controller.abort();
+          } catch {
+            // ignore
+          }
+        }, TRANSCRIBE_FETCH_TIMEOUT_MS);
+
         try {
           const base64 = await new Promise<string>((resolve, reject) => {
             const reader = new FileReader();
@@ -368,17 +535,30 @@ export const LiveVoiceOrb: React.FC<LiveVoiceOrbProps> = ({
               const res = String(reader.result || '');
               resolve(res.includes(',') ? res.split(',')[1] : res);
             };
-            reader.onerror = () => reject(new Error('Could not read audio'));
+            reader.onerror = () => reject(new Error('Could not read recorded audio clip.'));
             reader.readAsDataURL(blob);
           });
+
+          if (!isOpenRef.current || mySessionId !== orbSessionIdRef.current || controller.signal.aborted) {
+            return;
+          }
+
           const headers = await buildAuthApiHeaders(auth.currentUser);
           const res = await fetch('/api/transcribe', {
             method: 'POST',
             headers,
-            body: JSON.stringify({ audioBase64: base64, mimeType }),
+            signal: controller.signal,
+            body: JSON.stringify({ audioBase64: base64, mimeType: resolvedMime }),
           });
-          const data = await res.json();
-          if (!res.ok) throw new Error(data.error || 'Transcription failed.');
+          const data = (await res.json().catch(() => ({}))) as {
+            transcript?: string;
+            error?: string;
+          };
+          if (!res.ok) {
+            throw new Error(data.error || `Transcription failed (HTTP ${res.status}).`);
+          }
+          if (!isOpenRef.current || mySessionId !== orbSessionIdRef.current) return;
+
           const text = sanitizeSpokenTranscript(String(data.transcript || ''));
           if (text) {
             submitVoiceTurn(text);
@@ -387,24 +567,48 @@ export const LiveVoiceOrb: React.FC<LiveVoiceOrbProps> = ({
             setStatusMessage('No clear speech heard in clip. Tap the orb to try again.');
           }
         } catch (err) {
+          if (!isOpenRef.current || mySessionId !== orbSessionIdRef.current) return;
           setPhase('idle');
-          setStatusMessage(err instanceof Error ? err.message : 'Transcription failed.');
+          if (err instanceof DOMException && err.name === 'AbortError') {
+            setStatusMessage('Audio transcription timed out. Tap the orb to try again.');
+          } else {
+            setStatusMessage(err instanceof Error ? err.message : 'Transcription failed.');
+          }
+        } finally {
+          window.clearTimeout(timeoutTimer);
+          if (transcribeAbortRef.current === controller) {
+            transcribeAbortRef.current = null;
+          }
         }
       };
 
       recorder.onstart = () => {
-        if (mediaRecorderRef.current === recorder && isOpenRef.current) {
+        if (mediaRecorderRef.current === recorder && isOpenRef.current && mySessionId === orbSessionIdRef.current) {
           setPhase('recording-fallback');
         }
       };
 
       mediaRecorderRef.current = recorder;
       setPhase('recording-fallback');
-      recorder.start();
-    } catch {
+      recorder.start(1000);
+
+      // Enforce maximum clip recording duration (2 minutes) so mic cannot stay open indefinitely
+      maxDurationTimerRef.current = window.setTimeout(() => {
+        if (mediaRecorderRef.current === recorder && recorder.state === 'recording') {
+          try {
+            recorder.stop();
+          } catch {
+            // ignore
+          }
+        }
+      }, MAX_RECORDING_DURATION_MS);
+    } catch (err) {
       stopAmplitudeMeter();
-      setPhase('idle');
-      setStatusMessage('Microphone permission denied. Allow mic access in browser settings.');
+      if (mySessionId === orbSessionIdRef.current) {
+        const diagnosis = classifyVoiceCaptureError(err);
+        setPhase('idle');
+        setStatusMessage(diagnosis.userMessage);
+      }
     }
   }, [cleanup, startAmplitudeMeter, stopAmplitudeMeter, submitVoiceTurn]);
 
@@ -413,7 +617,8 @@ export const LiveVoiceOrb: React.FC<LiveVoiceOrbProps> = ({
       if (!isOpenRef.current) return;
       onStopSpeaking();
       stopAllSpeech();
-      cleanup();
+      cleanup(true);
+      const mySessionId = orbSessionIdRef.current;
 
       hasSubmittedTurnRef.current = false;
       finalTextRef.current = '';
@@ -439,17 +644,35 @@ export const LiveVoiceOrb: React.FC<LiveVoiceOrbProps> = ({
       let heardAnything = false;
 
       recognition.onstart = () => {
-        if (recognitionRef.current !== recognition || hasSubmittedTurnRef.current) return;
+        if (
+          recognitionRef.current !== recognition ||
+          hasSubmittedTurnRef.current ||
+          mySessionId !== orbSessionIdRef.current
+        ) {
+          return;
+        }
         setPhase('listening');
       };
 
       recognition.onaudiostart = () => {
-        if (recognitionRef.current !== recognition || hasSubmittedTurnRef.current) return;
+        if (
+          recognitionRef.current !== recognition ||
+          hasSubmittedTurnRef.current ||
+          mySessionId !== orbSessionIdRef.current
+        ) {
+          return;
+        }
         setPhase('listening');
       };
 
       recognition.onresult = (event) => {
-        if (recognitionRef.current !== recognition || hasSubmittedTurnRef.current) return;
+        if (
+          recognitionRef.current !== recognition ||
+          hasSubmittedTurnRef.current ||
+          mySessionId !== orbSessionIdRef.current
+        ) {
+          return;
+        }
 
         let finalPart = '';
         let interimPart = '';
@@ -488,28 +711,38 @@ export const LiveVoiceOrb: React.FC<LiveVoiceOrbProps> = ({
         }
         silenceTimerRef.current = window.setTimeout(() => {
           const ready = sanitizeSpokenTranscript(latestTranscriptRef.current);
-          if (ready && !hasSubmittedTurnRef.current && isOpenRef.current) {
+          if (
+            ready &&
+            !hasSubmittedTurnRef.current &&
+            isOpenRef.current &&
+            mySessionId === orbSessionIdRef.current
+          ) {
             submitVoiceTurn(ready);
           }
         }, AUTO_SEND_SILENCE_MS);
       };
 
       recognition.onerror = (ev) => {
-        if (recognitionRef.current !== recognition) return;
+        if (recognitionRef.current !== recognition || mySessionId !== orbSessionIdRef.current) return;
         const code = ev.error || '';
+        if (code === 'aborted') return;
         if (code === 'language-not-supported' && lang === 'en-IN') {
           startLiveSpeech('en-US');
           return;
         }
-        if (code === 'not-allowed') {
+        const diagnosis = classifyVoiceCaptureError({ error: code });
+        if (diagnosis.category === 'permission_denied') {
+          recognitionRef.current = null;
           stopAmplitudeMeter();
-          setStatusMessage('Microphone access blocked. Allow mic permission in your browser.');
+          setStatusMessage(diagnosis.userMessage);
           setPhase('idle');
-        } else if (code === 'network' || code === 'audio-capture') {
+        } else if (diagnosis.category === 'network_error' || code === 'audio-capture') {
+          recognitionRef.current = null;
           stopAmplitudeMeter();
           setStatusMessage('Browser speech unavailable — switching to Gemini Audio Capture…');
           void startAudioFallback();
-        } else if (code === 'no-speech') {
+        } else if (diagnosis.category === 'no_speech') {
+          recognitionRef.current = null;
           stopAmplitudeMeter();
           const ready = sanitizeSpokenTranscript(latestTranscriptRef.current);
           if (ready && !hasSubmittedTurnRef.current) {
@@ -519,13 +752,15 @@ export const LiveVoiceOrb: React.FC<LiveVoiceOrbProps> = ({
             setPhase('idle');
           }
         } else {
+          recognitionRef.current = null;
           stopAmplitudeMeter();
+          setStatusMessage(diagnosis.userMessage);
           setPhase('idle');
         }
       };
 
       recognition.onend = () => {
-        if (recognitionRef.current !== recognition) return;
+        if (recognitionRef.current !== recognition || mySessionId !== orbSessionIdRef.current) return;
         recognitionRef.current = null;
         stopAmplitudeMeter();
         if (silenceTimerRef.current) {
@@ -549,11 +784,16 @@ export const LiveVoiceOrb: React.FC<LiveVoiceOrbProps> = ({
         recognition.start();
         void startAmplitudeMeter();
         watchdogRef.current = window.setTimeout(() => {
-          if (!heardAnything && recognitionRef.current === recognition) {
+          if (
+            !heardAnything &&
+            recognitionRef.current === recognition &&
+            mySessionId === orbSessionIdRef.current
+          ) {
             setStatusMessage('No browser transcript after 5s — tap Gemini Audio Capture below.');
           }
         }, 5000);
       } catch {
+        recognitionRef.current = null;
         void startAudioFallback();
       }
     },
@@ -563,7 +803,7 @@ export const LiveVoiceOrb: React.FC<LiveVoiceOrbProps> = ({
   // Auto-start hands-free listening when Live Voice Orb opens; full cleanup on close
   useEffect(() => {
     if (!isOpen) {
-      cleanup();
+      cleanup(true);
       hasSubmittedTurnRef.current = false;
       latestTranscriptRef.current = '';
       finalTextRef.current = '';
@@ -584,7 +824,9 @@ export const LiveVoiceOrb: React.FC<LiveVoiceOrbProps> = ({
       }, 160);
     }
 
-    return cleanup;
+    return () => {
+      cleanup(true);
+    };
   }, [isOpen]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Track Speaking -> Done transition to automatically resume hands-free listening
@@ -635,7 +877,7 @@ export const LiveVoiceOrb: React.FC<LiveVoiceOrbProps> = ({
       if (ready) {
         submitVoiceTurn(ready);
       } else {
-        cleanup();
+        cleanup(true);
         setPhase('idle');
         setTranscript('');
         setStatusMessage('Paused. Tap the orb to speak hands-free.');
@@ -643,7 +885,13 @@ export const LiveVoiceOrb: React.FC<LiveVoiceOrbProps> = ({
       return;
     }
     if (phase === 'recording-fallback') {
-      mediaRecorderRef.current?.stop();
+      discardFallbackRef.current = false;
+      try {
+        mediaRecorderRef.current?.stop();
+      } catch {
+        cleanup(true);
+        setPhase('idle');
+      }
       return;
     }
     startLiveSpeech('en-IN');
@@ -1118,11 +1366,14 @@ export const LiveVoiceOrb: React.FC<LiveVoiceOrbProps> = ({
 
               <button
                 type="button"
-                onClick={() =>
-                  phase === 'recording-fallback'
-                    ? mediaRecorderRef.current?.stop()
-                    : void startAudioFallback()
-                }
+                onClick={() => {
+                  if (phase === 'recording-fallback') {
+                    discardFallbackRef.current = false;
+                    mediaRecorderRef.current?.stop();
+                  } else {
+                    void startAudioFallback();
+                  }
+                }}
                 disabled={phase === 'transcribing' || phase === 'sending' || isGenerating}
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border text-xs font-medium ultron-press cursor-pointer disabled:opacity-50"
                 style={{

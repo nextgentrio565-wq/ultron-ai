@@ -1751,6 +1751,12 @@ export default function App() {
             setSpeakingTurnId(null);
           }
         },
+        onError: (err) => {
+          setSpeakingMemberId(null);
+          setSpeakingMessageId(null);
+          setSpeakingTurnId(null);
+          setErrorBanner(err instanceof Error ? err.message : String(err));
+        },
       });
     },
     [settings.autoVoiceMode, settings.voicePitchOffset, settings.voiceRateOffset],
@@ -1775,6 +1781,12 @@ export default function App() {
             setSpeakingMemberId(null);
             setSpeakingMessageId(null);
             setSpeakingTurnId(null);
+          },
+          onError: (err) => {
+            setSpeakingMemberId(null);
+            setSpeakingMessageId(null);
+            setSpeakingTurnId(null);
+            setErrorBanner(err instanceof Error ? err.message : String(err));
           },
         },
       );

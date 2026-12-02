@@ -711,37 +711,296 @@ export async function runStrongDebateMode(
   return defaultOrchestrator.runStrongDebateMode(payload, writer, onSuccess, parentSignal);
 }
 
-// --- BACKUP AUDIO TRANSCRIPTION (MediaRecorder audio/webm -> Server Gemini) ---
+// --- AUDIO PAYLOAD VALIDATION & BACKUP AUDIO TRANSCRIPTION (MediaRecorder -> Server Gemini) ---
+
+export class AudioValidationError extends Error {
+  readonly code:
+    | 'empty_audio'
+    | 'oversized_audio'
+    | 'invalid_base64'
+    | 'unsupported_mime'
+    | 'malformed_audio'
+    | 'duration_exceeded';
+  readonly httpStatus: number;
+
+  constructor(
+    code:
+      | 'empty_audio'
+      | 'oversized_audio'
+      | 'invalid_base64'
+      | 'unsupported_mime'
+      | 'malformed_audio'
+      | 'duration_exceeded',
+    message: string,
+    httpStatus = 400,
+  ) {
+    super(message);
+    this.name = 'AudioValidationError';
+    this.code = code;
+    this.httpStatus = httpStatus;
+  }
+}
+
+export const ALLOWED_AUDIO_MIMES = new Set([
+  'audio/webm',
+  'audio/webm;codecs=opus',
+  'audio/mp4',
+  'audio/mp4;codecs=mp4a.40.2',
+  'audio/x-m4a',
+  'audio/m4a',
+  'audio/ogg',
+  'audio/ogg;codecs=opus',
+  'audio/wav',
+  'audio/wave',
+  'audio/x-wav',
+  'audio/mpeg',
+  'audio/mp3',
+]);
+
+export const MIN_AUDIO_BYTES = 64;
+export const MAX_AUDIO_BYTES = 5 * 1024 * 1024; // 5 MB binary cap
+export const MAX_AUDIO_BASE64_CHARS = 6_800_000;
+export const MAX_WAV_DURATION_SEC = 180; // 3 minutes max duration for WAV payloads
+
+export interface ValidatedAudioPayload {
+  buffer: Buffer;
+  normalizedMime: string;
+  detectedFormat: 'webm' | 'ogg' | 'wav' | 'mp4' | 'mp3';
+  byteSize: number;
+  estimatedDurationSec?: number;
+}
+
+function detectAudioContainerSignature(buf: Buffer): {
+  format: 'webm' | 'ogg' | 'wav' | 'mp4' | 'mp3' | null;
+  rejectReason?: string;
+} {
+  if (buf.length < 12) {
+    return { format: null, rejectReason: 'Audio clip is truncated or too short.' };
+  }
+
+  // Explicitly reject text/script/image/document magic bytes masquerading as audio
+  const headAscii = buf.subarray(0, Math.min(64, buf.length)).toString('utf8').trimStart();
+  if (
+    headAscii.startsWith('<') ||
+    headAscii.startsWith('{') ||
+    headAscii.startsWith('[') ||
+    /^data:/i.test(headAscii)
+  ) {
+    return { format: null, rejectReason: 'Payload is structured text or markup, not valid binary audio.' };
+  }
+  if (
+    (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) || // PNG
+    (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) || // JPEG
+    buf.subarray(0, 5).toString('ascii') === '%PDF-' || // PDF
+    (buf[0] === 0x50 && buf[1] === 0x4b && buf[2] === 0x03 && buf[3] === 0x04) // ZIP/DOCX
+  ) {
+    return { format: null, rejectReason: 'Non-audio binary file disguised as audio payload.' };
+  }
+
+  // 1. WebM / Matroska EBML header: 1A 45 DF A3
+  if (buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3) {
+    return { format: 'webm' };
+  }
+
+  // 2. Ogg container: "OggS" (4F 67 67 53)
+  if (buf[0] === 0x4f && buf[1] === 0x67 && buf[2] === 0x67 && buf[3] === 0x53) {
+    return { format: 'ogg' };
+  }
+
+  // 3. RIFF WAVE container: "RIFF" .... "WAVE"
+  if (
+    buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    buf.subarray(8, 12).toString('ascii') === 'WAVE'
+  ) {
+    return { format: 'wav' };
+  }
+
+  // 4. MP4 / M4A ISO BMFF container: bytes 4..8 == "ftyp" or "moov" or "mdat" or "styp"
+  const boxType = buf.subarray(4, 8).toString('ascii');
+  if (boxType === 'ftyp' || boxType === 'moov' || boxType === 'mdat' || boxType === 'styp') {
+    return { format: 'mp4' };
+  }
+
+  // 5. MP3: "ID3" tag or MPEG frame sync (0xFF followed by 0xE0..0xFF with valid layer/bitrate bits)
+  if (buf.subarray(0, 3).toString('ascii') === 'ID3') {
+    return { format: 'mp3' };
+  }
+  if (buf[0] === 0xff && (buf[1] & 0xe0) === 0xe0 && (buf[1] & 0x06) !== 0x00) {
+    return { format: 'mp3' };
+  }
+
+  return { format: null, rejectReason: 'Unrecognized or corrupted audio container header.' };
+}
+
+export function validateAudioPayload(
+  rawBase64Input: string,
+  rawMimeInput: string,
+): ValidatedAudioPayload {
+  const trimmedMime = (rawMimeInput || 'audio/webm').trim().toLowerCase();
+  const baseMime = trimmedMime.split(';')[0]?.trim() || 'audio/webm';
+
+  if (!ALLOWED_AUDIO_MIMES.has(trimmedMime) && !ALLOWED_AUDIO_MIMES.has(baseMime)) {
+    throw new AudioValidationError(
+      'unsupported_mime',
+      'Unsupported audio recording format.',
+      400,
+    );
+  }
+
+  const rawStr = (rawBase64Input || '').trim();
+  if (!rawStr) {
+    throw new AudioValidationError('empty_audio', 'Audio recording is empty.', 400);
+  }
+
+  // Strip optional data URL prefix if client sent one
+  const cleanBase64 = rawStr.includes(',') ? rawStr.split(',').pop()!.trim() : rawStr;
+  const compactBase64 = cleanBase64.replace(/\s+/g, '');
+
+  if (!compactBase64) {
+    throw new AudioValidationError('empty_audio', 'Audio recording is empty.', 400);
+  }
+  if (compactBase64.length > MAX_AUDIO_BASE64_CHARS) {
+    throw new AudioValidationError(
+      'oversized_audio',
+      'Audio recording exceeds the 5MB maximum size limit.',
+      400,
+    );
+  }
+
+  if (
+    compactBase64.length % 4 === 1 ||
+    !/^[A-Za-z0-9+/]+={0,2}$/.test(compactBase64)
+  ) {
+    throw new AudioValidationError(
+      'invalid_base64',
+      'Malformed base64 encoding in audio payload.',
+      400,
+    );
+  }
+
+  const buffer = Buffer.from(compactBase64, 'base64');
+  if (buffer.length < MIN_AUDIO_BYTES) {
+    throw new AudioValidationError(
+      'empty_audio',
+      'Audio recording is too short or empty.',
+      400,
+    );
+  }
+  if (buffer.length > MAX_AUDIO_BYTES) {
+    throw new AudioValidationError(
+      'oversized_audio',
+      'Audio recording exceeds the 5MB maximum size limit.',
+      400,
+    );
+  }
+
+  const detection = detectAudioContainerSignature(buffer);
+  if (!detection.format) {
+    throw new AudioValidationError(
+      'malformed_audio',
+      detection.rejectReason || 'Malformed or corrupted audio data.',
+      400,
+    );
+  }
+
+  // Check WAV header sanity and duration bounds when RIFF/WAVE
+  let estimatedDurationSec: number | undefined;
+  if (detection.format === 'wav') {
+    if (buffer.length < 44) {
+      throw new AudioValidationError(
+        'malformed_audio',
+        'Truncated WAV header in audio payload.',
+        400,
+      );
+    }
+    const channels = buffer.readUInt16LE(22);
+    const sampleRate = buffer.readUInt32LE(24);
+    const byteRate = buffer.readUInt32LE(28);
+    const bitsPerSample = buffer.readUInt16LE(34);
+    if (
+      channels < 1 ||
+      channels > 8 ||
+      sampleRate < 4000 ||
+      sampleRate > 192000 ||
+      bitsPerSample < 8 ||
+      bitsPerSample > 64
+    ) {
+      throw new AudioValidationError(
+        'malformed_audio',
+        'Corrupted WAV format parameters in audio header.',
+        400,
+      );
+    }
+    const effectiveByteRate =
+      byteRate > 0 ? byteRate : sampleRate * channels * Math.max(1, bitsPerSample / 8);
+    const declaredDataBytes =
+      buffer.subarray(36, 40).toString('ascii') === 'data' ? buffer.readUInt32LE(40) : 0;
+    const audioDataBytes = Math.max(0, buffer.length - 44, declaredDataBytes);
+    estimatedDurationSec = Number((audioDataBytes / effectiveByteRate).toFixed(2));
+    if (estimatedDurationSec > MAX_WAV_DURATION_SEC) {
+      throw new AudioValidationError(
+        'duration_exceeded',
+        `Audio clip duration (${Math.round(estimatedDurationSec)}s) exceeds the ${MAX_WAV_DURATION_SEC}s maximum limit.`,
+        400,
+      );
+    }
+  }
+
+  const formatToMime: Record<ValidatedAudioPayload['detectedFormat'], string> = {
+    webm: 'audio/webm',
+    ogg: 'audio/ogg',
+    wav: 'audio/wav',
+    mp4: 'audio/mp4',
+    mp3: 'audio/mpeg',
+  };
+
+  return {
+    buffer,
+    normalizedMime: formatToMime[detection.format],
+    detectedFormat: detection.format,
+    byteSize: buffer.length,
+    estimatedDurationSec,
+  };
+}
+
 export async function transcribeAudioBuffer(
   audioBase64: string,
   mimeType: string,
   signal?: AbortSignal,
 ): Promise<{ transcript: string; modelUsed: string }> {
+  if (signal?.aborted) {
+    throw new Error('Request aborted by client');
+  }
+  const validated = validateAudioPayload(audioBase64, mimeType);
   const ai = getGeminiClient();
   const audioPart = {
     inlineData: {
-      mimeType,
-      data: audioBase64,
+      mimeType: validated.normalizedMime,
+      data: validated.buffer.toString('base64'),
     },
   };
   const instructionPart = {
     text: 'Transcribe the spoken speech in this audio accurately into clean plain text. Return ONLY the spoken words with proper punctuation, no commentary or timestamps. If no speech is audible, return an empty string.',
   };
 
-  const startedAt = Date.now();
   const runTranscribeModel = async (
     modelId: string,
     isFallback: boolean,
     lowThinking = false,
+    attemptSignal?: AbortSignal,
   ): Promise<string> => {
+    if (attemptSignal?.aborted || signal?.aborted) {
+      throw new Error('Request aborted by client');
+    }
     const attemptStart = Date.now();
     try {
       const res = await ai.models.generateContent({
         model: modelId,
         contents: { parts: [audioPart, instructionPart] },
-        ...(lowThinking
-          ? { config: { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } }
-          : {}),
+        config: {
+          ...(lowThinking ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } : {}),
+          ...(attemptSignal ? { abortSignal: attemptSignal } : {}),
+        },
       });
       const text = (res.text ?? '').trim();
       recordDedicatedOperationOutcome({
@@ -751,6 +1010,7 @@ export async function transcribeAudioBuffer(
         capability: 'input_audio',
         durationMs: Date.now() - attemptStart,
         fallbackUsed: isFallback,
+        signal: attemptSignal ?? signal,
       });
       return text;
     } catch (err) {
@@ -762,6 +1022,7 @@ export async function transcribeAudioBuffer(
         durationMs: Date.now() - attemptStart,
         fallbackUsed: isFallback,
         err,
+        signal: attemptSignal ?? signal,
       });
       throw err;
     }
@@ -772,24 +1033,26 @@ export async function transcribeAudioBuffer(
       {
         label: 'gemini-4-hydrogen',
         isFallback: false,
-        execute: () => runTranscribeModel('gemini-4-hydrogen', false, true),
+        execute: (attemptSignal) =>
+          runTranscribeModel('gemini-4-hydrogen', false, true, attemptSignal),
       },
       {
         label: 'gemini-3.5-transcribe',
         isFallback: true,
-        execute: () => runTranscribeModel('gemini-3.5-transcribe', true, false),
+        execute: (attemptSignal) =>
+          runTranscribeModel('gemini-3.5-transcribe', true, false, attemptSignal),
       },
       {
         label: 'gemini-3.1-flash-lite',
         isFallback: true,
-        execute: () => runTranscribeModel('gemini-3.1-flash-lite', true, false),
+        execute: (attemptSignal) =>
+          runTranscribeModel('gemini-3.1-flash-lite', true, false, attemptSignal),
       },
     ],
     ATTEMPT_TIMEOUT_MS,
     signal,
   );
 
-  void startedAt;
   return { transcript: result, modelUsed: label };
 }
 
@@ -1861,6 +2124,18 @@ function getOrderedTtsAttempts(): TtsAttemptConfig[] {
 export async function synthesizeHumanSpeech(
   params: SynthesizeSpeechParams,
 ): Promise<SynthesizeSpeechResult> {
+  if (params.signal?.aborted) {
+    throw new Error('Request aborted by client');
+  }
+  const cleanText = sanitizeSpeechText(params.text).slice(0, 1400);
+  if (!cleanText || !/[a-zA-Z0-9\u00C0-\u024F\u0400-\u04FF\u0900-\u097F\u4E00-\u9FFF]/.test(cleanText)) {
+    throw new AudioValidationError(
+      'empty_audio',
+      'Text contains no speakable words.',
+      400,
+    );
+  }
+
   const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey) {
     throw new Error('GEMINI_API_KEY is not configured');
@@ -1874,10 +2149,6 @@ export async function synthesizeHumanSpeech(
       },
     },
   });
-  const cleanText = sanitizeSpeechText(params.text).slice(0, 1400);
-  if (!cleanText) {
-    throw new Error('Speech text cannot be empty.');
-  }
 
   const speakerId: CouncilMemberId = params.speakerId || 'fast';
   const voiceName: HumanVoiceName =
@@ -1887,6 +2158,7 @@ export async function synthesizeHumanSpeech(
 
   const stylePrompt = buildHumanStylePrompt(params);
   const attempts = getOrderedTtsAttempts();
+  const perAttemptTimeoutMs = 10_000;
 
   let lastError: unknown = null;
 
@@ -1909,7 +2181,7 @@ export async function synthesizeHumanSpeech(
           };
 
       const response = await runWithTimeout(
-        () =>
+        (attemptSignal) =>
           ai.models.generateContent({
             model: attempt.model,
             contents: [
@@ -1925,9 +2197,10 @@ export async function synthesizeHumanSpeech(
                   prebuiltVoiceConfig: { voiceName },
                 },
               },
+              abortSignal: attemptSignal,
             },
           }),
-        22_000,
+        perAttemptTimeoutMs,
         params.signal,
       );
 
@@ -1945,6 +2218,13 @@ export async function synthesizeHumanSpeech(
       }
 
       const wavBuffer = ensureWavBuffer(rawBuffer, inlineData.mimeType);
+      if (
+        wavBuffer.length <= 44 ||
+        wavBuffer.subarray(0, 4).toString('ascii') !== 'RIFF' ||
+        wavBuffer.subarray(8, 12).toString('ascii') !== 'WAVE'
+      ) {
+        throw new Error(`${attempt.model} produced an invalid WAV container.`);
+      }
 
       // Remember this working combination for fast-path ordering on subsequent TTS calls
       lastSuccessfulTtsConfig = {
@@ -1959,6 +2239,7 @@ export async function synthesizeHumanSpeech(
         capability: 'output_audio',
         durationMs: Date.now() - attemptStart,
         fallbackUsed: i > 0,
+        signal: params.signal,
       });
 
       return {
@@ -1980,6 +2261,7 @@ export async function synthesizeHumanSpeech(
         durationMs: Date.now() - attemptStart,
         fallbackUsed: i > 0,
         err,
+        signal: params.signal,
       });
       const msg = redactSensitiveSecrets(err instanceof Error ? err.message : String(err));
       console.error(
