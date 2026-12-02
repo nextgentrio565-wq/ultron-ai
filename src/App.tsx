@@ -154,6 +154,11 @@ import {
 } from './lib/voiceEngine';
 import { estimateReadingTime } from './lib/readingTime';
 import { stripMentorBlocksForPlainText } from './lib/mentorBlocks';
+import {
+  applyDebateSseEvent,
+  createInitialDebateStreamState,
+} from './lib/debateSse';
+import { serializeAttachmentsForChatRequest } from './lib/attachments';
 import { Sidebar } from './components/Sidebar';
 import { CommandDock } from './components/CommandDock';
 import { Drawers } from './components/Drawers';
@@ -233,6 +238,7 @@ interface RetryCardState {
   outputType: OutputType;
   roleId: string;
   message: string;
+  attachments?: AttachmentItem[];
   tierRestricted?: boolean;
   enhancedPrompt?: string;
   storyboardPrompt?: string;
@@ -1885,6 +1891,7 @@ export default function App() {
         preferSvgDiagram?: boolean;
         autoFixedOriginal?: string;
         overrideMemories?: string[];
+        retryAttachments?: AttachmentItem[];
       },
     ) => {
       const trimmed = promptText.trim();
@@ -2024,7 +2031,9 @@ export default function App() {
         );
       }
 
-      const currentAttachments = [...attachments];
+      const currentAttachments = override?.retryAttachments
+        ? [...override.retryAttachments]
+        : [...attachments];
       setAttachments([]);
 
       const priorHistory = (messagesByThread[targetThreadId] || []).map((m) => ({
@@ -2360,24 +2369,18 @@ export default function App() {
           : useMode === 'fast'
             ? '⚡ Fast'
             : 'Normal';
+      let streamState = createInitialDebateStreamState({
+        mode: useMode,
+        initialLabel,
+      });
       setStreamingMsg({
         id: assistantId,
-        thinkingLabel: initialLabel,
-        liveStage:
-          useMode === 'debate'
-            ? 'Round 1 · Opening positions in Council Chat…'
-            : 'Thinking…',
-        thinkingSteps: [],
-        activeReasoningIds: useMode === 'debate' ? ['logic', 'challenger', 'verifier'] : ['fast'],
-        activeTurns:
-          useMode === 'debate'
-            ? [
-                { turnId: 'r1-logic', id: 'logic', role: 'Proposer · Logic Checker', round: 1 },
-                { turnId: 'r1-challenger', id: 'challenger', role: 'Challenger · Critical Skeptic', round: 1 },
-                { turnId: 'r1-verifier', id: 'verifier', role: 'Analyst · Fact & Code Verifier', round: 1 },
-              ]
-            : [],
-        citations: [],
+        thinkingLabel: streamState.thinkingLabel,
+        liveStage: streamState.liveStage,
+        thinkingSteps: streamState.thinkingSteps,
+        activeReasoningIds: streamState.activeReasoningIds,
+        activeTurns: streamState.activeTurns,
+        citations: streamState.citations,
         content: '',
         mode: useMode,
         outputType: 'chat',
@@ -2422,16 +2425,6 @@ export default function App() {
         },
       });
       streamPacerRef.current = revealPacer;
-
-      let accumulatedText = '';
-      let finalLabel = initialLabel;
-      let finalSteps: ThinkingStep[] = [];
-      let finalUsedMemories: string[] = [];
-      let finalCitations: GroundedCitation[] = [];
-      let finalMediaType: MediaType = 'none';
-      let finalMediaPayload: string | undefined;
-      let finalMediaBadge: string | undefined;
-      let finalFallbackUsed = false;
 
       const shouldStreamAutoVoice =
         useOutput === 'chat' &&
@@ -2485,11 +2478,7 @@ export default function App() {
             roleName: selectedRole.name,
             roleRules: selectedRole.systemRules,
             skills: enabledSkills.map((s) => ({ name: s.name, content: s.content })),
-            attachments: currentAttachments.map((a) => ({
-              name: a.name,
-              content: a.content,
-              type: a.type,
-            })),
+            attachments: serializeAttachmentsForChatRequest(currentAttachments),
             personalIntelligence: {
               interests: settings.interests,
               learningStyle: settings.learningStyle,
@@ -2557,250 +2546,119 @@ export default function App() {
               continue;
             }
 
-            if (eventName === 'model_start') {
-              const id = parsed.id as CouncilMemberId | undefined;
-              const turnId =
-                typeof parsed.turnId === 'string'
-                  ? parsed.turnId
-                  : id
-                    ? `turn-${id}`
-                    : undefined;
-              const role = typeof parsed.role === 'string' ? parsed.role : '';
-              const round: 1 | 2 | undefined =
-                parsed.round === 1 ? 1 : parsed.round === 2 ? 2 : undefined;
-              const replyTo = typeof parsed.replyTo === 'string' ? parsed.replyTo : undefined;
+            const prevStepsCount = streamState.thinkingSteps.length;
+            const { nextState, effects } = applyDebateSseEvent(
+              streamState,
+              eventName,
+              parsed,
+              {
+                mode: useMode,
+                shouldStreamAutoVoice,
+                shouldIncludeDebateStepsInVoice,
+              },
+            );
+            streamState = nextState;
 
-              if (id) {
-                setStreamingMsg((prev) => {
-                  if (!prev) return prev;
-                  const nextReasoning = prev.activeReasoningIds.includes(id)
-                    ? prev.activeReasoningIds
-                    : [...prev.activeReasoningIds, id];
-                  const nextTurns =
-                    turnId && !prev.activeTurns.some((t) => t.turnId === turnId)
-                      ? [...prev.activeTurns, { turnId, id, role, round, replyTo }]
-                      : prev.activeTurns.map((t) =>
-                          turnId && t.turnId === turnId
-                            ? { ...t, role: role || t.role, round: round ?? t.round, replyTo: replyTo ?? t.replyTo }
-                            : t,
-                        );
-                  return {
-                    ...prev,
-                    activeReasoningIds: nextReasoning,
-                    activeTurns: nextTurns,
-                  };
-                });
-              }
-            } else if (eventName === 'model_delta') {
-              const id = parsed.id as CouncilMemberId | undefined;
-              const turnId =
-                typeof parsed.turnId === 'string'
-                  ? parsed.turnId
-                  : id
-                    ? `turn-${id}`
-                    : undefined;
-              const draftText = typeof parsed.text === 'string' ? parsed.text : '';
-              const modelName = typeof parsed.model === 'string' ? parsed.model : undefined;
-              const fallbackUsed = parsed.fallbackUsed === true;
-              const role = typeof parsed.role === 'string' ? parsed.role : '';
-              const round: 1 | 2 | undefined =
-                parsed.round === 1 ? 1 : parsed.round === 2 ? 2 : undefined;
-              const replyTo = typeof parsed.replyTo === 'string' ? parsed.replyTo : undefined;
+            if (effects.errorMessage) {
+              throw new Error(
+                sanitizeUiError(
+                  effects.errorMessage,
+                  'The AI council hit temporary congestion across providers. Click retry to run again.',
+                ),
+              );
+            }
 
-              if (id && turnId) {
-                setStreamingMsg((prev) => {
-                  if (!prev) return prev;
-                  const exists = prev.activeTurns.some((t) => t.turnId === turnId);
-                  const nextTurns = exists
-                    ? prev.activeTurns.map((t) =>
-                        t.turnId === turnId
-                          ? {
-                              ...t,
-                              role: role || t.role,
-                              draftText,
-                              model: modelName || t.model,
-                              fallbackUsed,
-                            }
-                          : t,
-                      )
-                    : [
-                        ...prev.activeTurns,
-                        {
-                          turnId,
-                          id,
-                          role,
-                          round,
-                          replyTo,
-                          draftText,
-                          model: modelName,
-                          fallbackUsed,
-                        },
-                      ];
-                  return {
-                    ...prev,
-                    activeTurns: nextTurns,
-                  };
-                });
-              }
-            } else if (eventName === 'model_reset') {
-              const turnId = typeof parsed.turnId === 'string' ? parsed.turnId : undefined;
-              if (turnId) {
-                setStreamingMsg((prev) =>
-                  prev
-                    ? {
-                        ...prev,
-                        activeTurns: prev.activeTurns.map((t) =>
-                          t.turnId === turnId ? { ...t, draftText: '' } : t,
-                        ),
-                      }
-                    : prev,
-                );
-              }
-            } else if (eventName === 'model_done') {
-              const step = parsed.step as ThinkingStep | undefined;
-              const nextStage = typeof parsed.stage === 'string' ? parsed.stage : undefined;
-              if (step) {
-                const keyOf = (s: ThinkingStep) =>
-                  s.turnId || `${s.round ?? 1}-${s.id || s.role}`;
-                const targetKey = keyOf(step);
-                finalSteps = [...finalSteps.filter((s) => keyOf(s) !== targetKey), step];
-                if (shouldIncludeDebateStepsInVoice && step.summary && step.id !== 'judge') {
-                  const memberId = step.id || inferMemberId(step.role);
+            if (effects.enqueueCouncilStep) {
+              enqueueStreamingCouncilStep(effects.enqueueCouncilStep);
+            } else if (
+              eventName === 'trace' &&
+              shouldIncludeDebateStepsInVoice &&
+              prevStepsCount === 0 &&
+              streamState.thinkingSteps.length > 0
+            ) {
+              // Fallback: enqueue council steps from trace only if model_done events were absent
+              for (const traceStep of streamState.thinkingSteps) {
+                const memberId = traceStep.id || inferMemberId(traceStep.role);
+                if (memberId !== 'judge' && traceStep.summary) {
                   enqueueStreamingCouncilStep({
                     speakerId: memberId,
-                    role: step.role,
-                    round: step.round,
-                    replyTo: step.replyTo,
-                    turnId: step.turnId,
-                    summary: step.summary,
+                    role: traceStep.role,
+                    round: traceStep.round,
+                    replyTo: traceStep.replyTo,
+                    turnId: traceStep.turnId,
+                    summary: traceStep.summary,
                   });
                 }
-                setStreamingMsg((prev) => {
-                  if (!prev) return prev;
-                  const nextTurns = prev.activeTurns.filter(
-                    (t) => t.turnId !== (step.turnId || targetKey),
-                  );
-                  const stillActiveIds = Array.from(new Set(nextTurns.map((t) => t.id)));
-                  return {
-                    ...prev,
-                    liveStage: nextStage || prev.liveStage,
-                    thinkingSteps: finalSteps,
-                    activeTurns: nextTurns,
-                    activeReasoningIds: stillActiveIds,
-                  };
-                });
               }
-            } else if (eventName === 'citations') {
-              const incoming = Array.isArray(parsed.citations)
-                ? (parsed.citations as GroundedCitation[])
-                : [];
-              if (incoming.length > 0) {
-                finalCitations = incoming;
-                setStreamingMsg((prev) =>
-                  prev ? { ...prev, citations: incoming } : prev,
-                );
-              }
-            } else if (eventName === 'reset') {
-              accumulatedText = '';
+            }
+
+            if (effects.resetReveal) {
               revealPacer.reset();
+            }
+            if (effects.initVoiceSession) {
               initStreamingVoiceForTurn();
-            } else if (eventName === 'status') {
-              const stage = typeof parsed.stage === 'string' ? parsed.stage : '';
-              const label = typeof parsed.label === 'string' ? parsed.label : finalLabel;
-              finalLabel = label;
-              setStreamingMsg((prev) =>
-                prev ? { ...prev, thinkingLabel: label, liveStage: stage } : prev,
-              );
-            } else if (eventName === 'trace') {
-              const steps = Array.isArray(parsed.steps) ? (parsed.steps as ThinkingStep[]) : [];
-              const label =
-                typeof parsed.thinkingLabel === 'string' ? parsed.thinkingLabel : finalLabel;
-              finalLabel = label;
-              finalSteps = steps;
+            }
+            if (effects.doneFullText) {
+              revealPacer.setTarget(effects.doneFullText);
+            }
+            if (effects.streamVoiceCumulativeText) {
+              feedStreamingSpeechText(effects.streamVoiceCumulativeText, false);
+            }
+            if (effects.finishVoiceWithText) {
+              finishStreamingSpeechSession(effects.finishVoiceWithText);
+            }
+            if (effects.deltaPiece) {
+              revealPacer.push(effects.deltaPiece);
+            }
+
+            if (
+              eventName === 'model_start' ||
+              eventName === 'model_delta' ||
+              eventName === 'model_reset' ||
+              eventName === 'model_done' ||
+              eventName === 'citations' ||
+              eventName === 'status' ||
+              eventName === 'trace' ||
+              eventName === 'done' ||
+              effects.firstTokenStage
+            ) {
+              const snapshot = streamState;
               setStreamingMsg((prev) =>
                 prev
                   ? {
                       ...prev,
-                      thinkingLabel: label,
-                      thinkingSteps: steps,
-                      activeReasoningIds: [],
-                      activeTurns: [],
+                      thinkingLabel: snapshot.thinkingLabel,
+                      liveStage:
+                        eventName === 'delta' && prev.content
+                          ? prev.liveStage
+                          : snapshot.liveStage,
+                      thinkingSteps: snapshot.thinkingSteps,
+                      activeReasoningIds: snapshot.activeReasoningIds,
+                      activeTurns: snapshot.activeTurns,
+                      citations: snapshot.citations,
                     }
                   : prev,
-              );
-            } else if (eventName === 'delta') {
-              const piece = typeof parsed.text === 'string' ? parsed.text : '';
-              if (piece) {
-                accumulatedText += piece;
-                if (shouldStreamAutoVoice) {
-                  feedStreamingSpeechText(accumulatedText, false);
-                }
-                if (accumulatedText.length === piece.length) {
-                  setStreamingMsg((prev) =>
-                    prev && !prev.content
-                      ? {
-                          ...prev,
-                          liveStage: useMode === 'debate' ? prev.liveStage : 'Drafting…',
-                        }
-                      : prev,
-                  );
-                }
-                revealPacer.push(piece);
-              }
-            } else if (eventName === 'done') {
-              if (typeof parsed.fullText === 'string' && parsed.fullText) {
-                accumulatedText = parsed.fullText;
-                revealPacer.setTarget(accumulatedText);
-              }
-              if (shouldStreamAutoVoice && accumulatedText.trim()) {
-                finishStreamingSpeechSession(accumulatedText);
-              }
-              if (Array.isArray(parsed.thinkingSteps)) {
-                finalSteps = parsed.thinkingSteps as ThinkingStep[];
-              }
-              if (typeof parsed.thinkingLabel === 'string') {
-                finalLabel = parsed.thinkingLabel;
-              }
-              if (Array.isArray(parsed.usedMemories)) {
-                finalUsedMemories = parsed.usedMemories.filter(
-                  (m): m is string => typeof m === 'string',
-                );
-              }
-              if (Array.isArray(parsed.citations)) {
-                finalCitations = parsed.citations as GroundedCitation[];
-              }
-              if (
-                parsed.mediaType === 'canvas' &&
-                typeof parsed.mediaPayload === 'string' &&
-                parsed.mediaPayload.trim()
-              ) {
-                finalMediaType = 'canvas';
-                finalMediaPayload = parsed.mediaPayload;
-                finalMediaBadge =
-                  typeof parsed.mediaBadge === 'string'
-                    ? parsed.mediaBadge
-                    : 'Interactive Live Canvas';
-              }
-              if (parsed.fallbackUsed === true) {
-                finalFallbackUsed = true;
-              }
-            } else if (eventName === 'error') {
-              throw new Error(
-                sanitizeUiError(
-                  parsed.message,
-                  'The AI council hit temporary congestion across providers. Click retry to run again.',
-                ),
               );
             }
           }
         }
 
-        if (!isStaleGeneration() && accumulatedText.trim()) {
+        const finalText = streamState.accumulatedText;
+        const finalLabel = streamState.thinkingLabel;
+        const finalSteps = streamState.thinkingSteps;
+        const finalUsedMemories = streamState.usedMemories;
+        const finalCitations = streamState.citations;
+        const finalMediaType = streamState.mediaType;
+        const finalMediaPayload = streamState.mediaPayload;
+        const finalMediaBadge = streamState.mediaBadge;
+        const finalFallbackUsed = streamState.fallbackUsed;
+
+        if (!isStaleGeneration() && finalText.trim()) {
           if (shouldStreamAutoVoice) {
-            finishStreamingSpeechSession(accumulatedText);
+            finishStreamingSpeechSession(finalText);
           }
           // Let the decoupled RAF reveal buffer finish smoothly (or flush instantly on Skip / Reduced Motion)
-          revealPacer.markStreamComplete(accumulatedText);
+          revealPacer.markStreamComplete(finalText);
           await revealPacer.waitUntilDrained();
 
           if (isStaleGeneration()) {
@@ -2819,7 +2677,7 @@ export default function App() {
               threadId: targetThreadId,
               ownerId,
               sender: 'assistant',
-              content: accumulatedText,
+              content: finalText,
               mode: useMode,
               outputType: 'chat',
               thinkingLabel: finalLabel,
@@ -2846,10 +2704,10 @@ export default function App() {
             const recentTurnsForReflection = [
               ...priorHistory.slice(-8),
               { sender: 'user' as const, content: trimmed.slice(0, 1200) },
-              { sender: 'assistant' as const, content: accumulatedText.slice(0, 1400) },
+              { sender: 'assistant' as const, content: finalText.slice(0, 1400) },
             ].slice(-10);
             const verdictExcerpt =
-              useMode === 'debate' ? accumulatedText.slice(0, 1200) : undefined;
+              useMode === 'debate' ? finalText.slice(0, 1200) : undefined;
             const snapshotMemories = effectiveMemories;
 
             isEvolvingMemoryRef.current = true;
@@ -2901,6 +2759,7 @@ export default function App() {
             mode: useMode,
             outputType: useOutput,
             roleId: selectedRole.id,
+            attachments: currentAttachments.length > 0 ? currentAttachments : undefined,
             message: sanitizeUiError(
               err,
               'All AI providers are momentarily busy. Click retry to run again cleanly.',
@@ -4789,6 +4648,7 @@ export default function App() {
               composerSlot={
                 <CommandDock
                   isFrontPage
+                  user={user}
                   input={input}
                   onInputChange={handleComposerInputChange}
                   mode={mode}
@@ -5036,7 +4896,11 @@ export default function App() {
                     reducedMotion={prefersReducedMotion}
                   />
                   {streamingMsg.mode === 'debate' &&
-                  (streamingMsg.content || streamingMsg.activeReasoningIds.includes('judge')) ? (
+                  (streamingMsg.content ||
+                    streamingMsg.activeReasoningIds.includes('judge') ||
+                    streamingMsg.thinkingSteps.some(
+                      (s) => (s.id || inferMemberId(s.role)) === 'judge',
+                    )) ? (
                     <section
                       aria-label="Final Analyzer and Final Verdict"
                       className="mt-5 rounded-2xl border p-5 ultron-glass space-y-4 shadow-[0_14px_40px_rgba(0,0,0,0.18)]"
@@ -5378,6 +5242,7 @@ export default function App() {
                               outputType: payload.outputType,
                               roleId: payload.roleId,
                               isRetry: true,
+                              retryAttachments: payload.attachments,
                             });
                           }}
                           className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold border transition-opacity hover:opacity-90 whitespace-nowrap shrink-0 ultron-press cursor-pointer"
@@ -5504,6 +5369,7 @@ export default function App() {
             }
           >
             <CommandDock
+              user={user}
               input={input}
               onInputChange={handleComposerInputChange}
               mode={mode}

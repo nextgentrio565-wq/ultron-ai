@@ -1004,7 +1004,9 @@ export class IntelligenceOrchestrator {
                 safeSend('model_delta', {
                   turnId: params.turnId,
                   id: params.id,
+                  role: params.role,
                   round: params.round,
+                  ...(params.replyTo ? { replyTo: params.replyTo } : {}),
                   text: cleanChunk,
                 });
               }
@@ -1022,17 +1024,25 @@ export class IntelligenceOrchestrator {
 
         const seatCitations = params.enableWebGrounding ? exec.result.citations : [];
 
-        safeSend('model_done', {
+        const completedStep: ThinkingTraceStep = {
           turnId: params.turnId,
           id: params.id,
           role: params.role,
           model: exec.label,
+          provider: exec.provider,
+          requestedModel: exec.requestedModel,
+          actualModel: exec.actualModel,
+          summary: cleaned,
           round: params.round,
           ...(params.replyTo ? { replyTo: params.replyTo } : {}),
-          summary: cleaned,
-          text: cleaned,
           fallbackUsed: exec.isFallback,
           ...(seatCitations.length > 0 ? { citations: seatCitations } : {}),
+        };
+
+        safeSend('model_done', {
+          ...completedStep,
+          text: cleaned,
+          step: completedStep,
         });
 
         return {
@@ -1066,16 +1076,20 @@ export class IntelligenceOrchestrator {
         const unavailableText = seatGuard.didTimeout()
           ? '_(Council seat timed out — Final Judge will synthesize strictly from the remaining verified council inputs.)_'
           : '_(Council seat temporarily unavailable — Final Judge will synthesize strictly from the remaining verified council inputs.)_';
-        safeSend('model_done', {
+        const unavailableStep: ThinkingTraceStep = {
           turnId: params.turnId,
           id: params.id,
           role: params.role,
           model: 'Unavailable',
+          summary: unavailableText,
           round: params.round,
           ...(params.replyTo ? { replyTo: params.replyTo } : {}),
-          summary: unavailableText,
-          text: unavailableText,
           fallbackUsed: true,
+        };
+        safeSend('model_done', {
+          ...unavailableStep,
+          text: unavailableText,
+          step: unavailableStep,
         });
         return {
           turnId: params.turnId,
@@ -1342,6 +1356,7 @@ export class IntelligenceOrchestrator {
                 safeSend('model_delta', {
                   turnId: 'judge-verdict',
                   id: 'judge',
+                  role: 'Final Judge (Ultron)',
                   round: judgeRound,
                   text: cleanChunk,
                 });
@@ -1536,15 +1551,24 @@ export class IntelligenceOrchestrator {
                 ? `Synthesized final verdict across ${activeSeatCount} verified council turns (Final Judge ran on ungrounded fallback; Verifier citations remained grounded).`
                 : `Synthesized final verdict across ${activeSeatCount} verified council turns.`;
 
-      safeSend('model_done', {
+      const judgeStep: ThinkingTraceStep = {
         turnId: 'judge-verdict',
         id: 'judge',
         role: 'Final Judge (Ultron)',
         model: judgeExec.label,
-        round: judgeRound,
+        provider: judgeExec.provider,
+        requestedModel: judgeExec.requestedModel,
+        actualModel: judgeExec.actualModel,
         summary: judgeSummary,
-        text: cleanedVerdict,
+        round: judgeRound,
         fallbackUsed: judgeExec.isFallback,
+        ...(allCitations.length > 0 ? { citations: allCitations } : {}),
+      };
+
+      safeSend('model_done', {
+        ...judgeStep,
+        text: cleanedVerdict,
+        step: judgeStep,
       });
 
       const thinkingSteps: ThinkingTraceStep[] = [

@@ -27,6 +27,7 @@ import type {
 } from '../types/ultron';
 import { auth } from '../lib/firebase';
 import { buildAuthApiHeaders } from '../lib/storage';
+import { processAndExtractAttachmentFile } from '../lib/attachments';
 import { GoogleDrivePanel } from './GoogleDrivePanel';
 
 interface DrawersProps {
@@ -62,7 +63,8 @@ interface DrawersProps {
   activeMessages?: ChatMessage[];
 }
 
-const ACCEPTED_FILE_EXTENSIONS = '.txt,.md,.js,.ts,.tsx,.jsx,.py,.html,.css,.json,.csv';
+const ACCEPTED_FILE_EXTENSIONS =
+  '.txt,.md,.js,.ts,.tsx,.jsx,.py,.html,.css,.json,.csv,.sql,.xml,.yaml,.yml,.log,.pdf,.docx,.png,.jpg,.jpeg,.webp,.gif';
 
 export const Drawers: React.FC<DrawersProps> = ({
   openDrawer,
@@ -120,10 +122,12 @@ export const Drawers: React.FC<DrawersProps> = ({
     return roleChars + skillsChars;
   }, [activeRole, enabledSkills]);
 
-  // Connectors Web URL state
+  // Connectors Web URL & Attachment upload state
   const [webUrl, setWebUrl] = useState('');
   const [loadingUrl, setLoadingUrl] = useState(false);
   const [urlError, setUrlError] = useState('');
+  const [loadingFiles, setLoadingFiles] = useState(false);
+  const [fileError, setFileError] = useState('');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const openNewRoleForm = () => {
@@ -238,23 +242,42 @@ export const Drawers: React.FC<DrawersProps> = ({
   };
 
   const handleFilesSelected = async (files: FileList | null) => {
-    if (!files) return;
-    for (const file of Array.from(files)) {
-      if (file.size > 400_000) {
-        setUrlError(`"${file.name}" exceeds the 400KB context upload limit.`);
-        continue;
+    if (!files || files.length === 0) return;
+    setFileError('');
+    setLoadingFiles(true);
+    const errors: string[] = [];
+    let added = 0;
+    const effectiveUser = user ?? auth?.currentUser ?? null;
+
+    try {
+      for (const file of Array.from(files)) {
+        if (attachments.length + added >= 8) {
+          errors.push('Maximum of 8 attachments per prompt reached.');
+          break;
+        }
+        try {
+          const item = await processAndExtractAttachmentFile(file, {
+            user: effectiveUser,
+            modeHint: 'file',
+          });
+          onAddAttachment(item);
+          added += 1;
+        } catch (err) {
+          errors.push(
+            err instanceof Error
+              ? err.message
+              : `Could not attach "${file.name}".`,
+          );
+        }
       }
-      const text = await file.text();
-      onAddAttachment({
-        id: `file_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-        name: file.name,
-        type: 'file',
-        content: text.slice(0, 16_000),
-        meta: `${Math.max(1, Math.round(file.size / 1024))} KB`,
-      });
-    }
-    if (fileInputRef.current) {
-      fileInputRef.current.value = '';
+    } finally {
+      setLoadingFiles(false);
+      if (errors.length > 0) {
+        setFileError(errors.join(' '));
+      }
+      if (fileInputRef.current) {
+        fileInputRef.current.value = '';
+      }
     }
   };
 
@@ -844,7 +867,7 @@ export const Drawers: React.FC<DrawersProps> = ({
                       </h3>
                     </div>
                     <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
-                      Attach local .txt, .md, .js, .ts, .py, .html, .css, .json, or .csv files directly into your chat context.
+                      Attach local PDF, Word (.docx), images (PNG/JPEG/WebP/GIF), or text &amp; code files safely via server validation.
                     </p>
                     <input
                       ref={fileInputRef}
@@ -856,17 +879,25 @@ export const Drawers: React.FC<DrawersProps> = ({
                     />
                     <button
                       type="button"
+                      disabled={loadingFiles}
                       onClick={() => fileInputRef.current?.click()}
-                      className="w-full py-3 px-4 rounded-xl border border-dashed text-xs font-medium flex items-center justify-center gap-2 transition-colors"
+                      className="w-full py-3 px-4 rounded-xl border border-dashed text-xs font-medium flex items-center justify-center gap-2 transition-colors disabled:opacity-60"
                       style={{
                         backgroundColor: 'var(--bg-input)',
                         borderColor: 'var(--border-strong)',
                         color: 'var(--text-secondary)',
                       }}
                     >
-                      <Upload className="w-4 h-4" style={{ color: 'var(--accent-primary)' }} />
-                      Choose Local Files to Attach
+                      {loadingFiles ? (
+                        <Loader2 className="w-4 h-4 animate-spin" style={{ color: 'var(--accent-primary)' }} />
+                      ) : (
+                        <Upload className="w-4 h-4" style={{ color: 'var(--accent-primary)' }} />
+                      )}
+                      {loadingFiles ? 'Extracting & Validating Files…' : 'Choose Local Files to Attach'}
                     </button>
+                    {fileError && (
+                      <p className="text-xs text-rose-400">{fileError}</p>
+                    )}
                   </div>
 
                   {/* Active Attachments List */}

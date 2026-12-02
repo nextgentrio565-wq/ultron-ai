@@ -320,7 +320,7 @@ function getLowerExtension(name: string): string {
 // BASE64 & DATA-URL DECODING
 // ============================================================================
 
-const DATA_URL_RE = /^data:([^;,\s]+)(?:;[^,]*)?;base64,([\s\S]+)$/i;
+const DATA_URL_RE = /^data:([^;,\s]*)(?:;[^,]*)?;base64,([\s\S]+)$/i;
 const STRICT_BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
 
 export function parseDataUrlOrBase64(
@@ -334,7 +334,8 @@ export function parseDataUrlOrBase64(
 
   const dataUrlMatch = DATA_URL_RE.exec(trimmed);
   if (dataUrlMatch) {
-    declaredMime = dataUrlMatch[1].toLowerCase().trim();
+    const rawMime = dataUrlMatch[1]?.toLowerCase().trim();
+    declaredMime = rawMime || undefined;
     b64Body = dataUrlMatch[2];
   } else if (trimmed.toLowerCase().startsWith('data:')) {
     throw new AttachmentIngestionError({
@@ -2702,9 +2703,9 @@ export function ingestSingleAttachment(
   }
 
   const trimmedContent = rawContent.trim();
-  const isDataUrl = /^data:[^;,\s]+;base64,/i.test(trimmedContent);
+  const isDataUrl = /^data:(?:[^;,\s]*(?:;[^,]*)?)?;base64,/i.test(trimmedContent);
   const dataUrlMime = isDataUrl
-    ? DATA_URL_RE.exec(trimmedContent)?.[1]?.toLowerCase().trim()
+    ? DATA_URL_RE.exec(trimmedContent)?.[1]?.toLowerCase().trim() || undefined
     : undefined;
   const effectiveDeclaredMime = dataUrlMime || declaredMime;
 

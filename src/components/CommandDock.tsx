@@ -52,7 +52,9 @@ import {
   sanitizeSpokenTranscript,
   TRANSCRIBE_FETCH_TIMEOUT_MS,
 } from '../lib/voiceEngine';
+import type { User } from 'firebase/auth';
 import { cycleTonePresetId, detectTonePresetId, getTonePreset } from '../lib/cleanText';
+import { processAndExtractAttachmentFile } from '../lib/attachments';
 import { auth } from '../lib/firebase';
 import { buildAuthApiHeaders } from '../lib/storage';
 import { MediaStudioBar } from './MediaStudioBar';
@@ -120,6 +122,7 @@ interface CommandDockProps {
   onSelectEmphasizeChip?: (chip: { label: string; focus: string }) => void;
   onDismissEmphasizeChips?: () => void;
   isFrontPage?: boolean;
+  user?: User | null;
 }
 
 interface SpeechRecognitionEventLike {
@@ -572,6 +575,7 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
   onSelectEmphasizeChip,
   onDismissEmphasizeChips,
   isFrontPage = false,
+  user = null,
 }) => {
   const prefersReducedMotion = Boolean(useReducedMotion());
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -711,7 +715,7 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
     el.style.height = `${Math.max(40, nextHeight)}px`;
   }, [input, isKeyboardOpen]);
 
-  // Direct File / Image / Camera Attachment Handlers
+  // Direct File / Image / PDF / DOCX / Camera Attachment Handlers
   const handleAttachFiles = useCallback(
     async (files: FileList | null, modeHint: 'file' | 'image') => {
       if (!files || files.length === 0) return;
@@ -720,47 +724,48 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
         return;
       }
       setAttachNotice('');
-      for (const file of Array.from(files)) {
-        if (modeHint === 'image' || file.type.startsWith('image/')) {
-          if (file.size > 4_000_000) {
-            setAttachNotice(`"${file.name}" exceeds the 4 MB image limit.`);
-            continue;
-          }
-          const dataUrl = await new Promise<string>((resolve) => {
-            const reader = new FileReader();
-            reader.onloadend = () => resolve(String(reader.result || ''));
-            reader.onerror = () => resolve('');
-            reader.readAsDataURL(file);
+      const selectedFiles = Array.from(files);
+      const errors: string[] = [];
+      let attachedCount = 0;
+      const effectiveUser = user ?? auth?.currentUser ?? null;
+
+      if (selectedFiles.length > 1) {
+        setAttachNotice(`Processing ${selectedFiles.length} attachments…`);
+      }
+
+      for (const file of selectedFiles) {
+        if (attachments.length + attachedCount >= 8) {
+          errors.push('Maximum of 8 attachments per prompt reached.');
+          break;
+        }
+        try {
+          const item = await processAndExtractAttachmentFile(file, {
+            user: effectiveUser,
+            modeHint,
           });
-          onAddAttachment({
-            id: `img_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-            name: file.name || 'Camera capture',
-            type: 'file',
-            content: `[Attached image: ${file.name || 'capture.jpg'} (${Math.max(1, Math.round(file.size / 1024))} KB, ${file.type || 'image/jpeg'})]`,
-            meta: `${Math.max(1, Math.round(file.size / 1024))} KB`,
-            previewUrl: dataUrl || undefined,
-          });
-        } else {
-          if (file.size > 400_000) {
-            setAttachNotice(`"${file.name}" exceeds the 400 KB text file limit.`);
-            continue;
-          }
-          const text = await file.text();
-          onAddAttachment({
-            id: `file_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-            name: file.name,
-            type: 'file',
-            content: text.slice(0, 16_000),
-            meta: `${Math.max(1, Math.round(file.size / 1024))} KB`,
-          });
+          onAddAttachment(item);
+          attachedCount += 1;
+        } catch (err) {
+          errors.push(
+            err instanceof Error
+              ? err.message
+              : `Could not attach "${file.name}".`,
+          );
         }
       }
+
+      if (errors.length > 0) {
+        setAttachNotice(errors[0]);
+      } else {
+        setAttachNotice('');
+      }
+
       if (fileInputRef.current) fileInputRef.current.value = '';
       if (imageInputRef.current) imageInputRef.current.value = '';
       if (cameraInputRef.current) cameraInputRef.current.value = '';
       setPlusMenuOpen(false);
     },
-    [onAddAttachment, onOpenDrawer],
+    [attachments.length, onAddAttachment, onOpenDrawer, user],
   );
 
   // --- Voice Dictation & Gemini Backup Transcription (Preserved 100%) ---
@@ -1400,14 +1405,14 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
         ref={fileInputRef}
         type="file"
         multiple
-        accept=".txt,.md,.json,.csv,.js,.jsx,.ts,.tsx,.py,.html,.css,.sql,.xml,.yaml,.yml,.log"
+        accept=".txt,.md,.json,.csv,.js,.jsx,.ts,.tsx,.py,.html,.css,.sql,.xml,.yaml,.yml,.log,.pdf,.docx,.png,.jpg,.jpeg,.webp,.gif"
         className="hidden"
         onChange={(e) => void handleAttachFiles(e.target.files, 'file')}
       />
       <input
         ref={imageInputRef}
         type="file"
-        accept="image/*"
+        accept="image/png,image/jpeg,image/webp,image/gif,image/*"
         className="hidden"
         onChange={(e) => void handleAttachFiles(e.target.files, 'image')}
       />

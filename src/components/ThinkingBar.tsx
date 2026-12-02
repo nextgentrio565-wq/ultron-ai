@@ -177,7 +177,9 @@ export const ThinkingBar: React.FC<ThinkingBarProps> = React.memo(({
         (t) =>
           t.id !== 'judge' &&
           (t.round ?? 1) === 1 &&
-          !round1Steps.some((s) => (s.turnId || `r1-${s.id}`) === t.turnId),
+          !round1Steps.some(
+            (s) => (s.turnId || `r1-${s.id || inferMemberId(s.role)}`) === t.turnId,
+          ),
       ),
     [activeTurns, round1Steps],
   );
@@ -187,7 +189,9 @@ export const ThinkingBar: React.FC<ThinkingBarProps> = React.memo(({
         (t) =>
           t.id !== 'judge' &&
           t.round === 2 &&
-          !round2Steps.some((s) => (s.turnId || `r2-${s.id}`) === t.turnId),
+          !round2Steps.some(
+            (s) => (s.turnId || `r2-${s.id || inferMemberId(s.role)}`) === t.turnId,
+          ),
       ),
     [activeTurns, round2Steps],
   );
@@ -209,7 +213,15 @@ export const ThinkingBar: React.FC<ThinkingBarProps> = React.memo(({
       });
       return () => window.cancelAnimationFrame(raf);
     }
-  }, [isDebateMode, isStreaming, expanded, chatSteps.length, effectiveReducedMotion]);
+  }, [
+    isDebateMode,
+    isStreaming,
+    expanded,
+    chatSteps.length,
+    pendingRound1.length,
+    pendingRound2.length,
+    effectiveReducedMotion,
+  ]);
 
   const canExpand = steps.length > 0 || (isDebateMode && isStreaming);
 
@@ -420,7 +432,7 @@ export const ThinkingBar: React.FC<ThinkingBarProps> = React.memo(({
                   </div>
                 )}
 
-                <p className="whitespace-pre-wrap">
+                <p className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
                   {renderBubbleProse(turn.draftText || '')}
                   <span
                     className="inline-block w-1.5 h-3.5 ml-1 align-middle rounded-sm animate-pulse"
@@ -466,7 +478,8 @@ export const ThinkingBar: React.FC<ThinkingBarProps> = React.memo(({
       );
     };
 
-    const isCouncilFinished = !isStreaming || activeReasoningIds.includes('judge');
+    const hasJudgeStep = steps.some((s) => (s.id || inferMemberId(s.role)) === 'judge');
+    const isCouncilFinished = !isStreaming || activeReasoningIds.includes('judge') || hasJudgeStep;
 
     return (
       <section

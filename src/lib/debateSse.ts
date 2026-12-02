@@ -1,0 +1,557 @@
+import type { ActiveTurnIndicator } from '../components/ThinkingBar';
+import type {
+  CouncilMemberId,
+  GroundedCitation,
+  MediaType,
+  ThinkingStep,
+} from '../types/ultron';
+import { inferMemberId } from './voiceEngine';
+
+export interface DebateStreamReducerState {
+  liveStage: string;
+  thinkingLabel: string;
+  thinkingSteps: ThinkingStep[];
+  activeReasoningIds: CouncilMemberId[];
+  activeTurns: ActiveTurnIndicator[];
+  citations: GroundedCitation[];
+  usedMemories: string[];
+  accumulatedText: string;
+  mediaType: MediaType;
+  mediaPayload?: string;
+  mediaBadge?: string;
+  fallbackUsed: boolean;
+}
+
+export interface StreamingCouncilVoiceCue {
+  speakerId: CouncilMemberId;
+  role: string;
+  round?: 1 | 2;
+  replyTo?: string;
+  turnId?: string;
+  summary: string;
+}
+
+export interface DebateSseSideEffects {
+  enqueueCouncilStep?: StreamingCouncilVoiceCue;
+  resetReveal?: boolean;
+  initVoiceSession?: boolean;
+  deltaPiece?: string;
+  streamVoiceCumulativeText?: string;
+  finishVoiceWithText?: string;
+  doneFullText?: string;
+  firstTokenStage?: string;
+  errorMessage?: string;
+}
+
+function parseCouncilMemberId(rawId: unknown, role: string): CouncilMemberId | undefined {
+  if (
+    rawId === 'logic' ||
+    rawId === 'challenger' ||
+    rawId === 'verifier' ||
+    rawId === 'judge' ||
+    rawId === 'fast'
+  ) {
+    return rawId;
+  }
+  if (role) {
+    return inferMemberId(role);
+  }
+  return undefined;
+}
+
+function parseRound(rawRound: unknown): 1 | 2 | undefined {
+  if (rawRound === 1) return 1;
+  if (rawRound === 2) return 2;
+  return undefined;
+}
+
+export function stepTurnKey(step: ThinkingStep): string {
+  const id = step.id || (step.role ? inferMemberId(step.role) : undefined);
+  if (step.turnId && step.turnId.trim()) return step.turnId.trim();
+  if (id === 'judge') return 'judge-verdict';
+  if (id) return `r${step.round ?? 1}-${id}`;
+  return `${step.round ?? 1}-${step.role}`;
+}
+
+/**
+ * Normalizes both wrapped `{ step: ThinkingStep }` and flat orchestrator
+ * `model_done` payloads `{ turnId, id, role, model, round, replyTo, summary, text, fallbackUsed, citations }`.
+ */
+export function normalizeModelDoneStep(
+  parsed: Record<string, unknown>,
+): ThinkingStep | undefined {
+  const candidate =
+    parsed.step && typeof parsed.step === 'object'
+      ? (parsed.step as Record<string, unknown>)
+      : parsed;
+
+  const role = typeof candidate.role === 'string' ? candidate.role.trim() : '';
+  const id = parseCouncilMemberId(candidate.id, role);
+  const round = parseRound(candidate.round);
+  const summaryFromField =
+    typeof candidate.summary === 'string' ? candidate.summary : '';
+  const textFallback = typeof candidate.text === 'string' ? candidate.text : '';
+  const summary = summaryFromField.trim() ? summaryFromField : textFallback;
+  const model = typeof candidate.model === 'string' ? candidate.model : '';
+  const replyTo =
+    typeof candidate.replyTo === 'string' && candidate.replyTo.trim()
+      ? candidate.replyTo.trim()
+      : undefined;
+
+  if (!role && !id) {
+    return undefined;
+  }
+
+  const resolvedRole =
+    role ||
+    (id === 'judge'
+      ? 'Final Judge (Ultron)'
+      : id === 'challenger'
+        ? 'Critical Challenger'
+        : id === 'verifier'
+          ? 'Fact & Code Verifier'
+          : id === 'fast'
+            ? 'Direct AI'
+            : 'Logic Checker');
+
+  const turnId =
+    typeof candidate.turnId === 'string' && candidate.turnId.trim()
+      ? candidate.turnId.trim()
+      : id === 'judge'
+        ? 'judge-verdict'
+        : id
+          ? `r${round ?? 1}-${id}`
+          : undefined;
+
+  const citations = Array.isArray(candidate.citations)
+    ? (candidate.citations as GroundedCitation[])
+    : undefined;
+
+  return {
+    ...(turnId ? { turnId } : {}),
+    ...(id ? { id } : {}),
+    role: resolvedRole,
+    model,
+    summary,
+    ...(round ? { round } : {}),
+    ...(replyTo ? { replyTo } : {}),
+    ...(candidate.fallbackUsed === true ? { fallbackUsed: true } : {}),
+    ...(citations && citations.length > 0 ? { citations } : {}),
+  };
+}
+
+export function extractTraceSteps(parsed: Record<string, unknown>): ThinkingStep[] {
+  if (Array.isArray(parsed.thinkingSteps)) {
+    return parsed.thinkingSteps as ThinkingStep[];
+  }
+  if (Array.isArray(parsed.steps)) {
+    return parsed.steps as ThinkingStep[];
+  }
+  return [];
+}
+
+export function createInitialDebateStreamState(params: {
+  mode: 'normal' | 'fast' | 'debate';
+  initialLabel: string;
+}): DebateStreamReducerState {
+  const isDebate = params.mode === 'debate';
+  return {
+    liveStage: isDebate ? 'Round 1 · Opening positions in Council Chat…' : 'Thinking…',
+    thinkingLabel: params.initialLabel,
+    thinkingSteps: [],
+    activeReasoningIds: isDebate ? ['logic', 'challenger', 'verifier'] : ['fast'],
+    activeTurns: isDebate
+      ? [
+          { turnId: 'r1-logic', id: 'logic', role: 'Proposer · Logic Checker', round: 1 },
+          {
+            turnId: 'r1-challenger',
+            id: 'challenger',
+            role: 'Challenger · Critical Skeptic',
+            round: 1,
+          },
+          {
+            turnId: 'r1-verifier',
+            id: 'verifier',
+            role: 'Analyst · Fact & Code Verifier',
+            round: 1,
+          },
+        ]
+      : [],
+    citations: [],
+    usedMemories: [],
+    accumulatedText: '',
+    mediaType: 'none',
+    fallbackUsed: false,
+  };
+}
+
+export function applyDebateSseEvent(
+  prev: DebateStreamReducerState,
+  eventName: string,
+  parsed: Record<string, unknown>,
+  options?: {
+    mode?: 'normal' | 'fast' | 'debate';
+    shouldStreamAutoVoice?: boolean;
+    shouldIncludeDebateStepsInVoice?: boolean;
+  },
+): { nextState: DebateStreamReducerState; effects: DebateSseSideEffects } {
+  const effects: DebateSseSideEffects = {};
+  const mode = options?.mode ?? 'debate';
+
+  if (eventName === 'model_start') {
+    const role = typeof parsed.role === 'string' ? parsed.role : '';
+    const id = parseCouncilMemberId(parsed.id, role);
+    const round = parseRound(parsed.round);
+    const modelName = typeof parsed.model === 'string' ? parsed.model : undefined;
+    const replyTo = typeof parsed.replyTo === 'string' ? parsed.replyTo : undefined;
+    const turnId =
+      typeof parsed.turnId === 'string' && parsed.turnId.trim()
+        ? parsed.turnId.trim()
+        : id
+          ? id === 'judge'
+            ? 'judge-verdict'
+            : `r${round ?? 1}-${id}`
+          : undefined;
+
+    if (!id) {
+      return { nextState: prev, effects };
+    }
+
+    const nextReasoning = prev.activeReasoningIds.includes(id)
+      ? prev.activeReasoningIds
+      : [...prev.activeReasoningIds, id];
+
+    const nextTurns =
+      turnId && !prev.activeTurns.some((t) => t.turnId === turnId)
+        ? [
+            ...prev.activeTurns,
+            {
+              turnId,
+              id,
+              role,
+              round,
+              replyTo,
+              ...(modelName ? { model: modelName } : {}),
+            },
+          ]
+        : prev.activeTurns.map((t) =>
+            turnId && t.turnId === turnId
+              ? {
+                  ...t,
+                  role: role || t.role,
+                  round: round ?? t.round,
+                  replyTo: replyTo ?? t.replyTo,
+                  model: modelName || t.model,
+                }
+              : t,
+          );
+
+    return {
+      nextState: {
+        ...prev,
+        activeReasoningIds: nextReasoning,
+        activeTurns: nextTurns,
+      },
+      effects,
+    };
+  }
+
+  if (eventName === 'model_delta') {
+    const role = typeof parsed.role === 'string' ? parsed.role : '';
+    const id = parseCouncilMemberId(parsed.id, role);
+    const round = parseRound(parsed.round);
+    const turnId =
+      typeof parsed.turnId === 'string' && parsed.turnId.trim()
+        ? parsed.turnId.trim()
+        : id
+          ? id === 'judge'
+            ? 'judge-verdict'
+            : `r${round ?? 1}-${id}`
+          : undefined;
+    const deltaChunk = typeof parsed.text === 'string' ? parsed.text : '';
+    const modelName = typeof parsed.model === 'string' ? parsed.model : undefined;
+    const fallbackUsed = parsed.fallbackUsed === true;
+    const replyTo = typeof parsed.replyTo === 'string' ? parsed.replyTo : undefined;
+
+    if (!id || !turnId) {
+      return { nextState: prev, effects };
+    }
+
+    const nextReasoning = prev.activeReasoningIds.includes(id)
+      ? prev.activeReasoningIds
+      : [...prev.activeReasoningIds, id];
+
+    const exists = prev.activeTurns.some((t) => t.turnId === turnId);
+    const nextTurns = exists
+      ? prev.activeTurns.map((t) =>
+          t.turnId === turnId
+            ? {
+                ...t,
+                role: role || t.role,
+                round: round ?? t.round,
+                replyTo: replyTo ?? t.replyTo,
+                draftText: `${t.draftText || ''}${deltaChunk}`,
+                model: modelName || t.model,
+                fallbackUsed: fallbackUsed ? true : t.fallbackUsed,
+              }
+            : t,
+        )
+      : [
+          ...prev.activeTurns,
+          {
+            turnId,
+            id,
+            role,
+            round,
+            replyTo,
+            draftText: deltaChunk,
+            model: modelName,
+            fallbackUsed,
+          },
+        ];
+
+    return {
+      nextState: {
+        ...prev,
+        activeReasoningIds: nextReasoning,
+        activeTurns: nextTurns,
+      },
+      effects,
+    };
+  }
+
+  if (eventName === 'model_reset') {
+    const turnId = typeof parsed.turnId === 'string' ? parsed.turnId : undefined;
+    const modelName = typeof parsed.model === 'string' ? parsed.model : undefined;
+    if (!turnId) {
+      return { nextState: prev, effects };
+    }
+    return {
+      nextState: {
+        ...prev,
+        activeTurns: prev.activeTurns.map((t) =>
+          t.turnId === turnId
+            ? {
+                ...t,
+                draftText: '',
+                ...(modelName ? { model: modelName } : {}),
+                ...(parsed.fallbackUsed === true ? { fallbackUsed: true } : {}),
+              }
+            : t,
+        ),
+      },
+      effects,
+    };
+  }
+
+  if (eventName === 'model_done') {
+    const step = normalizeModelDoneStep(parsed);
+    const nextStage = typeof parsed.stage === 'string' ? parsed.stage : undefined;
+    if (!step) {
+      return { nextState: prev, effects };
+    }
+
+    const targetKey = stepTurnKey(step);
+    const nextSteps = [
+      ...prev.thinkingSteps.filter((s) => stepTurnKey(s) !== targetKey),
+      step,
+    ];
+
+    if (options?.shouldIncludeDebateStepsInVoice && step.summary && step.id !== 'judge') {
+      const memberId = step.id || inferMemberId(step.role);
+      if (memberId !== 'judge') {
+        effects.enqueueCouncilStep = {
+          speakerId: memberId,
+          role: step.role,
+          round: step.round,
+          replyTo: step.replyTo,
+          turnId: step.turnId || targetKey,
+          summary: step.summary,
+        };
+      }
+    }
+
+    const nextTurns = prev.activeTurns.filter(
+      (t) => t.turnId !== (step.turnId || targetKey),
+    );
+    const stillActiveIds = Array.from(new Set(nextTurns.map((t) => t.id)));
+    const nextActiveReasoning =
+      stillActiveIds.length > 0
+        ? stillActiveIds
+        : step.id === 'judge' && mode === 'debate'
+          ? (['judge'] as CouncilMemberId[])
+          : stillActiveIds;
+
+    return {
+      nextState: {
+        ...prev,
+        liveStage: nextStage || prev.liveStage,
+        thinkingSteps: nextSteps,
+        activeTurns: nextTurns,
+        activeReasoningIds: nextActiveReasoning,
+        fallbackUsed: prev.fallbackUsed || step.fallbackUsed === true,
+      },
+      effects,
+    };
+  }
+
+  if (eventName === 'citations') {
+    const incoming = Array.isArray(parsed.citations)
+      ? (parsed.citations as GroundedCitation[])
+      : [];
+    if (incoming.length > 0) {
+      return {
+        nextState: {
+          ...prev,
+          citations: incoming,
+        },
+        effects,
+      };
+    }
+    return { nextState: prev, effects };
+  }
+
+  if (eventName === 'reset') {
+    effects.resetReveal = true;
+    effects.initVoiceSession = true;
+    return {
+      nextState: {
+        ...prev,
+        accumulatedText: '',
+      },
+      effects,
+    };
+  }
+
+  if (eventName === 'status') {
+    const stage = typeof parsed.stage === 'string' ? parsed.stage : '';
+    const label =
+      typeof parsed.label === 'string' ? parsed.label : prev.thinkingLabel;
+    return {
+      nextState: {
+        ...prev,
+        thinkingLabel: label,
+        liveStage: stage,
+      },
+      effects,
+    };
+  }
+
+  if (eventName === 'trace') {
+    const steps = extractTraceSteps(parsed);
+    const label =
+      typeof parsed.thinkingLabel === 'string'
+        ? parsed.thinkingLabel
+        : prev.thinkingLabel;
+    const memories = Array.isArray(parsed.usedMemories)
+      ? parsed.usedMemories.filter((m): m is string => typeof m === 'string')
+      : prev.usedMemories;
+
+    return {
+      nextState: {
+        ...prev,
+        thinkingLabel: label,
+        thinkingSteps: steps,
+        usedMemories: memories,
+        activeReasoningIds: [],
+        activeTurns: [],
+      },
+      effects,
+    };
+  }
+
+  if (eventName === 'delta') {
+    const piece = typeof parsed.text === 'string' ? parsed.text : '';
+    if (!piece) {
+      return { nextState: prev, effects };
+    }
+    const nextAccumulated = prev.accumulatedText + piece;
+    effects.deltaPiece = piece;
+    if (options?.shouldStreamAutoVoice) {
+      effects.streamVoiceCumulativeText = nextAccumulated;
+    }
+    if (prev.accumulatedText.length === 0 && mode !== 'debate') {
+      effects.firstTokenStage = 'Drafting…';
+    }
+    return {
+      nextState: {
+        ...prev,
+        accumulatedText: nextAccumulated,
+        ...(prev.accumulatedText.length === 0 && mode !== 'debate'
+          ? { liveStage: 'Drafting…' }
+          : {}),
+      },
+      effects,
+    };
+  }
+
+  if (eventName === 'done') {
+    const nextAccumulated =
+      typeof parsed.fullText === 'string' && parsed.fullText
+        ? parsed.fullText
+        : prev.accumulatedText;
+
+    if (typeof parsed.fullText === 'string' && parsed.fullText) {
+      effects.doneFullText = parsed.fullText;
+    }
+    if (options?.shouldStreamAutoVoice && nextAccumulated.trim()) {
+      effects.finishVoiceWithText = nextAccumulated;
+    }
+
+    const nextSteps = Array.isArray(parsed.thinkingSteps)
+      ? (parsed.thinkingSteps as ThinkingStep[])
+      : prev.thinkingSteps;
+    const nextLabel =
+      typeof parsed.thinkingLabel === 'string'
+        ? parsed.thinkingLabel
+        : prev.thinkingLabel;
+    const nextMemories = Array.isArray(parsed.usedMemories)
+      ? parsed.usedMemories.filter((m): m is string => typeof m === 'string')
+      : prev.usedMemories;
+    const nextCitations = Array.isArray(parsed.citations)
+      ? (parsed.citations as GroundedCitation[])
+      : prev.citations;
+
+    let nextMediaType = prev.mediaType;
+    let nextMediaPayload = prev.mediaPayload;
+    let nextMediaBadge = prev.mediaBadge;
+    if (
+      parsed.mediaType === 'canvas' &&
+      typeof parsed.mediaPayload === 'string' &&
+      parsed.mediaPayload.trim()
+    ) {
+      nextMediaType = 'canvas';
+      nextMediaPayload = parsed.mediaPayload;
+      nextMediaBadge =
+        typeof parsed.mediaBadge === 'string'
+          ? parsed.mediaBadge
+          : 'Interactive Live Canvas';
+    }
+
+    return {
+      nextState: {
+        ...prev,
+        accumulatedText: nextAccumulated,
+        thinkingSteps: nextSteps,
+        thinkingLabel: nextLabel,
+        usedMemories: nextMemories,
+        citations: nextCitations,
+        mediaType: nextMediaType,
+        mediaPayload: nextMediaPayload,
+        mediaBadge: nextMediaBadge,
+        fallbackUsed: prev.fallbackUsed || parsed.fallbackUsed === true,
+      },
+      effects,
+    };
+  }
+
+  if (eventName === 'error') {
+    effects.errorMessage =
+      typeof parsed.message === 'string' && parsed.message.trim()
+        ? parsed.message
+        : 'The AI council hit temporary congestion across providers. Click retry to run again.';
+    return { nextState: prev, effects };
+  }
+
+  return { nextState: prev, effects };
+}

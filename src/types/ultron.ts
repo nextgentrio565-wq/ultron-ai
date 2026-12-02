@@ -153,6 +153,8 @@ export interface SkillItem {
   updatedAt?: number;
 }
 
+export type AttachmentKind = 'image' | 'pdf' | 'docx' | 'text' | 'code' | 'url';
+
 export interface AttachmentItem {
   id: string;
   name: string;
@@ -160,6 +162,16 @@ export interface AttachmentItem {
   content: string;
   meta?: string;
   previewUrl?: string;
+  attachmentId?: string;
+  mimeType?: string;
+  isImage?: boolean;
+  kind?: AttachmentKind;
+  byteSize?: number;
+  width?: number;
+  height?: number;
+  pageCount?: number;
+  sectionCount?: number;
+  warnings?: string[];
 }
 
 export interface UserSettings {
