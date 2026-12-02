@@ -4713,7 +4713,7 @@ export default function App() {
               }}
               transition={{ duration: 0.45, ease: 'easeOut' }}
             />
-            {/* Whisper-Quiet Top Header Strip */}
+            {/* Floating Architectural HUD Top Navigation Bar */}
             <motion.header
               initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: -8 }}
               animate={{ opacity: 1, y: 0 }}
@@ -4722,7 +4722,7 @@ export default function App() {
                   ? { duration: 0.14 }
                   : { duration: 0.28, delay: 0.06, ease: EASE_OUT_EXPO }
               }
-              className={`relative ${isKeyboardOpen ? 'h-12' : 'h-15'} px-3.5 sm:px-5 lg:px-7 flex items-center justify-between gap-3 sm:gap-4 shrink-0 z-20 transition-[height,border-color,background-color] duration-200 ${
+              className={`relative ${isKeyboardOpen ? 'h-12' : 'h-16'} px-3.5 sm:px-6 lg:px-8 flex items-center justify-between gap-3 sm:gap-4 shrink-0 z-20 transition-[height,border-color,background-color] duration-200 ${
                 showWelcome ? 'border-b border-transparent bg-transparent' : 'border-b ultron-glass'
               }`}
               style={{
@@ -4735,20 +4735,84 @@ export default function App() {
                   <motion.button
                     type="button"
                     onClick={() => setSidebarOpen(true)}
-                    whileHover={prefersReducedMotion ? undefined : { scale: 1.04, y: -0.5 }}
-                    whileTap={prefersReducedMotion ? undefined : { scale: 0.95 }}
+                    whileHover={prefersReducedMotion ? undefined : { scale: 1.03, y: -0.5 }}
+                    whileTap={prefersReducedMotion ? undefined : { scale: 0.96 }}
                     transition={TACTILE_TRANSITION}
                     aria-label="Open sidebar"
                     title="Workspace & history"
-                    className="w-9 h-9 rounded-full border flex items-center justify-center shrink-0 cursor-pointer touch-manipulation ultron-pill-glass transition-colors hover:border-[var(--border-strong)]"
+                    className="h-9 px-3 rounded-full border inline-flex items-center gap-2 text-xs font-medium shrink-0 cursor-pointer touch-manipulation ultron-pill-glass transition-colors hover:border-[var(--border-strong)]"
+                    style={{
+                      borderColor: 'var(--border-strong)',
+                      color: 'var(--text-primary)',
+                    }}
+                  >
+                    <PanelLeftOpen
+                      className="w-4 h-4 shrink-0"
+                      style={{ color: 'var(--accent-primary)' }}
+                    />
+                    <span className="hidden sm:inline">Workspace</span>
+                    {threads.length > 0 && (
+                      <span
+                        className="font-mono text-[10px] px-1.5 py-0.2 rounded-full"
+                        style={{
+                          backgroundColor: 'var(--accent-soft)',
+                          color: 'var(--accent-primary)',
+                        }}
+                      >
+                        {threads.length}
+                      </span>
+                    )}
+                  </motion.button>
+                )}
+
+                {showWelcome && (
+                  <div
+                    className="hidden md:inline-flex items-center gap-2 h-8 px-3 rounded-full border text-[11px] font-mono tracking-wider uppercase ultron-pill-glass"
                     style={{
                       borderColor: 'var(--border-subtle)',
                       color: 'var(--text-secondary)',
                     }}
                   >
-                    <PanelLeftOpen className="w-4 h-4" />
-                  </motion.button>
+                    <span
+                      className="w-2 h-2 rounded-full shrink-0"
+                      style={{
+                        backgroundColor:
+                          outputType === 'image'
+                            ? '#10B981'
+                            : outputType === 'video'
+                              ? '#F59E0B'
+                              : mode === 'debate'
+                                ? '#A855F7'
+                                : mode === 'fast'
+                                  ? '#06B6D4'
+                                  : 'var(--accent-primary)',
+                        boxShadow: `0 0 8px ${
+                          outputType === 'image'
+                            ? '#10B981'
+                            : outputType === 'video'
+                              ? '#F59E0B'
+                              : mode === 'debate'
+                                ? '#A855F7'
+                                : mode === 'fast'
+                                  ? '#06B6D4'
+                                  : 'var(--accent-primary)'
+                        }`,
+                      }}
+                    />
+                    <span>
+                      {outputType === 'image'
+                        ? 'IMAGE STUDIO'
+                        : outputType === 'video'
+                          ? 'VIDEO STUDIO'
+                          : mode === 'debate'
+                            ? '4-AI DEBATE COUNCIL'
+                            : mode === 'fast'
+                              ? 'FAST ENGINE'
+                              : 'ULTRON CORE'}
+                    </span>
+                  </div>
                 )}
+
                 {!sidebarOpen && !showWelcome && (
                   <motion.div
                     layoutId="ultron-core-emblem"
@@ -4776,6 +4840,59 @@ export default function App() {
               </div>
 
               <div className="flex items-center gap-2 shrink-0">
+                {/* 5-Theme Quick Orbit Bar in Top HUD on Front Page */}
+                {showWelcome && (
+                  <div
+                    role="radiogroup"
+                    aria-label="Quick Theme Switcher"
+                    className="hidden sm:inline-flex items-center gap-1 px-2 py-1 h-9 rounded-full border ultron-pill-glass"
+                    style={{
+                      borderColor: 'var(--border-subtle)',
+                    }}
+                  >
+                    {THEMES.map((theme) => {
+                      const selected = theme.id === settings.theme;
+                      return (
+                        <motion.button
+                          key={theme.id}
+                          type="button"
+                          role="radio"
+                          aria-checked={selected}
+                          aria-label={theme.name}
+                          title={`Theme: ${theme.name}`}
+                          onClick={(e) => {
+                            const rect = e.currentTarget.getBoundingClientRect();
+                            handleSelectFrontTheme(theme.id, {
+                              x: rect.left + rect.width / 2,
+                              y: rect.top + rect.height / 2,
+                            });
+                          }}
+                          whileHover={prefersReducedMotion ? undefined : { scale: 1.15 }}
+                          whileTap={prefersReducedMotion ? undefined : { scale: 0.92 }}
+                          className="relative w-6 h-6 rounded-full flex items-center justify-center cursor-pointer touch-manipulation"
+                        >
+                          {selected && (
+                            <motion.span
+                              layoutId="hudActiveThemeRing"
+                              className="absolute inset-0 rounded-full border-[1.5px]"
+                              style={{
+                                borderColor: theme.defaultGlow,
+                                boxShadow: `0 0 10px -1px ${theme.defaultGlow}`,
+                              }}
+                            />
+                          )}
+                          <span
+                            className="w-3.5 h-3.5 rounded-full border border-white/25"
+                            style={{
+                              background: `radial-gradient(circle at 30% 30%, ${theme.swatches[2]}, ${theme.swatches[1]} 58%, ${theme.swatches[0]})`,
+                            }}
+                          />
+                        </motion.button>
+                      );
+                    })}
+                  </div>
+                )}
+
                 {!showWelcome && (
                   <button
                     type="button"
@@ -4827,18 +4944,19 @@ export default function App() {
                 <motion.button
                   type="button"
                   onClick={() => handleOpenSettingsTab('themes')}
-                  whileHover={prefersReducedMotion ? undefined : { scale: 1.04, y: -0.5 }}
+                  whileHover={prefersReducedMotion ? undefined : { scale: 1.03, y: -0.5 }}
                   whileTap={prefersReducedMotion ? undefined : { scale: 0.95 }}
                   transition={TACTILE_TRANSITION}
                   title="Settings, Themes & Personal Intelligence (⌘,)"
                   aria-label="Open settings"
-                  className="w-9 h-9 rounded-full border flex items-center justify-center transition-colors cursor-pointer touch-manipulation ultron-pill-glass hover:border-[var(--border-strong)]"
+                  className="h-9 px-3 rounded-full border inline-flex items-center justify-center gap-1.5 text-xs font-medium transition-colors cursor-pointer touch-manipulation ultron-pill-glass hover:border-[var(--border-strong)]"
                   style={{
                     borderColor: 'var(--border-subtle)',
                     color: 'var(--text-secondary)',
                   }}
                 >
-                  <Settings className="w-4 h-4" />
+                  <Settings className="w-3.5 h-3.5" style={{ color: 'var(--accent-primary)' }} />
+                  <span className="hidden md:inline">Settings</span>
                 </motion.button>
 
                 {!user && authReady && (
@@ -4849,10 +4967,11 @@ export default function App() {
                     whileTap={prefersReducedMotion ? undefined : { scale: 0.96 }}
                     transition={TACTILE_TRANSITION}
                     title="Sign in with Google to sync threads & memories"
-                    className="h-9 px-3.5 rounded-full border text-xs font-medium inline-flex items-center gap-2 transition-colors whitespace-nowrap cursor-pointer touch-manipulation ultron-pill-glass hover:border-[var(--accent-border)]"
+                    className="h-9 px-3.5 rounded-full border text-xs font-semibold inline-flex items-center gap-2 transition-colors whitespace-nowrap cursor-pointer touch-manipulation ultron-pill-glass hover:border-[var(--accent-border)]"
                     style={{
-                      borderColor: 'var(--border-strong)',
+                      borderColor: 'var(--accent-border)',
                       color: 'var(--text-primary)',
+                      boxShadow: '0 8px 22px -10px var(--core-glow)',
                     }}
                   >
                     <svg className="w-3.5 h-3.5 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
@@ -4873,8 +4992,7 @@ export default function App() {
                         d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.61l3.99 3.11c.95-2.85 3.6-4.97 6.72-4.97z"
                       />
                     </svg>
-                    <span className="hidden sm:inline">Sign in</span>
-                    <span className="sm:hidden">Sign in</span>
+                    <span>Sign in</span>
                   </motion.button>
                 )}
               </div>
@@ -4909,6 +5027,63 @@ export default function App() {
               onToggleVoice={handleToggleFrontVoice}
               onToggleCards={handleToggleMentorCards}
               onQuickAction={handleFrontQuickAction}
+              composerSlot={
+                <CommandDock
+                  isFrontPage
+                  input={input}
+                  onInputChange={handleComposerInputChange}
+                  mode={mode}
+                  onModeChange={setMode}
+                  outputType={outputType}
+                  onOutputTypeChange={setOutputType}
+                  preferSvgDiagram={preferSvgDiagram}
+                  onTogglePreferSvgDiagram={handleTogglePreferSvgDiagram}
+                  imageStyle={imageStyle}
+                  onImageStyleChange={setImageStyle}
+                  imageAspectRatio={imageAspectRatio}
+                  onImageAspectRatioChange={setImageAspectRatio}
+                  videoMotion={videoMotion}
+                  onVideoMotionChange={setVideoMotion}
+                  videoAspectRatio={videoAspectRatio}
+                  onVideoAspectRatioChange={setVideoAspectRatio}
+                  autoEnhancePrompt={autoEnhancePrompt}
+                  onToggleAutoEnhancePrompt={setAutoEnhancePrompt}
+                  activeRoleName={activeRole.name}
+                  enabledSkillsCount={enabledSkills.length}
+                  attachments={attachments}
+                  onAddAttachment={handleAddDockAttachment}
+                  onRemoveAttachment={handleRemoveDockAttachment}
+                  onOpenDrawer={handleOpenDockDrawer}
+                  onOpenStudyPack={handleOpenDockStudyPack}
+                  isGenerating={isBusyGenerating}
+                  onSend={handleComposerSend}
+                  onStop={handleStop}
+                  autoVoiceMode={settings.autoVoiceMode}
+                  onChangeAutoVoiceMode={handleChangeDockAutoVoiceMode}
+                  preferredTone={settings.preferredTone}
+                  onChangePreferredTone={handleChangeDockPreferredTone}
+                  isSpeaking={Boolean(speakingMessageId)}
+                  isSpeechPaused={speechPlaybackState === 'paused'}
+                  onStopSpeaking={handleStopSpeaking}
+                  onTogglePauseSpeaking={handleTogglePauseSpeaking}
+                  onOpenLiveVoiceOrb={handleOpenLiveVoiceOrb}
+                  isKeyboardOpen={isKeyboardOpen}
+                  hasActiveChat={false}
+                  onComposerFocusChange={setComposerFocused}
+                  onPolishPrompt={handlePolishComposerPrompt}
+                  isPolishingPrompt={isPolishingPrompt}
+                  canUndoPolish={composerUndoDraft !== null}
+                  onUndoPolish={handleUndoComposerPolish}
+                  polishPulseSeq={polishPulseSeq}
+                  autoFixOnSend={autoFixOnSend}
+                  onToggleAutoFixOnSend={handleToggleAutoFixOnSend}
+                  focusComposerSeq={focusComposerSeq}
+                  isAutoFixingBeforeSend={isAutoFixingBeforeSend}
+                  emphasizeChips={debateEmphasizeChips}
+                  onSelectEmphasizeChip={handleSelectDebateEmphasizeChip}
+                  onDismissEmphasizeChips={handleDismissDebateEmphasizeChips}
+                />
+              }
             />
           ) : (
             <motion.div
@@ -5557,72 +5732,74 @@ export default function App() {
           )}
         </AnimatePresence>
 
-        {/* Beat 4 (340ms): Floating Bottom Cyber-Glass Composer Dock Glide */}
-        <motion.div
-          className="relative z-10"
-          initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: 18, scale: 0.98 }}
-          animate={{ opacity: 1, y: 0, scale: 1 }}
-          transition={
-            prefersReducedMotion
-              ? { duration: 0.14 }
-              : { duration: 0.32, delay: 0.34, ease: EASE_OUT_EXPO }
-          }
-        >
-          <CommandDock
-            input={input}
-            onInputChange={handleComposerInputChange}
-            mode={mode}
-            onModeChange={setMode}
-            outputType={outputType}
-            onOutputTypeChange={setOutputType}
-            preferSvgDiagram={preferSvgDiagram}
-            onTogglePreferSvgDiagram={handleTogglePreferSvgDiagram}
-            imageStyle={imageStyle}
-            onImageStyleChange={setImageStyle}
-            imageAspectRatio={imageAspectRatio}
-            onImageAspectRatioChange={setImageAspectRatio}
-            videoMotion={videoMotion}
-            onVideoMotionChange={setVideoMotion}
-            videoAspectRatio={videoAspectRatio}
-            onVideoAspectRatioChange={setVideoAspectRatio}
-            autoEnhancePrompt={autoEnhancePrompt}
-            onToggleAutoEnhancePrompt={setAutoEnhancePrompt}
-            activeRoleName={activeRole.name}
-            enabledSkillsCount={enabledSkills.length}
-            attachments={attachments}
-            onAddAttachment={handleAddDockAttachment}
-            onRemoveAttachment={handleRemoveDockAttachment}
-            onOpenDrawer={handleOpenDockDrawer}
-            onOpenStudyPack={handleOpenDockStudyPack}
-            isGenerating={isBusyGenerating}
-            onSend={handleComposerSend}
-            onStop={handleStop}
-            autoVoiceMode={settings.autoVoiceMode}
-            onChangeAutoVoiceMode={handleChangeDockAutoVoiceMode}
-            preferredTone={settings.preferredTone}
-            onChangePreferredTone={handleChangeDockPreferredTone}
-            isSpeaking={Boolean(speakingMessageId)}
-            isSpeechPaused={speechPlaybackState === 'paused'}
-            onStopSpeaking={handleStopSpeaking}
-            onTogglePauseSpeaking={handleTogglePauseSpeaking}
-            onOpenLiveVoiceOrb={handleOpenLiveVoiceOrb}
-            isKeyboardOpen={isKeyboardOpen}
-            hasActiveChat={!showWelcome}
-            onComposerFocusChange={setComposerFocused}
-            onPolishPrompt={handlePolishComposerPrompt}
-            isPolishingPrompt={isPolishingPrompt}
-            canUndoPolish={composerUndoDraft !== null}
-            onUndoPolish={handleUndoComposerPolish}
-            polishPulseSeq={polishPulseSeq}
-            autoFixOnSend={autoFixOnSend}
-            onToggleAutoFixOnSend={handleToggleAutoFixOnSend}
-            focusComposerSeq={focusComposerSeq}
-            isAutoFixingBeforeSend={isAutoFixingBeforeSend}
-            emphasizeChips={debateEmphasizeChips}
-            onSelectEmphasizeChip={handleSelectDebateEmphasizeChip}
-            onDismissEmphasizeChips={handleDismissDebateEmphasizeChips}
-          />
-        </motion.div>
+        {/* Active Conversation Bottom Cyber-Glass Composer Dock (Front page renders CommandDock in the center stage) */}
+        {!showWelcome && (
+          <motion.div
+            className="relative z-10"
+            initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: 18, scale: 0.98 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            transition={
+              prefersReducedMotion
+                ? { duration: 0.14 }
+                : { duration: 0.32, delay: 0.08, ease: EASE_OUT_EXPO }
+            }
+          >
+            <CommandDock
+              input={input}
+              onInputChange={handleComposerInputChange}
+              mode={mode}
+              onModeChange={setMode}
+              outputType={outputType}
+              onOutputTypeChange={setOutputType}
+              preferSvgDiagram={preferSvgDiagram}
+              onTogglePreferSvgDiagram={handleTogglePreferSvgDiagram}
+              imageStyle={imageStyle}
+              onImageStyleChange={setImageStyle}
+              imageAspectRatio={imageAspectRatio}
+              onImageAspectRatioChange={setImageAspectRatio}
+              videoMotion={videoMotion}
+              onVideoMotionChange={setVideoMotion}
+              videoAspectRatio={videoAspectRatio}
+              onVideoAspectRatioChange={setVideoAspectRatio}
+              autoEnhancePrompt={autoEnhancePrompt}
+              onToggleAutoEnhancePrompt={setAutoEnhancePrompt}
+              activeRoleName={activeRole.name}
+              enabledSkillsCount={enabledSkills.length}
+              attachments={attachments}
+              onAddAttachment={handleAddDockAttachment}
+              onRemoveAttachment={handleRemoveDockAttachment}
+              onOpenDrawer={handleOpenDockDrawer}
+              onOpenStudyPack={handleOpenDockStudyPack}
+              isGenerating={isBusyGenerating}
+              onSend={handleComposerSend}
+              onStop={handleStop}
+              autoVoiceMode={settings.autoVoiceMode}
+              onChangeAutoVoiceMode={handleChangeDockAutoVoiceMode}
+              preferredTone={settings.preferredTone}
+              onChangePreferredTone={handleChangeDockPreferredTone}
+              isSpeaking={Boolean(speakingMessageId)}
+              isSpeechPaused={speechPlaybackState === 'paused'}
+              onStopSpeaking={handleStopSpeaking}
+              onTogglePauseSpeaking={handleTogglePauseSpeaking}
+              onOpenLiveVoiceOrb={handleOpenLiveVoiceOrb}
+              isKeyboardOpen={isKeyboardOpen}
+              hasActiveChat={!showWelcome}
+              onComposerFocusChange={setComposerFocused}
+              onPolishPrompt={handlePolishComposerPrompt}
+              isPolishingPrompt={isPolishingPrompt}
+              canUndoPolish={composerUndoDraft !== null}
+              onUndoPolish={handleUndoComposerPolish}
+              polishPulseSeq={polishPulseSeq}
+              autoFixOnSend={autoFixOnSend}
+              onToggleAutoFixOnSend={handleToggleAutoFixOnSend}
+              focusComposerSeq={focusComposerSeq}
+              isAutoFixingBeforeSend={isAutoFixingBeforeSend}
+              emphasizeChips={debateEmphasizeChips}
+              onSelectEmphasizeChip={handleSelectDebateEmphasizeChip}
+              onDismissEmphasizeChips={handleDismissDebateEmphasizeChips}
+            />
+          </motion.div>
+        )}
       </main>
 
       {/* Studio Slide-Over Drawers */}
