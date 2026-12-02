@@ -78,6 +78,7 @@ export interface ExecuteTaskOptions extends ProviderStreamCallbacks {
   excludeProviders?: ProviderId[];
   estimatedInputTokens?: number;
   requiredOutputTokens?: number;
+  timeoutMs?: number;
   parentSignal?: AbortSignal;
   onBeforeRetryOrFallback?: () => void;
 }
@@ -162,6 +163,22 @@ function computeMedian(values: number[]): number | null {
   return sorted.length % 2 !== 0
     ? sorted[mid]
     : Math.round((sorted[mid - 1] + sorted[mid]) / 2);
+}
+
+function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<boolean> {
+  if (ms <= 0) return Promise.resolve(!signal?.aborted);
+  if (signal?.aborted) return Promise.resolve(false);
+  return new Promise<boolean>((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve(true);
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 /**
@@ -1291,13 +1308,24 @@ export class ModelRouter {
         let emittedChunks = false;
         const attemptStart = this.now();
         const attemptController = new AbortController();
-        const timer = setTimeout(() => attemptController.abort(), candidate.timeoutMs);
+        const attemptTimeoutMs =
+          typeof opts.timeoutMs === 'number' && opts.timeoutMs > 0
+            ? opts.timeoutMs
+            : candidate.timeoutMs;
+        const timer = setTimeout(() => attemptController.abort(), attemptTimeoutMs);
 
         const onOuterAbort = () => attemptController.abort();
         parentSignal?.addEventListener('abort', onOuterAbort, { once: true });
 
         try {
           const promptText = baseReq.prompt ?? baseReq.userPrompt ?? '';
+          const adapterSupportsGrounding = Boolean(
+            adapter.supportsWebSearch || adapter.supportsWebGrounding,
+          );
+          const requestedWebSearch =
+            opts.enableWebGrounding ?? candidate.useWebSearch ?? baseReq.useWebSearch;
+          const effectiveWebSearch = Boolean(adapterSupportsGrounding && requestedWebSearch);
+
           const streamRes = await adapter.streamChat(
             {
               ...baseReq,
@@ -1305,8 +1333,7 @@ export class ModelRouter {
               userPrompt: promptText,
               model: candidate.model,
               taskKind,
-              useWebSearch:
-                opts.enableWebGrounding ?? candidate.useWebSearch ?? baseReq.useWebSearch,
+              useWebSearch: effectiveWebSearch,
               lowLatency: opts.lowLatency ?? candidate.lowLatency ?? baseReq.lowLatency,
               signal: attemptController.signal,
             },
@@ -1325,14 +1352,11 @@ export class ModelRouter {
           );
 
           const latencyMs = streamRes.latencyMs ?? Math.max(1, this.now() - attemptStart);
-          const verifiedCap: CapabilityKey =
-            candidate.useWebSearch ||
-            opts.enableWebGrounding ||
-            candidate.provider === 'perplexity'
-              ? 'web_search'
-              : hasImageAttachments
-                ? 'input_image'
-                : 'output_text';
+          const verifiedCap: CapabilityKey = effectiveWebSearch
+            ? 'web_search'
+            : hasImageAttachments
+              ? 'input_image'
+              : 'output_text';
 
           this.recordSuccess(candidate.provider, latencyMs, {
             requestedModel: streamRes.requestedModel || candidate.model,
@@ -1435,7 +1459,16 @@ export class ModelRouter {
             const waitMs = pErr.retryAfterMs
               ? Math.min(3_000, pErr.retryAfterMs)
               : backoff;
-            await new Promise((r) => setTimeout(r, waitMs));
+            const completedSleep = await sleepWithAbort(waitMs, parentSignal);
+            if (!completedSleep) {
+              throw new ProviderError({
+                provider: candidate.provider,
+                code: 'aborted',
+                retryable: false,
+                modelId: candidate.model,
+                message: 'Request aborted by client',
+              });
+            }
           }
         } finally {
           clearTimeout(timer);
@@ -2416,17 +2449,17 @@ export class ModelRouter {
             fastFailOnRateLimit: true,
           },
           {
-            provider: 'groq',
-            model: 'openai/gpt-oss-120b',
-            label: 'openai/gpt-oss-120b (Groq)',
-            timeoutMs: 18_000,
-            fastFailOnRateLimit: true,
-          },
-          {
             provider: 'gemini',
             model: 'gemini-3.1-flash-lite',
             label: 'gemini-3.1-flash-lite',
             useWebSearch: true,
+            timeoutMs: 18_000,
+            fastFailOnRateLimit: true,
+          },
+          {
+            provider: 'groq',
+            model: 'openai/gpt-oss-120b',
+            label: 'openai/gpt-oss-120b (Groq)',
             timeoutMs: 18_000,
             fastFailOnRateLimit: true,
           },

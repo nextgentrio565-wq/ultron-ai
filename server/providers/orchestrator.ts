@@ -76,9 +76,110 @@ export interface IntelligenceOrchestratorOptions {
       requestInteractiveCanvas?: boolean;
       allowTables?: boolean;
       isDebateMode?: boolean;
+      enableWebGrounding?: boolean;
     },
   ) => AdaptiveContextResult;
   sanitizeFriendlyError: (err: unknown) => string;
+  debateSeatTimeoutMs?: number;
+  debateJudgeTimeoutMs?: number;
+}
+
+const DEBATE_R1_SEAT_MAX_TOKENS = 700;
+const DEBATE_R2_SEAT_MAX_TOKENS = 480;
+const DEBATE_EXCERPT_MAX_CHARS = 1_200;
+const DEFAULT_DEBATE_SEAT_TIMEOUT_MS = 28_000;
+const DEFAULT_DEBATE_JUDGE_TIMEOUT_MS = 45_000;
+
+const DEBATE_CROSS_EXAM_COMPLEXITY_PATTERN =
+  /\b(vs\.?|versus|compare|comparison|trade-?off|evaluate|pros?\s+and\s+cons?|better|choose|choosing|should\s+(i|we)|recommend|strategy|architect(?:ure)?|design|migration|refactor|audit|review|debug|root\s+cause|optimize|scale|scaling|security|multi-tenant|monolith|microservices|event\s+sourcing|debate|critique|analyze|analyse|risks?|benchmark)\b/i;
+
+export function truncateDebateExcerpt(
+  text: string,
+  maxChars = DEBATE_EXCERPT_MAX_CHARS,
+): string {
+  const clean = (text || '').trim();
+  if (clean.length <= maxChars) return clean;
+  return `${clean.slice(0, Math.max(120, maxChars - 18)).trimEnd()}\n…[truncated]`;
+}
+
+export function buildDebateSpecialistSystemInstruction(
+  baseSystemInstruction: string,
+): string {
+  // Strip Final Verdict formatting checklist from specialist turns to save tokens on every R1/R2 call
+  const stripped = baseSystemInstruction
+    .replace(/\nFINAL FORMAT CHECK FOR THIS TURN[\s\S]*$/i, '')
+    .trim();
+  return `${stripped}\n\nCOUNCIL TURN BREVITY:\nBe dense, concrete, and non-redundant. Skip preambles and stick strictly to your assigned specialist lens.`;
+}
+
+/**
+ * Determines whether Strong Debate should run Round 2 cross-examination or proceed
+ * directly from Round 1 to Final Judge synthesis.
+ *
+ * - Always skips Round 2 when fewer than 2 Round 1 seats succeeded (avoids wasted calls on unavailable seats).
+ * - Always runs Round 2 for comparative, architectural, strategic, multi-constraint, multi-turn,
+ *   or attachment-backed prompts so deep reasoning quality is preserved.
+ * - Streamlines concise, single-concept prompts into 1-Round + Judge (4 calls instead of 7).
+ */
+export function shouldRunDebateCrossExamination(
+  payload: Pick<OrchestratorChatPayload, 'prompt' | 'attachments'>,
+  r1ActiveCount: number,
+  historyTurns: number,
+): boolean {
+  if (r1ActiveCount < 2) return false;
+  if ((payload.attachments?.length ?? 0) > 0) return true;
+  if (historyTurns >= 2) return true;
+
+  const prompt = (payload.prompt || '').trim();
+  if (prompt.length >= 140) return true;
+  if (prompt.includes('```')) return true;
+  if ((prompt.match(/\?/g) || []).length >= 2) return true;
+  if (/\n\s*[-*1-9]/.test(prompt)) return true;
+
+  return DEBATE_CROSS_EXAM_COMPLEXITY_PATTERN.test(prompt);
+}
+
+function createLinkedTimeoutController(
+  parentSignal: AbortSignal | undefined,
+  timeoutMs: number,
+): {
+  signal: AbortSignal;
+  didTimeout: () => boolean;
+  cleanup: () => void;
+} {
+  const controller = new AbortController();
+  let timedOut = false;
+  let cleaned = false;
+
+  const onParentAbort = () => {
+    controller.abort();
+  };
+
+  if (parentSignal?.aborted) {
+    controller.abort();
+  } else {
+    parentSignal?.addEventListener('abort', onParentAbort, { once: true });
+  }
+
+  const timer = setTimeout(() => {
+    if (!controller.signal.aborted) {
+      timedOut = true;
+      controller.abort();
+    }
+  }, timeoutMs);
+
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    clearTimeout(timer);
+    parentSignal?.removeEventListener('abort', onParentAbort);
+  };
+
+  return {
+    signal: controller.signal,
+    didTimeout: () => timedOut,
+    cleanup,
+  };
 }
 
 /**
@@ -125,6 +226,8 @@ export class IntelligenceOrchestrator {
   private readonly router: ModelRouter;
   private readonly buildAdaptiveContext: IntelligenceOrchestratorOptions['buildAdaptiveContext'];
   private readonly sanitizeFriendlyError: (err: unknown) => string;
+  private readonly debateSeatTimeoutMs: number;
+  private readonly debateJudgeTimeoutMs: number;
 
   constructor(options?: Partial<IntelligenceOrchestratorOptions>) {
     this.router = options?.router ?? defaultModelRouter;
@@ -148,6 +251,10 @@ export class IntelligenceOrchestrator {
     this.sanitizeFriendlyError =
       options?.sanitizeFriendlyError ??
       ((err) => (err instanceof Error ? err.message : String(err)));
+    this.debateSeatTimeoutMs =
+      options?.debateSeatTimeoutMs ?? DEFAULT_DEBATE_SEAT_TIMEOUT_MS;
+    this.debateJudgeTimeoutMs =
+      options?.debateJudgeTimeoutMs ?? DEFAULT_DEBATE_JUDGE_TIMEOUT_MS;
   }
 
   getRouter(): ModelRouter {
@@ -429,9 +536,11 @@ export class IntelligenceOrchestrator {
   }
 
   /**
-   * Executes 2-Round 4-AI Strong Debate Mode (Round 1: 3 parallel council specialists;
-   * Round 2: 3 cross-examination rebuttals; Final Verdict: Judge Ultron synthesis).
-   * Preserves all SSE events and handles partial participant failures without fabricating consensus (Stage 11).
+   * Executes Adaptive 4-AI Strong Debate Mode (Round 1: 3 parallel specialist models;
+   * Round 2: cross-examination rebuttals when prompt complexity & R1 participation warrant it;
+   * Final Verdict: Judge Ultron synthesis).
+   * Enforces per-seat timeout budgets, cancellation safety, grounded fallback reporting,
+   * and truthful partial-failure handling without fabricating consensus.
    */
   async runStrongDebateMode(
     payload: OrchestratorChatPayload,
@@ -439,6 +548,15 @@ export class IntelligenceOrchestrator {
     onSuccess?: () => void,
     parentSignal?: AbortSignal,
   ): Promise<void> {
+    const isCancelled = (): boolean =>
+      Boolean(parentSignal?.aborted || writer.isClosed?.());
+    const safeSend = (event: string, data: unknown): void => {
+      if (isCancelled()) return;
+      writer.send(event, data);
+    };
+
+    if (isCancelled()) return;
+
     const allowTables = needsComparisonTable(payload.prompt);
     const wantsWebGrounding =
       payload.useWebSearch === true ||
@@ -448,7 +566,24 @@ export class IntelligenceOrchestrator {
       requestInteractiveCanvas: false,
       allowTables,
       isDebateMode: true,
+      enableWebGrounding: wantsWebGrounding,
     });
+
+    const specialistSystemInstruction = buildDebateSpecialistSystemInstruction(
+      adaptive.systemInstruction,
+    );
+    const r1History = adaptive.budgetedHistory.slice(-4);
+    const judgeHistory = adaptive.budgetedHistory.slice(-6);
+    const seatTimeoutMs = Math.max(50, this.debateSeatTimeoutMs);
+    const seatPerAttemptTimeoutMs = Math.min(
+      18_000,
+      Math.max(25, Math.floor(seatTimeoutMs * 0.65)),
+    );
+    const judgeTimeoutMs = Math.max(50, this.debateJudgeTimeoutMs);
+    const judgePerAttemptTimeoutMs = Math.min(
+      25_000,
+      Math.max(25, Math.floor(judgeTimeoutMs * 0.6)),
+    );
 
     interface CouncilSeatResult {
       turnId: string;
@@ -476,14 +611,21 @@ export class IntelligenceOrchestrator {
       taskKind: TaskKind;
       roleDirective: string;
       promptText: string;
+      history: HistoryItem[];
+      maxTokens: number;
       enableWebGrounding?: boolean;
     }): Promise<CouncilSeatResult> => {
+      if (isCancelled()) {
+        throw new Error('Request aborted');
+      }
+
       const candidates = this.router.selectCandidates(params.taskKind, {
+        preferGroundedSearch: Boolean(params.enableWebGrounding),
         estimatedInputTokens: adaptive.budgetReport.estimatedContextTokens,
       });
       const initialModelLabel = candidates[0]?.label || 'Multi-Model Council';
 
-      writer.send('model_start', {
+      safeSend('model_start', {
         turnId: params.turnId,
         id: params.id,
         role: params.role,
@@ -492,30 +634,36 @@ export class IntelligenceOrchestrator {
         ...(params.replyTo ? { replyTo: params.replyTo } : {}),
       });
 
+      const seatGuard = createLinkedTimeoutController(parentSignal, seatTimeoutMs);
+
       try {
         const exec = await this.router.executeTask(
           params.taskKind,
           {
-            systemInstruction: `${adaptive.systemInstruction}\n\n${params.roleDirective}`,
-            history: adaptive.budgetedHistory,
+            systemInstruction: `${specialistSystemInstruction}\n\n${params.roleDirective}`,
+            history: params.history,
             prompt: params.promptText,
+            maxTokens: params.maxTokens,
           },
           {
             enableWebGrounding: params.enableWebGrounding,
+            preferGroundedSearch: Boolean(params.enableWebGrounding),
             lowLatency: true,
             estimatedInputTokens: adaptive.budgetReport.estimatedContextTokens,
-            parentSignal,
+            timeoutMs: seatPerAttemptTimeoutMs,
+            parentSignal: seatGuard.signal,
             onBeforeRetryOrFallback: () => {
-              writer.send('model_reset', {
+              safeSend('model_reset', {
                 turnId: params.turnId,
                 id: params.id,
                 round: params.round,
               });
             },
             onDelta: (piece) => {
+              if (isCancelled()) return;
               const cleanChunk = sanitizeStreamDeltaChunk(piece);
               if (cleanChunk) {
-                writer.send('model_delta', {
+                safeSend('model_delta', {
                   turnId: params.turnId,
                   id: params.id,
                   round: params.round,
@@ -526,11 +674,15 @@ export class IntelligenceOrchestrator {
           },
         );
 
+        if (isCancelled()) {
+          throw new Error('Request aborted');
+        }
+
         const cleaned = sanitizeResponseMarkdown(exec.result.text, {
           allowTables: false,
         });
 
-        writer.send('model_done', {
+        safeSend('model_done', {
           turnId: params.turnId,
           id: params.id,
           role: params.role,
@@ -560,11 +712,12 @@ export class IntelligenceOrchestrator {
           routingTrace: exec.routingTrace,
         };
       } catch (err) {
-        if (parentSignal?.aborted) throw err;
-        // Stage 11: Truthful failure reporting when a council seat fails — never fabricate fake consensus
-        const unavailableText =
-          '_(Council seat temporarily unavailable — Final Judge will synthesize strictly from the remaining verified council inputs.)_';
-        writer.send('model_done', {
+        if (isCancelled()) throw err;
+        // Stage 11: Truthful failure reporting when a council seat fails or times out — never fabricate fake consensus
+        const unavailableText = seatGuard.didTimeout()
+          ? '_(Council seat timed out — Final Judge will synthesize strictly from the remaining verified council inputs.)_'
+          : '_(Council seat temporarily unavailable — Final Judge will synthesize strictly from the remaining verified council inputs.)_';
+        safeSend('model_done', {
           turnId: params.turnId,
           id: params.id,
           role: params.role,
@@ -587,6 +740,8 @@ export class IntelligenceOrchestrator {
           citations: [],
           failed: true,
         };
+      } finally {
+        seatGuard.cleanup();
       }
     };
 
@@ -594,10 +749,10 @@ export class IntelligenceOrchestrator {
       // ======================================================================
       // ROUND 1: 3 Parallel Specialist Council Positions
       // ======================================================================
-      writer.send('status', {
+      safeSend('status', {
         stepIndex: 1,
         totalSteps: 3,
-        stage: 'Round 1/3 · Council Specialists Analyzing in Parallel…',
+        stage: 'Round 1 · Council Specialists Analyzing in Parallel…',
       });
 
       const [r1Logic, r1Challenger, r1Verifier] = await Promise.all([
@@ -610,6 +765,8 @@ export class IntelligenceOrchestrator {
           roleDirective:
             '[COUNCIL ROLE — AI 1: LOGIC CHECKER (ROUND 1 OPENING)]\nLay out the strongest first-principles argument, structural architecture, and hidden assumptions in 4-5 concise bullet points.',
           promptText: adaptive.contextualPrompt,
+          history: r1History,
+          maxTokens: DEBATE_R1_SEAT_MAX_TOKENS,
         }),
         runCouncilTurn({
           turnId: 'r1-challenger',
@@ -620,6 +777,8 @@ export class IntelligenceOrchestrator {
           roleDirective:
             '[COUNCIL ROLE — AI 2: CRITICAL CHALLENGER (ROUND 1 OPENING)]\nStress-test the premise. Expose blind spots, failure modes, security/scalability risks, and the strongest counter-arguments in 4-5 concise bullet points.',
           promptText: adaptive.contextualPrompt,
+          history: r1History,
+          maxTokens: DEBATE_R1_SEAT_MAX_TOKENS,
         }),
         runCouncilTurn({
           turnId: 'r1-verifier',
@@ -630,109 +789,149 @@ export class IntelligenceOrchestrator {
           roleDirective:
             '[COUNCIL ROLE — AI 3: FACT & CODE VERIFIER (ROUND 1 OPENING)]\nVerify real-world benchmarks, API/code accuracy, and practical engineering feasibility in 4-5 concise bullet points.',
           promptText: adaptive.contextualPrompt,
+          history: r1History,
+          maxTokens: DEBATE_R1_SEAT_MAX_TOKENS,
           enableWebGrounding: wantsWebGrounding,
         }),
       ]);
 
-      if (parentSignal?.aborted || writer.isClosed?.()) return;
+      if (isCancelled()) return;
 
       let allCitations = mergeUniqueCitations(
         mergeUniqueCitations(r1Logic.citations, r1Challenger.citations),
         r1Verifier.citations,
       );
       if (allCitations.length > 0) {
-        writer.send('citations', { citations: allCitations });
+        safeSend('citations', { citations: allCitations });
       }
 
-      // ======================================================================
-      // ROUND 2: Cross-Examination & Peer Rebuttals
-      // ======================================================================
-      writer.send('status', {
-        stepIndex: 2,
-        totalSteps: 3,
-        stage: 'Round 2/3 · Cross-Examining Council Arguments…',
-      });
-
-      const r1SummaryBlock = [
-        `User Request:\n${adaptive.contextualPrompt}`,
-        `--- ROUND 1 COUNCIL POSITIONS ---`,
-        `[Logic Checker (${r1Logic.model})]:\n${r1Logic.text}`,
-        `[Critical Challenger (${r1Challenger.model})]:\n${r1Challenger.text}`,
-        `[Fact & Code Verifier (${r1Verifier.model})]:\n${r1Verifier.text}`,
-      ].join('\n\n');
-
-      const [r2Logic, r2Challenger, r2Verifier] = await Promise.all([
-        runCouncilTurn({
-          turnId: 'r2-logic',
-          id: 'logic',
-          role: 'Logic Checker',
-          round: 2,
-          replyTo: 'Critical Challenger',
-          taskKind: 'debate_proposer',
-          roleDirective:
-            '[COUNCIL ROLE — AI 1: LOGIC CHECKER (ROUND 2 REBUTTAL)]\nRespond directly to Critical Challenger and Fact & Code Verifier in 2-3 sharp bullet points. Concede valid risks and tighten the logical architecture.',
-          promptText: r1SummaryBlock,
-        }),
-        runCouncilTurn({
-          turnId: 'r2-challenger',
-          id: 'challenger',
-          role: 'Critical Challenger',
-          round: 2,
-          replyTo: 'Logic Checker',
-          taskKind: 'debate_challenger',
-          roleDirective:
-            '[COUNCIL ROLE — AI 2: CRITICAL CHALLENGER (ROUND 2 REBUTTAL)]\nCross-examine Logic Checker and Fact & Code Verifier in 2-3 sharp bullet points. Pinpoint any remaining unaddressed trade-offs or edge cases.',
-          promptText: r1SummaryBlock,
-        }),
-        runCouncilTurn({
-          turnId: 'r2-verifier',
-          id: 'verifier',
-          role: 'Fact & Code Verifier',
-          round: 2,
-          replyTo: 'Logic Checker & Challenger',
-          taskKind: 'debate_analyst',
-          roleDirective:
-            '[COUNCIL ROLE — AI 3: FACT & CODE VERIFIER (ROUND 2 VERIFICATION)]\nAudit the Round 1 claims from Logic Checker and Critical Challenger in 2-3 sharp bullet points. Confirm what holds up in practice.',
-          promptText: r1SummaryBlock,
-          enableWebGrounding: wantsWebGrounding,
-        }),
-      ]);
-
-      if (parentSignal?.aborted || writer.isClosed?.()) return;
-
-      allCitations = mergeUniqueCitations(
-        allCitations,
-        mergeUniqueCitations(
-          mergeUniqueCitations(r2Logic.citations, r2Challenger.citations),
-          r2Verifier.citations,
-        ),
+      const r1Seats = [r1Logic, r1Challenger, r1Verifier];
+      const r1ActiveCount = r1Seats.filter((s) => !s.failed).length;
+      const runRound2 = shouldRunDebateCrossExamination(
+        payload,
+        r1ActiveCount,
+        adaptive.budgetedHistory.length,
       );
-      if (allCitations.length > 0) {
-        writer.send('citations', { citations: allCitations });
+
+      // ======================================================================
+      // ROUND 2: Adaptive Cross-Examination & Peer Rebuttals (Zero Duplicate History)
+      // ======================================================================
+      let r2Seats: CouncilSeatResult[] = [];
+      if (runRound2) {
+        safeSend('status', {
+          stepIndex: 2,
+          totalSteps: 3,
+          stage: 'Round 2/3 · Cross-Examining Council Arguments…',
+        });
+
+        const compactRequest = truncateDebateExcerpt(adaptive.contextualPrompt, 1_800);
+        const r1SummaryBlock = [
+          `User Request:\n${compactRequest}`,
+          `--- ROUND 1 COUNCIL POSITIONS ---`,
+          `[Logic Checker (${r1Logic.model})]:\n${truncateDebateExcerpt(r1Logic.text)}`,
+          `[Critical Challenger (${r1Challenger.model})]:\n${truncateDebateExcerpt(r1Challenger.text)}`,
+          `[Fact & Code Verifier (${r1Verifier.model})]:\n${truncateDebateExcerpt(r1Verifier.text)}`,
+        ].join('\n\n');
+
+        const r2Tasks: Array<Promise<CouncilSeatResult>> = [];
+        if (!r1Logic.failed) {
+          r2Tasks.push(
+            runCouncilTurn({
+              turnId: 'r2-logic',
+              id: 'logic',
+              role: 'Logic Checker',
+              round: 2,
+              replyTo: 'Critical Challenger',
+              taskKind: 'debate_proposer',
+              roleDirective:
+                '[COUNCIL ROLE — AI 1: LOGIC CHECKER (ROUND 2 REBUTTAL)]\nRespond directly to Critical Challenger and Fact & Code Verifier in 2-3 sharp bullet points. Concede valid risks and tighten the logical architecture.',
+              promptText: r1SummaryBlock,
+              history: [],
+              maxTokens: DEBATE_R2_SEAT_MAX_TOKENS,
+            }),
+          );
+        }
+        if (!r1Challenger.failed) {
+          r2Tasks.push(
+            runCouncilTurn({
+              turnId: 'r2-challenger',
+              id: 'challenger',
+              role: 'Critical Challenger',
+              round: 2,
+              replyTo: 'Logic Checker',
+              taskKind: 'debate_challenger',
+              roleDirective:
+                '[COUNCIL ROLE — AI 2: CRITICAL CHALLENGER (ROUND 2 REBUTTAL)]\nCross-examine Logic Checker and Fact & Code Verifier in 2-3 sharp bullet points. Pinpoint any remaining unaddressed trade-offs or edge cases.',
+              promptText: r1SummaryBlock,
+              history: [],
+              maxTokens: DEBATE_R2_SEAT_MAX_TOKENS,
+            }),
+          );
+        }
+        if (!r1Verifier.failed) {
+          r2Tasks.push(
+            runCouncilTurn({
+              turnId: 'r2-verifier',
+              id: 'verifier',
+              role: 'Fact & Code Verifier',
+              round: 2,
+              replyTo: 'Logic Checker & Challenger',
+              taskKind: 'debate_analyst',
+              roleDirective:
+                '[COUNCIL ROLE — AI 3: FACT & CODE VERIFIER (ROUND 2 VERIFICATION)]\nAudit the Round 1 claims from Logic Checker and Critical Challenger in 2-3 sharp bullet points. Confirm what holds up in practice.',
+              promptText: r1SummaryBlock,
+              history: [],
+              maxTokens: DEBATE_R2_SEAT_MAX_TOKENS,
+              enableWebGrounding: wantsWebGrounding,
+            }),
+          );
+        }
+
+        r2Seats = await Promise.all(r2Tasks);
+
+        if (isCancelled()) return;
+
+        for (const seat of r2Seats) {
+          allCitations = mergeUniqueCitations(allCitations, seat.citations);
+        }
+        if (allCitations.length > 0) {
+          safeSend('citations', { citations: allCitations });
+        }
       }
 
       // ======================================================================
-      // ROUND 3: Final Judge (Ultron) Authoritative Synthesis
+      // FINAL VERDICT: Judge (Ultron) Authoritative Synthesis
       // ======================================================================
-      writer.send('status', {
-        stepIndex: 3,
-        totalSteps: 3,
-        stage: 'Round 3/3 · Final Judge (Ultron) Synthesizing Final Verdict…',
+      const totalStages = runRound2 ? 3 : 2;
+      const judgeRound: 1 | 2 = runRound2 ? 2 : 1;
+
+      safeSend('status', {
+        stepIndex: totalStages,
+        totalSteps: totalStages,
+        stage: `Round ${totalStages}/${totalStages} · Final Judge (Ultron) Synthesizing Final Verdict…`,
       });
 
-      const allSeats = [r1Logic, r1Challenger, r1Verifier, r2Logic, r2Challenger, r2Verifier];
+      const allSeats = [...r1Seats, ...r2Seats];
       const activeSeatCount = allSeats.filter((s) => !s.failed).length;
 
-      const judgePrompt = [
+      const judgePromptSections = [
         `Original User Request:\n${adaptive.contextualPrompt}`,
         `--- ROUND 1 OPENING POSITIONS ---`,
-        `[Logic Checker (${r1Logic.model})]:\n${r1Logic.text}`,
-        `[Critical Challenger (${r1Challenger.model})]:\n${r1Challenger.text}`,
-        `[Fact & Code Verifier (${r1Verifier.model})]:\n${r1Verifier.text}`,
-        `--- ROUND 2 CROSS-EXAMINATION ---`,
-        `[Logic Checker Rebuttal (${r2Logic.model})]:\n${r2Logic.text}`,
-        `[Critical Challenger Rebuttal (${r2Challenger.model})]:\n${r2Challenger.text}`,
-        `[Fact & Code Verifier Audit (${r2Verifier.model})]:\n${r2Verifier.text}`,
+        `[Logic Checker (${r1Logic.model})]:\n${truncateDebateExcerpt(r1Logic.text)}`,
+        `[Critical Challenger (${r1Challenger.model})]:\n${truncateDebateExcerpt(r1Challenger.text)}`,
+        `[Fact & Code Verifier (${r1Verifier.model})]:\n${truncateDebateExcerpt(r1Verifier.text)}`,
+      ];
+
+      if (r2Seats.length > 0) {
+        judgePromptSections.push(`--- ROUND 2 CROSS-EXAMINATION ---`);
+        for (const seat of r2Seats) {
+          judgePromptSections.push(
+            `[${seat.role} Rebuttal (${seat.model})]:\n${truncateDebateExcerpt(seat.text)}`,
+          );
+        }
+      }
+
+      judgePromptSections.push(
         `--- END COUNCIL TRANSCRIPT ---`,
         [
           'As AI 4 (Final Judge — Ultron), synthesize the definitive Final Verdict for the user.',
@@ -741,64 +940,77 @@ export class IntelligenceOrchestrator {
             ? 'Note: If any council turn was unavailable above, do not fabricate its opinion—base your synthesis strictly on the verified council turns and your own direct analysis.'
             : 'Deliver the highest-caliber final answer directly.',
         ].join(' '),
-      ].join('\n\n');
+      );
+
+      const judgePrompt = judgePromptSections.join('\n\n');
 
       const judgeCandidates = this.router.selectCandidates('debate_judge', {
+        preferGroundedSearch: wantsWebGrounding,
         estimatedInputTokens: adaptive.budgetReport.estimatedContextTokens,
       });
 
-      writer.send('model_start', {
+      safeSend('model_start', {
         turnId: 'judge-verdict',
         id: 'judge',
         role: 'Final Judge (Ultron)',
         model: judgeCandidates[0]?.label || 'gemini-4-hydrogen',
-        round: 2,
+        round: judgeRound,
       });
 
-      const judgeExec = await this.router.executeTask(
-        'debate_judge',
-        {
-          systemInstruction: adaptive.systemInstruction,
-          history: adaptive.budgetedHistory,
-          prompt: judgePrompt,
-        },
-        {
-          enableWebGrounding: wantsWebGrounding,
-          lowLatency: false,
-          estimatedInputTokens: adaptive.budgetReport.estimatedContextTokens,
-          parentSignal,
-          onBeforeRetryOrFallback: () => {
-            writer.send('model_reset', {
-              turnId: 'judge-verdict',
-              id: 'judge',
-              round: 2,
-            });
-            writer.send('reset', {});
+      const judgeGuard = createLinkedTimeoutController(parentSignal, judgeTimeoutMs);
+      let judgeExec;
+      try {
+        judgeExec = await this.router.executeTask(
+          'debate_judge',
+          {
+            systemInstruction: adaptive.systemInstruction,
+            history: judgeHistory,
+            prompt: judgePrompt,
           },
-          onDelta: (piece) => {
-            const cleanChunk = sanitizeStreamDeltaChunk(piece);
-            if (cleanChunk) {
-              writer.send('model_delta', {
+          {
+            enableWebGrounding: wantsWebGrounding,
+            preferGroundedSearch: wantsWebGrounding,
+            lowLatency: false,
+            estimatedInputTokens: adaptive.budgetReport.estimatedContextTokens,
+            timeoutMs: judgePerAttemptTimeoutMs,
+            parentSignal: judgeGuard.signal,
+            onBeforeRetryOrFallback: () => {
+              safeSend('model_reset', {
                 turnId: 'judge-verdict',
                 id: 'judge',
-                round: 2,
-                text: cleanChunk,
+                round: judgeRound,
               });
-              writer.send('delta', { text: cleanChunk });
-            }
+              safeSend('reset', {});
+            },
+            onDelta: (piece) => {
+              if (isCancelled()) return;
+              const cleanChunk = sanitizeStreamDeltaChunk(piece);
+              if (cleanChunk) {
+                safeSend('model_delta', {
+                  turnId: 'judge-verdict',
+                  id: 'judge',
+                  round: judgeRound,
+                  text: cleanChunk,
+                });
+                safeSend('delta', { text: cleanChunk });
+              }
+            },
+            onCitations: (incoming) => {
+              if (isCancelled()) return;
+              allCitations = mergeUniqueCitations(allCitations, incoming);
+              safeSend('citations', { citations: allCitations });
+            },
           },
-          onCitations: (incoming) => {
-            allCitations = mergeUniqueCitations(allCitations, incoming);
-            writer.send('citations', { citations: allCitations });
-          },
-        },
-      );
+        );
+      } finally {
+        judgeGuard.cleanup();
+      }
 
-      if (parentSignal?.aborted || writer.isClosed?.()) return;
+      if (isCancelled()) return;
 
       allCitations = mergeUniqueCitations(allCitations, judgeExec.result.citations);
       if (allCitations.length > 0) {
-        writer.send('citations', { citations: allCitations });
+        safeSend('citations', { citations: allCitations });
       }
 
       const cleanedVerdict = sanitizeResponseMarkdown(judgeExec.result.text, {
@@ -809,7 +1021,8 @@ export class IntelligenceOrchestrator {
       const judgeGroundingSupported = Boolean(
         judgeAdapter?.supportsWebSearch || judgeAdapter?.supportsWebGrounding,
       );
-      const verifierGroundingSupported = [r1Verifier, r2Verifier].some((s) => {
+      const verifierSeats = [r1Verifier, ...r2Seats.filter((s) => s.id === 'verifier')];
+      const verifierGroundingSupported = verifierSeats.some((s) => {
         if (s.failed || !s.provider) return false;
         const adapter = this.router.getAdapter(s.provider);
         return Boolean(adapter?.supportsWebSearch || adapter?.supportsWebGrounding);
@@ -818,28 +1031,36 @@ export class IntelligenceOrchestrator {
       const groundingUsed =
         groundingRequested && (judgeGroundingSupported || verifierGroundingSupported);
       const groundingUnavailable = groundingRequested && !groundingUsed;
+      const judgeGroundingUnavailable = groundingRequested && !judgeGroundingSupported;
       const groundingNotice = groundingUnavailable
         ? 'Live web search grounding was unavailable during Strong Debate synthesis — final verdict was produced using ungrounded fallback models. Verify time-sensitive facts independently.'
-        : undefined;
+        : judgeGroundingUnavailable && verifierGroundingSupported
+          ? 'Final Judge fell back to an ungrounded model; live web grounding was only available during Fact & Code Verifier checks. Verify newly synthesized time-sensitive claims independently.'
+          : undefined;
 
       if (groundingRequested) {
-        writer.send('grounding_status', {
+        safeSend('grounding_status', {
           requested: groundingRequested,
           used: groundingUsed,
           unavailable: groundingUnavailable,
+          judgeGroundingUnavailable,
           ...(groundingNotice ? { notice: groundingNotice } : {}),
         });
       }
 
-      writer.send('model_done', {
+      const judgeSummary = groundingUnavailable
+        ? `Synthesized final verdict across ${activeSeatCount} verified council turns (live web grounding unavailable on fallback model).`
+        : judgeGroundingUnavailable
+          ? `Synthesized final verdict across ${activeSeatCount} verified council turns (Final Judge ran on ungrounded fallback; Verifier citations remained grounded).`
+          : `Synthesized final verdict across ${activeSeatCount} verified council turns.`;
+
+      safeSend('model_done', {
         turnId: 'judge-verdict',
         id: 'judge',
         role: 'Final Judge (Ultron)',
         model: judgeExec.label,
-        round: 2,
-        summary: groundingUnavailable
-          ? 'Synthesized final verdict across all council rounds (live web grounding unavailable on fallback model).'
-          : 'Synthesized final verdict across all council rounds.',
+        round: judgeRound,
+        summary: judgeSummary,
         text: cleanedVerdict,
         fallbackUsed: judgeExec.isFallback,
       });
@@ -867,10 +1088,8 @@ export class IntelligenceOrchestrator {
           provider: judgeExec.provider,
           requestedModel: judgeExec.requestedModel,
           actualModel: judgeExec.actualModel,
-          summary: groundingUnavailable
-            ? `Synthesized final verdict across ${activeSeatCount} verified council turns (live web grounding unavailable on fallback model).`
-            : `Synthesized final verdict across ${activeSeatCount} verified council turns.`,
-          round: 2,
+          summary: judgeSummary,
+          round: judgeRound,
           fallbackUsed: judgeExec.isFallback,
         },
       ];
@@ -878,24 +1097,27 @@ export class IntelligenceOrchestrator {
       const anyFallback =
         allSeats.some((s) => s.fallbackUsed) || judgeExec.isFallback;
 
-      writer.send('trace', {
+      safeSend('trace', {
         thinkingLabel: '🧠 4-AI Strong Debate',
         thinkingSteps,
+        debateRounds: runRound2 ? 2 : 1,
         usedMemories: adaptive.usedMemories,
         contextBudget: adaptive.budgetReport,
         routingTrace: judgeExec.routingTrace,
         groundingRequested,
         groundingUsed,
         groundingUnavailable,
+        ...(judgeGroundingUnavailable ? { judgeGroundingUnavailable } : {}),
         ...(groundingNotice ? { groundingNotice } : {}),
       });
 
       onSuccess?.();
 
-      writer.send('done', {
+      safeSend('done', {
         fullText: cleanedVerdict,
         thinkingLabel: '🧠 4-AI Strong Debate',
         thinkingSteps,
+        debateRounds: runRound2 ? 2 : 1,
         modelUsed: judgeExec.label,
         requestedModel: judgeExec.requestedModel,
         actualModel: judgeExec.actualModel,
@@ -907,13 +1129,14 @@ export class IntelligenceOrchestrator {
         groundingRequested,
         groundingUsed,
         groundingUnavailable,
+        ...(judgeGroundingUnavailable ? { judgeGroundingUnavailable } : {}),
         ...(groundingNotice ? { groundingNotice } : {}),
       });
     } catch (err) {
-      if (parentSignal?.aborted || writer.isClosed?.()) {
+      if (isCancelled()) {
         return;
       }
-      writer.send('error', {
+      safeSend('error', {
         message: this.sanitizeFriendlyError(err),
       });
     }

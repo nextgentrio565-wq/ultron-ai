@@ -486,13 +486,20 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
       mode === 'debate' ? timeouts.chatDebateMs : timeouts.chatNormalMs,
     );
 
+    let sseWriteFailed = false;
     const writer = {
       send: (event: string, data: unknown) => {
-        if (!res.writableEnded && !guard.signal.aborted) {
+        if (sseWriteFailed || res.writableEnded || res.destroyed || guard.signal.aborted) {
+          return;
+        }
+        try {
           res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+        } catch {
+          sseWriteFailed = true;
         }
       },
-      isClosed: () => res.writableEnded || guard.signal.aborted,
+      isClosed: () =>
+        sseWriteFailed || res.writableEnded || res.destroyed || guard.signal.aborted,
     };
 
     const payload: ChatRequestPayload = {
@@ -514,17 +521,25 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
         await deps.runNormalMode(payload, writer, undefined, guard.signal);
       }
     } catch (err) {
-      if (!guard.clientAborted() && !res.writableEnded) {
+      if (!sseWriteFailed && !guard.clientAborted() && !res.writableEnded && !res.destroyed) {
         const message = guard.timedOut()
           ? 'The AI response timed out. Click Retry for a fresh attempt.'
           : sanitizeFriendlyError(err);
-        res.write(`event: error\ndata: ${JSON.stringify({ message, retryable: true })}\n\n`);
+        try {
+          res.write(`event: error\ndata: ${JSON.stringify({ message, retryable: true })}\n\n`);
+        } catch {
+          sseWriteFailed = true;
+        }
       }
     } finally {
       guard.cleanup();
       stopKeepalive();
-      if (!res.writableEnded) {
-        res.end();
+      if (!res.writableEnded && !res.destroyed) {
+        try {
+          res.end();
+        } catch {
+          // Ignore broken pipe / reset socket during SSE teardown
+        }
       }
     }
   }));
@@ -710,8 +725,24 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
       typeof req.body?.verdictExcerpt === 'string'
         ? req.body.verdictExcerpt.trim().slice(0, 1500)
         : undefined;
+    const force = req.body?.force === true;
+    const visibleMemoryCount = existingMemories.filter(
+      (m: string) => !m.startsWith('[EVOLVE_V1]'),
+    ).length;
+    const needsConsolidation = visibleMemoryCount > 30;
 
-    if (recentTurns.length === 0 && !verdictExcerpt && existingMemories.length <= 30) {
+    // Prevent unnecessary automatic memory-evolution LLM calls after Strong Debate turns
+    // unless memory consolidation is needed (>30 visible memories) or explicitly forced.
+    if (mode === 'debate' && !needsConsolidation && !force) {
+      res.json({
+        newMemories: [],
+        didConsolidate: false,
+        modelUsed: 'skipped',
+      });
+      return;
+    }
+
+    if (recentTurns.length === 0 && !verdictExcerpt && !needsConsolidation) {
       res.json({
         newMemories: [],
         didConsolidate: false,
@@ -727,6 +758,7 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
         existingMemories,
         mode,
         verdictExcerpt,
+        force,
         signal: guard.signal,
       });
       if (!guard.clientAborted() && !res.headersSent) {
