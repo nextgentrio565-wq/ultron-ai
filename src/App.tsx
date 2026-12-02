@@ -2461,6 +2461,12 @@ export default function App() {
               setSpeakingTurnId(null);
             }
           },
+          onError: (err) => {
+            setSpeakingMemberId(null);
+            setSpeakingMessageId((curr) => (curr === assistantId ? null : curr));
+            setSpeakingTurnId(null);
+            setErrorBanner(err instanceof Error ? err.message : String(err));
+          },
         });
       };
 
@@ -2878,11 +2884,17 @@ export default function App() {
         } else {
           revealPacer.cancel();
           if (generationIdRef.current === myGenerationId) {
+            if (shouldStreamAutoVoice) {
+              stopAllSpeech();
+            }
             setStreamingMsg(null);
           }
         }
       } catch (err) {
         revealPacer.cancel();
+        if (generationIdRef.current === myGenerationId && shouldStreamAutoVoice) {
+          stopAllSpeech();
+        }
         if ((err as Error).name !== 'AbortError' && !isStaleGeneration()) {
           setRetryCard({
             prompt: trimmed,
