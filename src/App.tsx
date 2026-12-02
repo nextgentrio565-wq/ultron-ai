@@ -18,15 +18,12 @@ import {
   GitBranch,
   Image as ImageIcon,
   Layers,
-  Link2,
   Loader2,
-  PanelLeftOpen,
   Pause,
   Pencil,
   Play,
   RefreshCw,
   Search,
-  Settings,
   Sparkles,
   ThumbsDown,
   Volume2,
@@ -173,7 +170,7 @@ import { GroundedCitationsBar } from './components/GroundedCitationsBar';
 import { StudyPackModal } from './components/StudyPackModal';
 import { ActiveTextSelection, SelectionToolbar } from './components/SelectionToolbar';
 import { ShareGuardModal } from './components/ShareGuardModal';
-import { ExportThreadMenu } from './components/ExportThreadMenu';
+import { FloatingNavbar } from './components/FloatingNavbar';
 import {
   FrontQuickActionPayload,
   InteractiveFrontPage,
@@ -4702,301 +4699,39 @@ export default function App() {
               animate={{
                 background:
                   outputType === 'image'
-                    ? 'radial-gradient(ellipse 68% 42% at 50% 0%, rgba(16, 185, 129, 0.14), transparent 72%)'
+                    ? 'radial-gradient(ellipse 62% 38% at 50% 0%, rgba(16, 185, 129, 0.1), transparent 72%)'
                     : outputType === 'video'
-                      ? 'radial-gradient(ellipse 68% 42% at 50% 0%, rgba(245, 158, 11, 0.14), transparent 72%)'
+                      ? 'radial-gradient(ellipse 62% 38% at 50% 0%, rgba(245, 158, 11, 0.1), transparent 72%)'
                       : mode === 'debate'
-                        ? 'radial-gradient(ellipse 68% 42% at 50% 0%, rgba(168, 85, 247, 0.16), transparent 72%)'
+                        ? 'radial-gradient(ellipse 62% 38% at 50% 0%, rgba(168, 85, 247, 0.11), transparent 72%)'
                         : mode === 'fast'
-                          ? 'radial-gradient(ellipse 68% 42% at 50% 0%, rgba(6, 182, 212, 0.14), transparent 72%)'
-                          : 'radial-gradient(ellipse 68% 42% at 50% 0%, rgba(0, 0, 0, 0), transparent 72%)',
+                          ? 'radial-gradient(ellipse 62% 38% at 50% 0%, rgba(6, 182, 212, 0.1), transparent 72%)'
+                          : 'radial-gradient(ellipse 62% 38% at 50% 0%, rgba(0, 0, 0, 0), transparent 72%)',
               }}
               transition={{ duration: 0.45, ease: 'easeOut' }}
             />
-            {/* Floating Architectural HUD Top Navigation Bar */}
-            <motion.header
-              initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: -8 }}
-              animate={{ opacity: 1, y: 0 }}
-              transition={
-                prefersReducedMotion
-                  ? { duration: 0.14 }
-                  : { duration: 0.28, delay: 0.06, ease: EASE_OUT_EXPO }
-              }
-              className={`relative ${isKeyboardOpen ? 'h-12' : 'h-16'} px-3.5 sm:px-6 lg:px-8 flex items-center justify-between gap-3 sm:gap-4 shrink-0 z-20 transition-[height,border-color,background-color] duration-200 ${
-                showWelcome ? 'border-b border-transparent bg-transparent' : 'border-b ultron-glass'
-              }`}
-              style={{
-                borderColor: showWelcome ? 'transparent' : 'var(--border-subtle)',
-                willChange: 'transform, opacity',
-              }}
-            >
-              <div className="flex items-center gap-2.5 min-w-0">
-                {!sidebarOpen && (
-                  <motion.button
-                    type="button"
-                    onClick={() => setSidebarOpen(true)}
-                    whileHover={prefersReducedMotion ? undefined : { scale: 1.03, y: -0.5 }}
-                    whileTap={prefersReducedMotion ? undefined : { scale: 0.96 }}
-                    transition={TACTILE_TRANSITION}
-                    aria-label="Open sidebar"
-                    title="Workspace & history"
-                    className="h-9 px-3 rounded-full border inline-flex items-center gap-2 text-xs font-medium shrink-0 cursor-pointer touch-manipulation ultron-pill-glass transition-colors hover:border-[var(--border-strong)]"
-                    style={{
-                      borderColor: 'var(--border-strong)',
-                      color: 'var(--text-primary)',
-                    }}
-                  >
-                    <PanelLeftOpen
-                      className="w-4 h-4 shrink-0"
-                      style={{ color: 'var(--accent-primary)' }}
-                    />
-                    <span className="hidden sm:inline">Workspace</span>
-                    {threads.length > 0 && (
-                      <span
-                        className="font-mono text-[10px] px-1.5 py-0.2 rounded-full"
-                        style={{
-                          backgroundColor: 'var(--accent-soft)',
-                          color: 'var(--accent-primary)',
-                        }}
-                      >
-                        {threads.length}
-                      </span>
-                    )}
-                  </motion.button>
-                )}
 
-                {showWelcome && (
-                  <div
-                    className="hidden md:inline-flex items-center gap-2 h-8 px-3 rounded-full border text-[11px] font-mono tracking-wider uppercase ultron-pill-glass"
-                    style={{
-                      borderColor: 'var(--border-subtle)',
-                      color: 'var(--text-secondary)',
-                    }}
-                  >
-                    <span
-                      className="w-2 h-2 rounded-full shrink-0"
-                      style={{
-                        backgroundColor:
-                          outputType === 'image'
-                            ? '#10B981'
-                            : outputType === 'video'
-                              ? '#F59E0B'
-                              : mode === 'debate'
-                                ? '#A855F7'
-                                : mode === 'fast'
-                                  ? '#06B6D4'
-                                  : 'var(--accent-primary)',
-                        boxShadow: `0 0 8px ${
-                          outputType === 'image'
-                            ? '#10B981'
-                            : outputType === 'video'
-                              ? '#F59E0B'
-                              : mode === 'debate'
-                                ? '#A855F7'
-                                : mode === 'fast'
-                                  ? '#06B6D4'
-                                  : 'var(--accent-primary)'
-                        }`,
-                      }}
-                    />
-                    <span>
-                      {outputType === 'image'
-                        ? 'IMAGE STUDIO'
-                        : outputType === 'video'
-                          ? 'VIDEO STUDIO'
-                          : mode === 'debate'
-                            ? '4-AI DEBATE COUNCIL'
-                            : mode === 'fast'
-                              ? 'FAST ENGINE'
-                              : 'ULTRON CORE'}
-                    </span>
-                  </div>
-                )}
-
-                {!sidebarOpen && !showWelcome && (
-                  <motion.div
-                    layoutId="ultron-core-emblem"
-                    transition={{ type: 'spring', stiffness: 360, damping: 32 }}
-                    className="shrink-0"
-                  >
-                    <UltronEmblem size="sm" glowColor={settings.coreGlowColor} />
-                  </motion.div>
-                )}
-                {!showWelcome && (
-                  <AnimatePresence mode="wait" initial={false}>
-                    <motion.span
-                      key={activeThread ? activeThread.id : 'ultron-home'}
-                      initial={{ opacity: 0, y: 4 }}
-                      animate={{ opacity: 1, y: 0 }}
-                      exit={{ opacity: 0, y: -4 }}
-                      transition={{ duration: 0.16, ease: EASE_OUT_EXPO }}
-                      className="text-sm font-medium truncate"
-                      style={{ color: 'var(--text-primary)' }}
-                    >
-                      {activeThread ? activeThread.title : 'Ultron AI'}
-                    </motion.span>
-                  </AnimatePresence>
-                )}
-              </div>
-
-              <div className="flex items-center gap-2 shrink-0">
-                {/* 5-Theme Quick Orbit Bar in Top HUD on Front Page */}
-                {showWelcome && (
-                  <div
-                    role="radiogroup"
-                    aria-label="Quick Theme Switcher"
-                    className="hidden sm:inline-flex items-center gap-1 px-2 py-1 h-9 rounded-full border ultron-pill-glass"
-                    style={{
-                      borderColor: 'var(--border-subtle)',
-                    }}
-                  >
-                    {THEMES.map((theme) => {
-                      const selected = theme.id === settings.theme;
-                      return (
-                        <motion.button
-                          key={theme.id}
-                          type="button"
-                          role="radio"
-                          aria-checked={selected}
-                          aria-label={theme.name}
-                          title={`Theme: ${theme.name}`}
-                          onClick={(e) => {
-                            const rect = e.currentTarget.getBoundingClientRect();
-                            handleSelectFrontTheme(theme.id, {
-                              x: rect.left + rect.width / 2,
-                              y: rect.top + rect.height / 2,
-                            });
-                          }}
-                          whileHover={prefersReducedMotion ? undefined : { scale: 1.15 }}
-                          whileTap={prefersReducedMotion ? undefined : { scale: 0.92 }}
-                          className="relative w-6 h-6 rounded-full flex items-center justify-center cursor-pointer touch-manipulation"
-                        >
-                          {selected && (
-                            <motion.span
-                              layoutId="hudActiveThemeRing"
-                              className="absolute inset-0 rounded-full border-[1.5px]"
-                              style={{
-                                borderColor: theme.defaultGlow,
-                                boxShadow: `0 0 10px -1px ${theme.defaultGlow}`,
-                              }}
-                            />
-                          )}
-                          <span
-                            className="w-3.5 h-3.5 rounded-full border border-white/25"
-                            style={{
-                              background: `radial-gradient(circle at 30% 30%, ${theme.swatches[2]}, ${theme.swatches[1]} 58%, ${theme.swatches[0]})`,
-                            }}
-                          />
-                        </motion.button>
-                      );
-                    })}
-                  </div>
-                )}
-
-                {!showWelcome && (
-                  <button
-                    type="button"
-                    onClick={() => handleOpenStudyPack()}
-                    title="Generate structured Study Pack & PDF"
-                    className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border text-xs font-medium transition-colors whitespace-nowrap ultron-press ultron-pill-glass cursor-pointer"
-                    style={{
-                      borderColor: 'var(--border-subtle)',
-                      color: 'var(--text-secondary)',
-                    }}
-                  >
-                    <BookOpen className="w-3.5 h-3.5" style={{ color: 'var(--accent-primary)' }} />
-                    <span>Study Pack</span>
-                  </button>
-                )}
-
-                {activeThreadId && activeMessages.length > 0 && (
-                  <>
-                    <ExportThreadMenu
-                      thread={activeThread}
-                      messages={activeMessages}
-                      onOpenDrive={() => setOpenDrawer('drive')}
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setShareGuardOpen(true)}
-                      title="Share conversation with Privacy Guard & Expiry"
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border text-xs font-medium transition-colors whitespace-nowrap ultron-press ultron-pill-glass cursor-pointer"
-                      style={{
-                        borderColor: 'var(--border-subtle)',
-                        color: 'var(--text-secondary)',
-                      }}
-                    >
-                      {headerShareCopied ? (
-                        <>
-                          <Check className="w-3.5 h-3.5 text-emerald-400" />
-                          <span>Link Copied</span>
-                        </>
-                      ) : (
-                        <>
-                          <Link2 className="w-3.5 h-3.5" />
-                          <span>Share</span>
-                        </>
-                      )}
-                    </button>
-                  </>
-                )}
-
-                <motion.button
-                  type="button"
-                  onClick={() => handleOpenSettingsTab('themes')}
-                  whileHover={prefersReducedMotion ? undefined : { scale: 1.03, y: -0.5 }}
-                  whileTap={prefersReducedMotion ? undefined : { scale: 0.95 }}
-                  transition={TACTILE_TRANSITION}
-                  title="Settings, Themes & Personal Intelligence (⌘,)"
-                  aria-label="Open settings"
-                  className="h-9 px-3 rounded-full border inline-flex items-center justify-center gap-1.5 text-xs font-medium transition-colors cursor-pointer touch-manipulation ultron-pill-glass hover:border-[var(--border-strong)]"
-                  style={{
-                    borderColor: 'var(--border-subtle)',
-                    color: 'var(--text-secondary)',
-                  }}
-                >
-                  <Settings className="w-3.5 h-3.5" style={{ color: 'var(--accent-primary)' }} />
-                  <span className="hidden md:inline">Settings</span>
-                </motion.button>
-
-                {!user && authReady && (
-                  <motion.button
-                    type="button"
-                    onClick={() => void handleGoogleSignIn()}
-                    whileHover={prefersReducedMotion ? undefined : { scale: 1.02, y: -0.5 }}
-                    whileTap={prefersReducedMotion ? undefined : { scale: 0.96 }}
-                    transition={TACTILE_TRANSITION}
-                    title="Sign in with Google to sync threads & memories"
-                    className="h-9 px-3.5 rounded-full border text-xs font-semibold inline-flex items-center gap-2 transition-colors whitespace-nowrap cursor-pointer touch-manipulation ultron-pill-glass hover:border-[var(--accent-border)]"
-                    style={{
-                      borderColor: 'var(--accent-border)',
-                      color: 'var(--text-primary)',
-                      boxShadow: '0 8px 22px -10px var(--core-glow)',
-                    }}
-                  >
-                    <svg className="w-3.5 h-3.5 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
-                      <path
-                        fill="#4285F4"
-                        d="M23.49 12.27c0-.79-.07-1.54-.19-2.27H12v4.51h6.47c-.29 1.51-1.14 2.79-2.4 3.65v3.01h3.88c2.27-2.09 3.54-5.17 3.54-8.9z"
-                      />
-                      <path
-                        fill="#34A853"
-                        d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.01c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.11C3.26 21.3 7.31 24 12 24z"
-                      />
-                      <path
-                        fill="#FBBC05"
-                        d="M5.28 14.28c-.24-.72-.38-1.49-.38-2.28s.14-1.56.38-2.28V6.61H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.39l3.99-3.11z"
-                      />
-                      <path
-                        fill="#EA4335"
-                        d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.61l3.99 3.11c.95-2.85 3.6-4.97 6.72-4.97z"
-                      />
-                    </svg>
-                    <span>Sign in</span>
-                  </motion.button>
-                )}
-              </div>
-            </motion.header>
+            {/* Floating Intelligence-OS Navigation Bar */}
+            <FloatingNavbar
+              showWelcome={showWelcome}
+              sidebarOpen={sidebarOpen}
+              isKeyboardOpen={isKeyboardOpen}
+              threadCount={threads.length}
+              activeThread={activeThread}
+              activeMessages={activeMessages}
+              activeThemeId={settings.theme}
+              coreGlowColor={settings.coreGlowColor}
+              user={user}
+              authReady={authReady}
+              headerShareCopied={headerShareCopied}
+              onOpenSidebar={() => setSidebarOpen(true)}
+              onOpenDrawer={(drawer) => setOpenDrawer(drawer)}
+              onOpenStudyPack={() => handleOpenStudyPack()}
+              onOpenSettings={(tab) => handleOpenSettingsTab(tab || 'themes')}
+              onSelectTheme={handleSelectFrontTheme}
+              onOpenShareGuard={() => setShareGuardOpen(true)}
+              onGoogleSignIn={() => void handleGoogleSignIn()}
+            />
 
         {/* Scrollable Chat Stream / Visual-First Interactive Front Page */}
         <div

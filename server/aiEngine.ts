@@ -5,7 +5,6 @@ import {
   type ContextBudgetReport,
   escapeUntrustedBoundary,
   estimateTokens,
-  extractSafeCitationsFromChunks,
   type GroundedCitation,
   selectRelevantMemoriesWithBudget,
   selectSkillExcerptsWithBudget,
@@ -552,243 +551,6 @@ export function buildAdaptiveSystemInstruction(
   };
 }
 
-function buildOpenAIMessages(
-  systemPrompt: string,
-  history: HistoryItem[],
-  currentPrompt: string,
-): { role: 'system' | 'user' | 'assistant'; content: string }[] {
-  const msgs: { role: 'system' | 'user' | 'assistant'; content: string }[] = [
-    { role: 'system', content: systemPrompt },
-  ];
-  for (const h of history.slice(-10)) {
-    msgs.push({
-      role: h.sender === 'user' ? 'user' : 'assistant',
-      content: h.content.slice(0, 4000),
-    });
-  }
-  msgs.push({ role: 'user', content: currentPrompt });
-  return msgs;
-}
-
-interface StreamResult {
-  text: string;
-  citations: GroundedCitation[];
-}
-
-function mergeUniqueCitations(...lists: GroundedCitation[][]): GroundedCitation[] {
-  const seen = new Set<string>();
-  const merged: GroundedCitation[] = [];
-  for (const list of lists) {
-    for (const item of list) {
-      if (!item?.uri || seen.has(item.uri)) continue;
-      seen.add(item.uri);
-      merged.push(item);
-      if (merged.length >= 8) return merged;
-    }
-  }
-  return merged;
-}
-
-async function streamOpenAICompatibleText(params: {
-  url: string;
-  apiKey: string;
-  providerName: string;
-  extraHeaders?: Record<string, string>;
-  model: string;
-  messages: { role: 'system' | 'user' | 'assistant'; content: string }[];
-  signal: AbortSignal;
-  onDelta?: (piece: string, fullSoFar: string) => void;
-}): Promise<StreamResult> {
-  const res = await fetch(params.url, {
-    method: 'POST',
-    signal: params.signal,
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${params.apiKey}`,
-      ...(params.extraHeaders || {}),
-    },
-    body: JSON.stringify({
-      model: params.model,
-      messages: params.messages,
-      stream: true,
-    }),
-  });
-
-  if (!res.ok) {
-    throw new Error(`${params.providerName} HTTP ${res.status}`);
-  }
-
-  const contentType = (res.headers.get('content-type') || '').toLowerCase();
-  if (!res.body || !contentType.includes('text/event-stream')) {
-    const data = (await res.json()) as {
-      choices?: { message?: { content?: string } }[];
-    };
-    const text = data.choices?.[0]?.message?.content?.trim();
-    if (!text) throw new Error(`Empty response from ${params.providerName}`);
-    params.onDelta?.(text, text);
-    return { text, citations: [] };
-  }
-
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = '';
-  let fullText = '';
-
-  try {
-    while (true) {
-      if (params.signal.aborted) {
-        throw new Error(`${params.providerName} timed out`);
-      }
-      const { done, value } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split('\n');
-      buffer = lines.pop() || '';
-
-      for (const rawLine of lines) {
-        const line = rawLine.trim();
-        if (!line.startsWith('data:')) continue;
-        const payloadStr = line.slice(5).trim();
-        if (!payloadStr || payloadStr === '[DONE]') continue;
-        try {
-          const parsed = JSON.parse(payloadStr) as {
-            choices?: { delta?: { content?: string } }[];
-          };
-          const piece = parsed.choices?.[0]?.delta?.content;
-          if (typeof piece === 'string' && piece.length > 0) {
-            fullText += piece;
-            params.onDelta?.(piece, fullText);
-          }
-        } catch {
-          // Ignore partial or non-JSON SSE keepalive comments
-        }
-      }
-    }
-  } finally {
-    reader.releaseLock();
-  }
-
-  const trimmed = fullText.trim();
-  if (!trimmed) throw new Error(`Empty streamed response from ${params.providerName}`);
-  return { text: trimmed, citations: [] };
-}
-
-async function streamGroqText(
-  model: string,
-  messages: { role: 'system' | 'user' | 'assistant'; content: string }[],
-  signal: AbortSignal,
-  onDelta?: (piece: string, fullSoFar: string) => void,
-): Promise<StreamResult> {
-  const apiKey = process.env.GROQ_API_KEY?.trim();
-  if (!apiKey) {
-    throw new Error('GROQ_API_KEY not configured');
-  }
-  return streamOpenAICompatibleText({
-    url: 'https://api.groq.com/openai/v1/chat/completions',
-    apiKey,
-    providerName: 'Groq',
-    model,
-    messages,
-    signal,
-    onDelta,
-  });
-}
-
-async function streamOpenRouterText(
-  model: string,
-  messages: { role: 'system' | 'user' | 'assistant'; content: string }[],
-  signal: AbortSignal,
-  onDelta?: (piece: string, fullSoFar: string) => void,
-): Promise<StreamResult> {
-  const apiKey = process.env.OPENROUTER_API_KEY?.trim();
-  if (!apiKey) {
-    throw new Error('OPENROUTER_API_KEY not configured');
-  }
-  return streamOpenAICompatibleText({
-    url: 'https://openrouter.ai/api/v1/chat/completions',
-    apiKey,
-    providerName: 'OpenRouter',
-    extraHeaders: {
-      'HTTP-Referer': process.env.APP_URL || 'https://ultron-ai.app',
-      'X-Title': 'Ultron AI',
-    },
-    model,
-    messages,
-    signal,
-    onDelta,
-  });
-}
-
-async function streamGeminiText(params: {
-  model: string;
-  systemInstruction: string;
-  history: HistoryItem[];
-  userPrompt: string;
-  lowLatency?: boolean;
-  useGoogleSearch?: boolean;
-  signal: AbortSignal;
-  onDelta?: (piece: string, fullSoFar: string) => void;
-  onCitations?: (citations: GroundedCitation[]) => void;
-}): Promise<StreamResult> {
-  const ai = getGeminiClient();
-  const contents = [
-    ...params.history.slice(-10).map((h) => ({
-      role: h.sender === 'user' ? 'user' : 'model',
-      parts: [{ text: h.content.slice(0, 4000) }],
-    })),
-    {
-      role: 'user',
-      parts: [{ text: params.userPrompt }],
-    },
-  ];
-
-  const config: Record<string, unknown> = {
-    systemInstruction: params.systemInstruction,
-  };
-  if (params.model.startsWith('gemini-4-') && params.lowLatency && !params.useGoogleSearch) {
-    config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
-  }
-  if (params.useGoogleSearch) {
-    config.tools = [{ googleSearch: {} }];
-  }
-
-  const stream = await ai.models.generateContentStream({
-    model: params.model,
-    contents,
-    config,
-  });
-
-  let fullText = '';
-  let citations: GroundedCitation[] = [];
-
-  for await (const chunk of stream) {
-    if (params.signal.aborted) {
-      throw new Error(`${params.model} timed out`);
-    }
-    const piece = chunk.text;
-    if (typeof piece === 'string' && piece.length > 0) {
-      fullText += piece;
-      params.onDelta?.(piece, fullText);
-    }
-
-    const rawChunks = chunk.candidates?.[0]?.groundingMetadata?.groundingChunks;
-    if (Array.isArray(rawChunks) && rawChunks.length > 0) {
-      const nextCitations = mergeUniqueCitations(
-        citations,
-        extractSafeCitationsFromChunks(rawChunks),
-      );
-      if (nextCitations.length > citations.length) {
-        citations = nextCitations;
-        params.onCitations?.(citations);
-      }
-    }
-  }
-
-  const trimmed = fullText.trim();
-  if (!trimmed) throw new Error(`Empty response from ${params.model}`);
-  return { text: trimmed, citations };
-}
-
 const defaultModelRouter = new ModelRouter({ registry: defaultModelRegistry });
 const defaultOrchestrator = new IntelligenceOrchestrator({
   router: defaultModelRouter,
@@ -984,8 +746,9 @@ export async function generateStudyPack(params: {
   level: string;
   sourceContext?: string;
   signal?: AbortSignal;
+  router?: ModelRouter;
 }): Promise<StudyPackResult> {
-  const ai = getGeminiClient();
+  const router = params.router ?? defaultModelRouter;
   const safeTopic = params.topic.trim().slice(0, 500);
   const safeLevel = params.level.trim().slice(0, 80) || 'University';
   const contextSnippet = params.sourceContext?.trim().slice(0, 4000);
@@ -1004,7 +767,7 @@ export async function generateStudyPack(params: {
     .filter(Boolean)
     .join('\n\n');
 
-  const responseSchema = {
+  const responseSchema: Record<string, unknown> = {
     type: Type.OBJECT,
     properties: {
       summary: { type: Type.STRING },
@@ -1039,24 +802,15 @@ export async function generateStudyPack(params: {
     required: ['summary', 'keyPoints', 'formulas', 'revisionNotesMarkdown', 'mcqs'],
   };
 
-  const runModel = async (model: string, lowThinking = false): Promise<Omit<StudyPackResult, 'topic' | 'level' | 'modelUsed' | 'fallbackUsed'>> => {
-    const config: Record<string, unknown> = {
-      responseMimeType: 'application/json',
-      responseSchema,
-      systemInstruction:
-        'You are an expert academic tutor and exam strategist. Output strictly valid JSON matching the requested schema. Make every formula, revision note, and MCQ accurate and exam-relevant.',
-    };
-    if (lowThinking) {
-      config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
-    }
-    const res = await ai.models.generateContent({
-      model,
-      contents: studyPrompt,
-      config,
-    });
-    const raw = (res.text ?? '').trim();
-    if (!raw) throw new Error(`Empty Study Pack response from ${model}`);
-    const parsed = JSON.parse(raw) as Partial<StudyPackResult>;
+  const baseSystem =
+    'You are an expert academic tutor and exam strategist. Output strictly valid JSON matching the requested schema. Make every formula, revision note, and MCQ accurate and exam-relevant.';
+
+  const parseStudyPackJson = (
+    raw: string,
+  ): Omit<StudyPackResult, 'topic' | 'level' | 'modelUsed' | 'fallbackUsed'> => {
+    const stripped = raw.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+    if (!stripped) throw new Error('Empty Study Pack response');
+    const parsed = JSON.parse(stripped) as Partial<StudyPackResult>;
     if (!parsed.revisionNotesMarkdown || !Array.isArray(parsed.mcqs) || parsed.mcqs.length === 0) {
       throw new Error('Incomplete Study Pack JSON payload');
     }
@@ -1072,7 +826,9 @@ export async function generateStudyPack(params: {
         : [],
       revisionNotesMarkdown: String(parsed.revisionNotesMarkdown),
       mcqs: parsed.mcqs.slice(0, 8).map((q) => {
-        const opts = Array.isArray(q?.options) ? q.options.map(String).slice(0, 4) : ['Option A', 'Option B', 'Option C', 'Option D'];
+        const opts = Array.isArray(q?.options)
+          ? q.options.map(String).slice(0, 4)
+          : ['Option A', 'Option B', 'Option C', 'Option D'];
         const rawIdx = typeof q?.correctIndex === 'number' ? Math.trunc(q.correctIndex) : 0;
         const clampedIdx = Math.max(0, Math.min(Math.max(0, opts.length - 1), rawIdx));
         return {
@@ -1085,39 +841,28 @@ export async function generateStudyPack(params: {
     };
   };
 
-  const startedAt = Date.now();
-  const { result, label, isFallback } = await callWithRetryAndFallback(
-    [
-      {
-        label: 'gemini-4-hydrogen',
-        isFallback: false,
-        execute: () => runModel('gemini-4-hydrogen', true),
-      },
-      {
-        label: 'gemini-3.1-flash-lite (Fallback)',
-        isFallback: true,
-        execute: () => runModel('gemini-3.1-flash-lite', false),
-      },
-    ],
-    28_000,
-    params.signal,
+  const exec = await router.executeAuxiliaryText(
+    'study_pack_generation',
+    {
+      systemInstruction: baseSystem,
+      nonGeminiSystemInstruction: `${baseSystem}\nReturn ONLY valid JSON with shape: {"summary":"...","keyPoints":["..."],"formulas":[{"label":"...","expression":"...","note":"..."}],"revisionNotesMarkdown":"...","mcqs":[{"question":"...","options":["A","B","C","D"],"correctIndex":0,"explanation":"..."}]}`,
+      prompt: studyPrompt,
+    },
+    {
+      parentSignal: params.signal,
+      timeoutMs: 28_000,
+      responseMimeType: 'application/json',
+      responseSchema,
+      parseOutput: (rawText) => parseStudyPackJson(rawText),
+    },
   );
-
-  recordDedicatedOperationOutcome({
-    provider: 'gemini',
-    modelId: label,
-    task: 'study_pack_generation',
-    capability: 'structured_output',
-    durationMs: Date.now() - startedAt,
-    fallbackUsed: isFallback,
-  });
 
   return {
     topic: safeTopic,
     level: safeLevel,
-    ...result,
-    modelUsed: label,
-    fallbackUsed: isFallback,
+    ...exec.data,
+    modelUsed: exec.label,
+    fallbackUsed: exec.isFallback,
   };
 }
 
@@ -1259,8 +1004,10 @@ export async function enhanceMediaPrompt(params: {
   aspectRatio: string;
   stylePreset?: ImageStylePreset;
   motionPreset?: VideoMotionPreset;
+  signal?: AbortSignal;
+  router?: ModelRouter;
 }): Promise<{ enhancedPrompt: string; modelUsed: string }> {
-  const ai = getGeminiClient();
+  const router = params.router ?? defaultModelRouter;
   const basePrompt = params.prompt.trim();
 
   const styleDirective =
@@ -1292,43 +1039,24 @@ export async function enhanceMediaPrompt(params: {
   ].join('\n');
 
   try {
-    const { result, label } = await callWithRetryAndFallback<string>(
-      [
-        {
-          label: 'gemini-4-hydrogen',
-          isFallback: false,
-          execute: async () => {
-            const res = await ai.models.generateContent({
-              model: 'gemini-4-hydrogen',
-              contents: enhancerInput,
-              config: {
-                systemInstruction,
-                thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-              },
-            });
-            const text = (res.text ?? '').replace(/^["']|["']$/g, '').trim();
-            if (!text) throw new Error('Empty enhanced prompt');
-            return text.slice(0, 640);
-          },
+    const exec = await router.executeAuxiliaryText(
+      'media_prompt_enhancement',
+      {
+        systemInstruction,
+        prompt: enhancerInput,
+      },
+      {
+        parentSignal: params.signal,
+        timeoutMs: 12_000,
+        lowLatency: true,
+        parseOutput: (rawText) => {
+          const text = rawText.replace(/^["']|["']$/g, '').trim();
+          if (!text) throw new Error('Empty enhanced prompt');
+          return text.slice(0, 640);
         },
-        {
-          label: 'gemini-3.1-flash-lite',
-          isFallback: true,
-          execute: async () => {
-            const res = await ai.models.generateContent({
-              model: 'gemini-3.1-flash-lite',
-              contents: enhancerInput,
-              config: { systemInstruction },
-            });
-            const text = (res.text ?? '').replace(/^["']|["']$/g, '').trim();
-            if (!text) throw new Error('Empty enhanced prompt');
-            return text.slice(0, 640);
-          },
-        },
-      ],
-      12_000,
+      },
     );
-    return { enhancedPrompt: result, modelUsed: label };
+    return { enhancedPrompt: exec.data, modelUsed: exec.label };
   } catch {
     // Clean deterministic enrichment if enhancer model is transiently unavailable
     const fallbackPrompt = `${basePrompt}. ${styleDirective} Framed cleanly in ${params.aspectRatio}.`.slice(
@@ -1345,6 +1073,7 @@ export interface GenerateStudioImageOptions {
   stylePreset?: ImageStylePreset;
   autoEnhance?: boolean;
   signal?: AbortSignal;
+  router?: ModelRouter;
   onProgress?: (ev: MediaProgressEvent) => void;
 }
 
@@ -1365,7 +1094,6 @@ export async function generateStudioImage(
   thinkingLabel: string;
   thinkingSteps: ThinkingTraceStep[];
 }> {
-  const ai = getGeminiClient();
   const aspectRatio: ImageAspectRatio = options?.aspectRatio || '16:9';
   const stylePreset: ImageStylePreset = options?.preferSvgDiagram
     ? 'diagram'
@@ -1377,6 +1105,7 @@ export async function generateStudioImage(
 
   // Diagram / SVG mode (explicit technical diagrams & architecture schematics)
   if (stylePreset === 'diagram') {
+    const router = options?.router ?? defaultModelRouter;
     options?.onProgress?.({
       stepIndex: 1,
       totalSteps: 3,
@@ -1404,52 +1133,18 @@ export async function generateStudioImage(
       stage: 'Rendering vector schematic…',
     });
 
-    const svgStartedAt = Date.now();
-    const { result: rawSvg, label: svgLabel, isFallback: svgFallback } = await callWithRetryAndFallback<string>(
-      [
-        {
-          label: 'gemini-4-hydrogen',
-          isFallback: false,
-          execute: async (signal) =>
-            (
-              await streamGeminiText({
-                model: 'gemini-4-hydrogen',
-                systemInstruction: svgSystem,
-                history: [],
-                userPrompt: `Design a structured ${vb} technical SVG diagram illustrating: ${prompt}`,
-                lowLatency: false,
-                signal,
-              })
-            ).text,
-        },
-        {
-          label: 'gemini-3.1-flash-lite',
-          isFallback: true,
-          execute: async (signal) =>
-            (
-              await streamGeminiText({
-                model: 'gemini-3.1-flash-lite',
-                systemInstruction: svgSystem,
-                history: [],
-                userPrompt: `Design a structured ${vb} technical SVG diagram illustrating: ${prompt}`,
-                lowLatency: false,
-                signal,
-              })
-            ).text,
-        },
-      ],
-      28_000,
-      options?.signal,
+    const exec = await router.executeAuxiliaryText(
+      'svg_diagram_generation',
+      {
+        systemInstruction: svgSystem,
+        prompt: `Design a structured ${vb} technical SVG diagram illustrating: ${prompt}`,
+      },
+      {
+        parentSignal: options?.signal,
+        timeoutMs: 28_000,
+        lowLatency: false,
+      },
     );
-
-    recordDedicatedOperationOutcome({
-      provider: 'gemini',
-      modelId: svgLabel,
-      task: 'svg_diagram_generation',
-      capability: 'output_svg',
-      durationMs: Date.now() - svgStartedAt,
-      fallbackUsed: svgFallback,
-    });
 
     options?.onProgress?.({
       stepIndex: 3,
@@ -1457,7 +1152,7 @@ export async function generateStudioImage(
       stage: 'Finalizing vector diagram…',
     });
 
-    const safeSvg = sanitizeSvgMarkup(rawSvg);
+    const safeSvg = sanitizeSvgMarkup(exec.data);
     return {
       mediaType: 'svg',
       mediaBadge: `Diagram Studio · ${aspectRatio} · SVG`,
@@ -1465,21 +1160,23 @@ export async function generateStudioImage(
       payloadBytes: Buffer.byteLength(safeSvg, 'utf8'),
       aspectRatio,
       stylePreset,
-      modelUsed: svgLabel,
-      fallbackUsed: svgFallback,
+      modelUsed: exec.label,
+      fallbackUsed: exec.isFallback,
       caption: `Generated a crisp vector diagram for **${prompt}** (${aspectRatio}) — ready to inspect or download as SVG.`,
       thinkingLabel: '⚡ Diagram Studio',
       thinkingSteps: [
         {
           id: 'fast',
           role: 'Diagram Architect',
-          model: svgLabel,
+          model: exec.label,
           summary: `Synthesized a structured ${aspectRatio} technical SVG diagram.`,
-          fallbackUsed: svgFallback,
+          fallbackUsed: exec.isFallback,
         },
       ],
     };
   }
+
+  const ai = getGeminiClient();
 
   // Step 1: Optional Server-Side Photorealistic Prompt Enhancement
   let productionPrompt = `${prompt}. ${styleMeta.directive}`;
@@ -2283,7 +1980,9 @@ export async function polishUserPrompt(params: {
   prompt: string;
   mode?: PolishPromptMode;
   signal?: AbortSignal;
+  router?: ModelRouter;
 }): Promise<PolishPromptResult> {
+  const router = params.router ?? defaultModelRouter;
   const original = params.prompt.trim();
   const mode: PolishPromptMode =
     params.mode === 'autofix'
@@ -2347,104 +2046,59 @@ export async function polishUserPrompt(params: {
       return { polished: cleanedPolished, clarifyChips: chips };
     };
 
-    const callGeminiEmphasize = async (
-      model: string,
-      signal: AbortSignal,
-    ): Promise<{ polished: string; clarifyChips: EmphasizeClarifyChip[] }> => {
-      const ai = getGeminiClient();
-      const response = await ai.models.generateContent({
-        model,
-        contents: [{ role: 'user', parts: [{ text: emphasizeUserMsg }] }],
-        config: {
-          systemInstruction: emphasizeSystem,
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          responseMimeType: 'application/json',
-          responseSchema: {
+    const emphasizeSchema: Record<string, unknown> = {
+      type: Type.OBJECT,
+      properties: {
+        polished: {
+          type: Type.STRING,
+          description: 'Clarified debate-ready prompt preserving original intent.',
+        },
+        clarifyChips: {
+          type: Type.ARRAY,
+          items: {
             type: Type.OBJECT,
             properties: {
-              polished: {
+              label: {
                 type: Type.STRING,
-                description: 'Clarified debate-ready prompt preserving original intent.',
+                description: 'Short tappable chip label (max 32 chars).',
               },
-              clarifyChips: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    label: {
-                      type: Type.STRING,
-                      description: 'Short tappable chip label (max 32 chars).',
-                    },
-                    focus: {
-                      type: Type.STRING,
-                      description: 'Brief council steering angle appended if tapped (max 110 chars).',
-                    },
-                  },
-                  required: ['label', 'focus'],
-                },
+              focus: {
+                type: Type.STRING,
+                description: 'Brief council steering angle appended if tapped (max 110 chars).',
               },
             },
-            required: ['polished', 'clarifyChips'],
+            required: ['label', 'focus'],
           },
         },
-      });
-      if (signal.aborted) {
-        throw new Error('Request aborted by client');
-      }
-      const text = (response.text || '').trim();
-      if (!text) {
-        throw new Error(`Empty emphasize output from ${model}`);
-      }
-      return parseEmphasizeJson(text);
+      },
+      required: ['polished', 'clarifyChips'],
     };
 
-    const openAiMsgs: { role: 'system' | 'user'; content: string }[] = [
+    const exec = await router.executeAuxiliaryText(
+      'prompt_polish',
       {
-        role: 'system',
-        content: `${emphasizeSystem}\nOutput ONLY valid JSON: {"polished":"...","clarifyChips":[{"label":"...","focus":"..."}]}`,
+        systemInstruction: emphasizeSystem,
+        nonGeminiSystemInstruction: `${emphasizeSystem}\nOutput ONLY valid JSON: {"polished":"...","clarifyChips":[{"label":"...","focus":"..."}]}`,
+        prompt: emphasizeUserMsg,
       },
-      { role: 'user', content: emphasizeUserMsg },
-    ];
-
-    const { result, label } = await callWithRetryAndFallback(
-      [
-        {
-          label: 'gemini-3.1-flash-lite',
-          isFallback: false,
-          timeoutMs: 7_500,
-          fastFailOnRateLimit: true,
-          execute: (signal) => callGeminiEmphasize('gemini-3.1-flash-lite', signal),
-        },
-        {
-          label: 'gemini-4-hydrogen',
-          isFallback: true,
-          timeoutMs: 8_500,
-          fastFailOnRateLimit: true,
-          execute: (signal) => callGeminiEmphasize('gemini-4-hydrogen', signal),
-        },
-        {
-          label: 'openai/gpt-oss-20b (Groq)',
-          isFallback: true,
-          timeoutMs: 6_000,
-          fastFailOnRateLimit: true,
-          execute: async (signal) => {
-            const res = await streamGroqText('openai/gpt-oss-20b', openAiMsgs, signal);
-            return parseEmphasizeJson(res.text);
-          },
-        },
-      ],
-      8_000,
-      params.signal,
+      {
+        parentSignal: params.signal,
+        timeoutMs: 8_500,
+        lowLatency: true,
+        responseMimeType: 'application/json',
+        responseSchema: emphasizeSchema,
+        parseOutput: (rawText) => parseEmphasizeJson(rawText),
+      },
     );
 
     const changed =
-      result.polished.replace(/\s+/g, ' ').trim() !== original.replace(/\s+/g, ' ').trim();
+      exec.data.polished.replace(/\s+/g, ' ').trim() !== original.replace(/\s+/g, ' ').trim();
     return {
       original,
-      polished: changed ? result.polished : original,
+      polished: changed ? exec.data.polished : original,
       changed,
-      modelUsed: label,
-      clarifyChips: result.clarifyChips,
+      modelUsed: exec.label,
+      clarifyChips: exec.data.clarifyChips,
     };
   }
 
@@ -2473,84 +2127,28 @@ export async function polishUserPrompt(params: {
 
   const userMessage = `<draft_prompt>\n${original}\n</draft_prompt>\n\nReturn ONLY the edited prompt text.`;
 
-  const callGeminiPolish = async (model: string, signal: AbortSignal): Promise<string> => {
-    const ai = getGeminiClient();
-    const isGemini4 = model.startsWith('gemini-4');
-    const response = await ai.models.generateContent({
-      model,
-      contents: [{ role: 'user', parts: [{ text: userMessage }] }],
-      config: {
-        systemInstruction,
-        ...(isGemini4 ? {} : { temperature: mode === 'autofix' ? 0.1 : 0.25 }),
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-      },
-    });
-    if (signal.aborted) {
-      throw new Error('Request aborted by client');
-    }
-    const text = (response.text || '').trim();
-    if (!text) {
-      throw new Error(`Empty polish output from ${model}`);
-    }
-    return text;
-  };
-
-  const openAiMsgs: { role: 'system' | 'user'; content: string }[] = [
-    { role: 'system', content: systemInstruction },
-    { role: 'user', content: userMessage },
-  ];
-
-  const candidates: ProviderCandidate<string>[] = [
+  const exec = await router.executeAuxiliaryText(
+    'prompt_polish',
     {
-      label: 'gemini-3.1-flash-lite',
-      isFallback: false,
-      timeoutMs: mode === 'autofix' ? 4_500 : 8_000,
-      fastFailOnRateLimit: true,
-      execute: (signal) => callGeminiPolish('gemini-3.1-flash-lite', signal),
+      systemInstruction,
+      prompt: userMessage,
     },
     {
-      label: 'gemini-4-hydrogen',
-      isFallback: true,
-      timeoutMs: mode === 'autofix' ? 5_500 : 9_000,
-      fastFailOnRateLimit: true,
-      execute: (signal) => callGeminiPolish('gemini-4-hydrogen', signal),
+      parentSignal: params.signal,
+      timeoutMs: mode === 'autofix' ? 5_500 : 8_500,
+      lowLatency: true,
+      temperature: mode === 'autofix' ? 0.1 : 0.25,
     },
-    {
-      label: 'openai/gpt-oss-20b (Groq)',
-      isFallback: true,
-      timeoutMs: 6_000,
-      fastFailOnRateLimit: true,
-      execute: async (signal) => {
-        const res = await streamGroqText('openai/gpt-oss-20b', openAiMsgs, signal);
-        return res.text;
-      },
-    },
-    {
-      label: 'openrouter/free',
-      isFallback: true,
-      timeoutMs: 7_000,
-      fastFailOnRateLimit: true,
-      execute: async (signal) => {
-        const res = await streamOpenRouterText('openrouter/free', openAiMsgs, signal);
-        return res.text;
-      },
-    },
-  ];
-
-  const { result, label } = await callWithRetryAndFallback(
-    candidates,
-    mode === 'autofix' ? 5_000 : 8_500,
-    params.signal,
   );
 
-  const polished = cleanPolishedPromptOutput(result, original);
+  const polished = cleanPolishedPromptOutput(exec.data, original);
   const changed = polished.replace(/\s+/g, ' ').trim() !== original.replace(/\s+/g, ' ').trim();
 
   return {
     original,
     polished: changed ? polished : original,
     changed,
-    modelUsed: label,
+    modelUsed: exec.label,
   };
 }
 
@@ -2576,7 +2174,9 @@ export async function distillTrainingRule(params: {
   sampleResponse?: string;
   userPrompt?: string;
   signal?: AbortSignal;
+  router?: ModelRouter;
 }): Promise<TrainStyleResult> {
+  const router = params.router ?? defaultModelRouter;
   const feedback = params.feedback.trim().slice(0, 1200);
   const idealExample = (params.idealExample || '').trim().slice(0, 1800);
   const sampleResponse = (params.sampleResponse || '').trim().slice(0, 1000);
@@ -2635,88 +2235,50 @@ export async function distillTrainingRule(params: {
     };
   };
 
-  const callGeminiTrain = async (
-    model: string,
-    signal: AbortSignal,
-  ): Promise<Omit<TrainStyleResult, 'modelUsed'>> => {
-    const ai = getGeminiClient();
-    const response = await ai.models.generateContent({
-      model,
-      contents: [{ role: 'user', parts: [{ text: userMessage }] }],
-      config: {
-        systemInstruction,
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            rule: {
-              type: Type.STRING,
-              description: 'One crisp reusable style directive (max 115 chars).',
-            },
-            summary: {
-              type: Type.STRING,
-              description: 'Short friendly confirmation of what Ultron learned (max 75 chars).',
-            },
-            deltas: {
-              type: Type.OBJECT,
-              properties: {
-                warmth: { type: Type.INTEGER },
-                casual: { type: Type.INTEGER },
-                pull: { type: Type.INTEGER },
-                edge: { type: Type.INTEGER },
-              },
-            },
-          },
-          required: ['rule', 'summary', 'deltas'],
+  const trainSchema: Record<string, unknown> = {
+    type: Type.OBJECT,
+    properties: {
+      rule: {
+        type: Type.STRING,
+        description: 'One crisp reusable style directive (max 115 chars).',
+      },
+      summary: {
+        type: Type.STRING,
+        description: 'Short friendly confirmation of what Ultron learned (max 75 chars).',
+      },
+      deltas: {
+        type: Type.OBJECT,
+        properties: {
+          warmth: { type: Type.INTEGER },
+          casual: { type: Type.INTEGER },
+          pull: { type: Type.INTEGER },
+          edge: { type: Type.INTEGER },
         },
       },
-    });
-    if (signal.aborted) {
-      throw new Error('Request aborted by client');
-    }
-    return parseJsonPayload(response.text || '');
+    },
+    required: ['rule', 'summary', 'deltas'],
   };
 
-  const openAiMsgs: { role: 'system' | 'user'; content: string }[] = [
+  const exec = await router.executeAuxiliaryText(
+    'style_training',
     {
-      role: 'system',
-      content: `${systemInstruction}\nReturn ONLY valid JSON: {"rule":"...","summary":"...","deltas":{"warmth":0,"casual":0,"pull":0,"edge":0}}`,
+      systemInstruction,
+      nonGeminiSystemInstruction: `${systemInstruction}\nReturn ONLY valid JSON: {"rule":"...","summary":"...","deltas":{"warmth":0,"casual":0,"pull":0,"edge":0}}`,
+      prompt: userMessage,
     },
-    { role: 'user', content: userMessage },
-  ];
+    {
+      parentSignal: params.signal,
+      timeoutMs: 8_500,
+      lowLatency: true,
+      responseMimeType: 'application/json',
+      responseSchema: trainSchema,
+      parseOutput: (rawText) => parseJsonPayload(rawText),
+    },
+  );
 
-  const candidates: ProviderCandidate<Omit<TrainStyleResult, 'modelUsed'>>[] = [
-    {
-      label: 'gemini-3.1-flash-lite',
-      isFallback: false,
-      timeoutMs: 8_000,
-      fastFailOnRateLimit: true,
-      execute: (signal) => callGeminiTrain('gemini-3.1-flash-lite', signal),
-    },
-    {
-      label: 'gemini-4-hydrogen',
-      isFallback: true,
-      timeoutMs: 9_000,
-      fastFailOnRateLimit: true,
-      execute: (signal) => callGeminiTrain('gemini-4-hydrogen', signal),
-    },
-    {
-      label: 'openai/gpt-oss-20b (Groq)',
-      isFallback: true,
-      timeoutMs: 7_000,
-      fastFailOnRateLimit: true,
-      execute: async (signal) => {
-        const res = await streamGroqText('openai/gpt-oss-20b', openAiMsgs, signal);
-        return parseJsonPayload(res.text);
-      },
-    },
-  ];
-
-  const { result, label } = await callWithRetryAndFallback(candidates, 8_500, params.signal);
   return {
-    ...result,
-    modelUsed: label,
+    ...exec.data,
+    modelUsed: exec.label,
   };
 }
 
@@ -2730,10 +2292,11 @@ export interface ReflectMemoryParams {
   mode?: 'normal' | 'fast' | 'debate';
   verdictExcerpt?: string;
   signal?: AbortSignal;
+  router?: ModelRouter;
 }
 
 /**
- * Lightweight background self-learning reflection engine using `gemini-3.1-flash-lite`.
+ * Lightweight background self-learning reflection engine routed through ModelRouter.
  * Extracts at most 1–2 concise, high-signal user preferences, recurring blind spots,
  * or style rules without blocking chat turns, and automatically consolidates/prunes
  * stored memories whenever they exceed 30 items (staying cleanly under the 40-item cap).
@@ -2741,6 +2304,7 @@ export interface ReflectMemoryParams {
 export async function reflectAndEvolveMemory(
   params: ReflectMemoryParams,
 ): Promise<MemoryReflectionResult> {
+  const router = params.router ?? defaultModelRouter;
   const recentTurns = Array.isArray(params.recentTurns)
     ? params.recentTurns
         .filter(
@@ -2883,97 +2447,52 @@ export async function reflectAndEvolveMemory(
     };
   };
 
-  const callGeminiReflect = async (
-    model: string,
-    signal: AbortSignal,
-  ): Promise<Omit<MemoryReflectionResult, 'modelUsed'>> => {
-    const ai = getGeminiClient();
-    const response = await ai.models.generateContent({
-      model,
-      contents: [{ role: 'user', parts: [{ text: userMessage }] }],
-      config: {
-        systemInstruction,
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            newMemories: {
-              type: Type.ARRAY,
-              items: { type: Type.STRING },
-              description: 'At most 1–2 concise high-signal durable memories (or empty array).',
-            },
-            blindSpot: {
-              type: Type.STRING,
-              description: 'Optional concise recurring blind spot to watch for, or empty string.',
-            },
-            styleRule: {
-              type: Type.STRING,
-              description: 'Optional concise reusable style rule, or empty string.',
-            },
-            consolidatedMemories: {
-              type: Type.ARRAY,
-              items: { type: Type.STRING },
-              description: 'Merged and pruned memory list only when consolidation is requested.',
-            },
-          },
-          required: ['newMemories', 'blindSpot', 'styleRule', 'consolidatedMemories'],
-        },
+  const reflectionSchema: Record<string, unknown> = {
+    type: Type.OBJECT,
+    properties: {
+      newMemories: {
+        type: Type.ARRAY,
+        items: { type: Type.STRING },
+        description: 'At most 1–2 concise high-signal durable memories (or empty array).',
       },
-    });
-    if (signal.aborted) {
-      throw new Error('Request aborted by client');
-    }
-    const text = (response.text || '').trim();
-    if (!text) {
-      throw new Error(`Empty reflection output from ${model}`);
-    }
-    return parseReflectionJson(text);
+      blindSpot: {
+        type: Type.STRING,
+        description: 'Optional concise recurring blind spot to watch for, or empty string.',
+      },
+      styleRule: {
+        type: Type.STRING,
+        description: 'Optional concise reusable style rule, or empty string.',
+      },
+      consolidatedMemories: {
+        type: Type.ARRAY,
+        items: { type: Type.STRING },
+        description: 'Merged and pruned memory list only when consolidation is requested.',
+      },
+    },
+    required: ['newMemories', 'blindSpot', 'styleRule', 'consolidatedMemories'],
   };
 
-  const openAiMsgs: { role: 'system' | 'user'; content: string }[] = [
-    {
-      role: 'system',
-      content: `${systemInstruction}\nReturn ONLY valid JSON: {"newMemories":[],"blindSpot":"","styleRule":"","consolidatedMemories":[]}`,
-    },
-    { role: 'user', content: userMessage },
-  ];
-
   try {
-    const { result, label } = await callWithRetryAndFallback(
-      [
-        {
-          label: 'gemini-3.1-flash-lite',
-          isFallback: false,
-          timeoutMs: 8_500,
-          fastFailOnRateLimit: true,
-          execute: (signal) => callGeminiReflect('gemini-3.1-flash-lite', signal),
-        },
-        {
-          label: 'gemini-4-hydrogen',
-          isFallback: true,
-          timeoutMs: 9_500,
-          fastFailOnRateLimit: true,
-          execute: (signal) => callGeminiReflect('gemini-4-hydrogen', signal),
-        },
-        {
-          label: 'openai/gpt-oss-20b (Groq)',
-          isFallback: true,
-          timeoutMs: 6_000,
-          fastFailOnRateLimit: true,
-          execute: async (signal) => {
-            const res = await streamGroqText('openai/gpt-oss-20b', openAiMsgs, signal);
-            return parseReflectionJson(res.text);
-          },
-        },
-      ],
-      9_000,
-      params.signal,
+    const exec = await router.executeAuxiliaryText(
+      'memory_evolution',
+      {
+        systemInstruction,
+        nonGeminiSystemInstruction: `${systemInstruction}\nReturn ONLY valid JSON: {"newMemories":[],"blindSpot":"","styleRule":"","consolidatedMemories":[]}`,
+        prompt: userMessage,
+      },
+      {
+        parentSignal: params.signal,
+        timeoutMs: 9_000,
+        lowLatency: true,
+        responseMimeType: 'application/json',
+        responseSchema: reflectionSchema,
+        parseOutput: (rawText) => parseReflectionJson(rawText),
+      },
     );
 
     return {
-      ...result,
-      modelUsed: label,
+      ...exec.data,
+      modelUsed: exec.label,
     };
   } catch (err) {
     // If reflection LLM is transiently unavailable but consolidation is needed, still compact deterministically

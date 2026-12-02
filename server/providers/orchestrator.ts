@@ -186,10 +186,12 @@ export class IntelligenceOrchestrator {
       requestInteractiveCanvas,
     });
 
-    // Stage 10: Distinguish mandatory user-requested web search from opportunistic heuristic web grounding.
+    // Stage 10 + Phase 2A: Distinguish mandatory user-requested web search from opportunistic heuristic web grounding.
     // If web grounding was only heuristic (not explicitly requested by the user) and no web-search-capable
-    // provider is configured, route as ungrounded chat WITHOUT claiming web verification.
+    // provider is configured or all grounded models fail at runtime, route as ungrounded chat and EXPLICITLY
+    // report that live web grounding was unavailable.
     let actuallyEnableWebSearch = false;
+    let groundingUnavailable = false;
     if (taskKind === 'grounded_search') {
       const groundedCandidates = this.router.selectCandidates('grounded_search', {
         requireGroundedSearch: true,
@@ -206,6 +208,7 @@ export class IntelligenceOrchestrator {
           },
         );
         actuallyEnableWebSearch = false;
+        groundingUnavailable = true;
       } else {
         // Explicit web search was requested by the user and no web-search provider is configured:
         // keep requireGroundedSearch=true so executeTask fails truthfully rather than silently fabricating search.
@@ -233,40 +236,103 @@ export class IntelligenceOrchestrator {
     let citations: GroundedCitation[] = [];
 
     try {
-      const exec = await this.router.executeTask(
-        taskKind,
-        {
-          systemInstruction: adaptive.systemInstruction,
-          history: adaptive.budgetedHistory,
-          prompt: adaptive.contextualPrompt,
-        },
-        {
-          enableWebGrounding: actuallyEnableWebSearch,
-          requireGroundedSearch: explicitWebSearchRequested
+      const runAttempt = (targetTask: TaskKind, useGrounding: boolean, requireGrounding: boolean) =>
+        this.router.executeTask(
+          targetTask,
+          {
+            systemInstruction: adaptive.systemInstruction,
+            history: adaptive.budgetedHistory,
+            prompt: adaptive.contextualPrompt,
+          },
+          {
+            enableWebGrounding: useGrounding,
+            requireGroundedSearch: requireGrounding,
+            lowLatency: payload.mode === 'fast',
+            estimatedInputTokens: adaptive.budgetReport.estimatedContextTokens,
+            parentSignal,
+            onBeforeRetryOrFallback: () => {
+              citations = [];
+              writer.send('reset', {});
+            },
+            onDelta: (piece) => {
+              const cleanChunk = sanitizeStreamDeltaChunk(piece);
+              if (cleanChunk) {
+                writer.send('delta', { text: cleanChunk });
+              }
+            },
+            onCitations: (incoming) => {
+              citations = mergeUniqueCitations(citations, incoming);
+              writer.send('citations', { citations });
+            },
+          },
+        );
+
+      let exec;
+      let degradedFromGrounded = false;
+      try {
+        exec = await runAttempt(
+          taskKind,
+          actuallyEnableWebSearch,
+          explicitWebSearchRequested
             ? true
             : taskKind === 'grounded_search' && actuallyEnableWebSearch,
-          lowLatency: payload.mode === 'fast',
-          estimatedInputTokens: adaptive.budgetReport.estimatedContextTokens,
-          parentSignal,
-          onBeforeRetryOrFallback: () => {
-            citations = [];
-            writer.send('reset', {});
-          },
-          onDelta: (piece) => {
-            const cleanChunk = sanitizeStreamDeltaChunk(piece);
-            if (cleanChunk) {
-              writer.send('delta', { text: cleanChunk });
-            }
-          },
-          onCitations: (incoming) => {
-            citations = mergeUniqueCitations(citations, incoming);
-            writer.send('citations', { citations });
-          },
-        },
-      );
+        );
+      } catch (primaryErr) {
+        // If grounding was opportunistic (not explicitly required by the user) and all grounded models failed
+        // at runtime, fall back to an approved ungrounded model and explicitly report grounding unavailability.
+        if (
+          taskKind === 'grounded_search' &&
+          !explicitWebSearchRequested &&
+          !parentSignal?.aborted &&
+          !writer.isClosed?.()
+        ) {
+          const fallbackTask = classifyChatTask(
+            { ...payload, useWebSearch: false },
+            {
+              enableWebGrounding: false,
+              requestInteractiveCanvas,
+            },
+          );
+          citations = [];
+          writer.send('reset', {});
+          writer.send('status', {
+            stepIndex: 1,
+            totalSteps: 1,
+            stage: 'Live web grounding unavailable — switching to ungrounded fallback…',
+          });
+          actuallyEnableWebSearch = false;
+          groundingUnavailable = true;
+          degradedFromGrounded = true;
+          exec = await runAttempt(fallbackTask, false, false);
+        } else {
+          throw primaryErr;
+        }
+      }
 
       if (parentSignal?.aborted || writer.isClosed?.()) {
         return;
+      }
+
+      const execAdapter = this.router.getAdapter(exec.provider);
+      const groundingRequested = wantsWebGrounding;
+      const groundingUsed = Boolean(
+        actuallyEnableWebSearch &&
+          (execAdapter?.supportsWebSearch || execAdapter?.supportsWebGrounding),
+      );
+      if (groundingRequested && !groundingUsed) {
+        groundingUnavailable = true;
+      }
+      const groundingNotice = groundingUnavailable
+        ? 'Live web search grounding was unavailable for this response — answered using an ungrounded fallback model. Verify time-sensitive facts independently.'
+        : undefined;
+
+      if (groundingRequested || groundingUnavailable) {
+        writer.send('grounding_status', {
+          requested: groundingRequested,
+          used: groundingUsed,
+          unavailable: groundingUnavailable,
+          ...(groundingNotice ? { notice: groundingNotice } : {}),
+        });
       }
 
       citations = mergeUniqueCitations(citations, exec.result.citations);
@@ -289,9 +355,11 @@ export class IntelligenceOrchestrator {
           ? '⚡ Fast Mode'
           : canvasPayload
             ? '⚡ Interactive Canvas'
-            : actuallyEnableWebSearch
+            : groundingUsed
               ? '🌐 Grounded Research'
               : '⚡ Quick Answer';
+
+      const fallbackUsed = exec.isFallback || degradedFromGrounded;
 
       const thinkingSteps: ThinkingTraceStep[] = [
         {
@@ -301,17 +369,19 @@ export class IntelligenceOrchestrator {
               ? 'Fast Responder'
               : canvasPayload
                 ? 'Interactive Canvas Architect'
-                : actuallyEnableWebSearch
+                : groundingUsed
                   ? 'Grounded Research Synthesizer'
                   : 'Primary Synthesizer',
           model: exec.label,
           provider: exec.provider,
           requestedModel: exec.requestedModel,
           actualModel: exec.actualModel,
-          summary: actuallyEnableWebSearch
+          summary: groundingUsed
             ? `Synthesized web-grounded response via ${exec.label}${citations.length > 0 ? ` (${citations.length} sources cited)` : ''}.`
-            : `Synthesized response via ${exec.label}.`,
-          fallbackUsed: exec.isFallback,
+            : groundingUnavailable
+              ? `Live web search grounding unavailable — synthesized ungrounded response via ${exec.label}.`
+              : `Synthesized response via ${exec.label}.`,
+          fallbackUsed,
           ...(citations.length > 0 ? { citations } : {}),
         },
       ];
@@ -322,6 +392,10 @@ export class IntelligenceOrchestrator {
         usedMemories: adaptive.usedMemories,
         contextBudget: adaptive.budgetReport,
         routingTrace: exec.routingTrace,
+        groundingRequested,
+        groundingUsed,
+        groundingUnavailable,
+        ...(groundingNotice ? { groundingNotice } : {}),
       });
 
       onSuccess?.();
@@ -333,11 +407,15 @@ export class IntelligenceOrchestrator {
         modelUsed: exec.label,
         requestedModel: exec.requestedModel,
         actualModel: exec.actualModel,
-        fallbackUsed: exec.isFallback,
+        fallbackUsed,
         usedMemories: adaptive.usedMemories,
         contextBudget: adaptive.budgetReport,
         citations,
         routingTrace: exec.routingTrace,
+        groundingRequested,
+        groundingUsed,
+        groundingUnavailable,
+        ...(groundingNotice ? { groundingNotice } : {}),
         ...(canvasPayload ?? {}),
       });
     } catch (err) {
@@ -727,13 +805,41 @@ export class IntelligenceOrchestrator {
         allowTables: adaptive.allowTables ?? allowTables,
       });
 
+      const judgeAdapter = this.router.getAdapter(judgeExec.provider);
+      const judgeGroundingSupported = Boolean(
+        judgeAdapter?.supportsWebSearch || judgeAdapter?.supportsWebGrounding,
+      );
+      const verifierGroundingSupported = [r1Verifier, r2Verifier].some((s) => {
+        if (s.failed || !s.provider) return false;
+        const adapter = this.router.getAdapter(s.provider);
+        return Boolean(adapter?.supportsWebSearch || adapter?.supportsWebGrounding);
+      });
+      const groundingRequested = wantsWebGrounding;
+      const groundingUsed =
+        groundingRequested && (judgeGroundingSupported || verifierGroundingSupported);
+      const groundingUnavailable = groundingRequested && !groundingUsed;
+      const groundingNotice = groundingUnavailable
+        ? 'Live web search grounding was unavailable during Strong Debate synthesis — final verdict was produced using ungrounded fallback models. Verify time-sensitive facts independently.'
+        : undefined;
+
+      if (groundingRequested) {
+        writer.send('grounding_status', {
+          requested: groundingRequested,
+          used: groundingUsed,
+          unavailable: groundingUnavailable,
+          ...(groundingNotice ? { notice: groundingNotice } : {}),
+        });
+      }
+
       writer.send('model_done', {
         turnId: 'judge-verdict',
         id: 'judge',
         role: 'Final Judge (Ultron)',
         model: judgeExec.label,
         round: 2,
-        summary: 'Synthesized final verdict across all council rounds.',
+        summary: groundingUnavailable
+          ? 'Synthesized final verdict across all council rounds (live web grounding unavailable on fallback model).'
+          : 'Synthesized final verdict across all council rounds.',
         text: cleanedVerdict,
         fallbackUsed: judgeExec.isFallback,
       });
@@ -761,7 +867,9 @@ export class IntelligenceOrchestrator {
           provider: judgeExec.provider,
           requestedModel: judgeExec.requestedModel,
           actualModel: judgeExec.actualModel,
-          summary: `Synthesized final verdict across ${activeSeatCount} verified council turns.`,
+          summary: groundingUnavailable
+            ? `Synthesized final verdict across ${activeSeatCount} verified council turns (live web grounding unavailable on fallback model).`
+            : `Synthesized final verdict across ${activeSeatCount} verified council turns.`,
           round: 2,
           fallbackUsed: judgeExec.isFallback,
         },
@@ -776,6 +884,10 @@ export class IntelligenceOrchestrator {
         usedMemories: adaptive.usedMemories,
         contextBudget: adaptive.budgetReport,
         routingTrace: judgeExec.routingTrace,
+        groundingRequested,
+        groundingUsed,
+        groundingUnavailable,
+        ...(groundingNotice ? { groundingNotice } : {}),
       });
 
       onSuccess?.();
@@ -792,6 +904,10 @@ export class IntelligenceOrchestrator {
         contextBudget: adaptive.budgetReport,
         citations: allCitations,
         routingTrace: judgeExec.routingTrace,
+        groundingRequested,
+        groundingUsed,
+        groundingUnavailable,
+        ...(groundingNotice ? { groundingNotice } : {}),
       });
     } catch (err) {
       if (parentSignal?.aborted || writer.isClosed?.()) {

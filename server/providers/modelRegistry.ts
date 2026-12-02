@@ -61,6 +61,14 @@ export interface ModelRegistryEntry {
   verifiedCapabilities: Partial<Record<CapabilityKey, ModelVerificationStatus>>;
   /** Timestamp of last successful verification */
   lastVerifiedAt: number | null;
+  /** Whether a live probe or runtime execution has actually been attempted in this process */
+  tested: boolean;
+  /** Whether the upstream endpoint was reachable on the last probe (`null` if not yet probed) */
+  reachable: boolean | null;
+  /** Timestamp of the most recent bounded verification probe */
+  lastProbeAt: number | null;
+  /** Latency in ms of the most recent bounded verification probe */
+  lastProbeLatencyMs: number | null;
   /** Last error code observed for this specific model */
   lastErrorCode?: ProviderErrorCode;
   /** Last error timestamp */
@@ -69,6 +77,52 @@ export interface ModelRegistryEntry {
   cooldownUntil: number;
   /** Engineering notes on verification or dynamic routing */
   notes?: string;
+}
+
+export interface V1ApprovedModelSpec {
+  readonly providerId: ProviderId;
+  readonly modelId: string;
+  readonly role: string;
+}
+
+/**
+ * Authoritative V1 four-model chat/text lineup (Phase 2A approved scope).
+ * Enforced centrally across chat, reasoning, debate, fallbacks, and auxiliary text pipelines.
+ * Dedicated non-chat pipelines (audio transcription, neural TTS, gated paid media) remain separate.
+ */
+export const V1_APPROVED_CHAT_MODELS: readonly V1ApprovedModelSpec[] = Object.freeze([
+  Object.freeze({
+    providerId: 'gemini' as const,
+    modelId: 'gemini-4-hydrogen',
+    role: 'Primary normal chat, grounded web search, code/canvas, Debate Judge, Study Pack',
+  }),
+  Object.freeze({
+    providerId: 'gemini' as const,
+    modelId: 'gemini-3.1-flash-lite',
+    role: 'Healthy Gemini sibling fallback, grounded search fallback, fast Gemini, auxiliary text workhorse',
+  }),
+  Object.freeze({
+    providerId: 'groq' as const,
+    modelId: 'openai/gpt-oss-120b',
+    role: 'Reasoning/code cross-provider fallback, Strong Debate Proposer, high-capability fallback',
+  }),
+  Object.freeze({
+    providerId: 'groq' as const,
+    modelId: 'openai/gpt-oss-20b',
+    role: 'Primary fast mode, Strong Debate Challenger/Analyst, ultra-fast auxiliary fallback',
+  }),
+]);
+
+export function makeModelKey(providerId: ProviderId, modelId: string): string {
+  return `${providerId}::${modelId.trim()}`;
+}
+
+export const V1_APPROVED_CHAT_MODEL_KEYS: ReadonlySet<string> = new Set(
+  V1_APPROVED_CHAT_MODELS.map((m) => makeModelKey(m.providerId, m.modelId)),
+);
+
+export function isApprovedV1ChatModel(providerId: ProviderId, modelId: string): boolean {
+  return V1_APPROVED_CHAT_MODEL_KEYS.has(makeModelKey(providerId, modelId));
 }
 
 export interface ModelRegistryValidationReport {
@@ -180,6 +234,7 @@ export function getTaskCapabilityRequirements(
         preferredCapabilities: [],
       };
     case 'prompt_polish':
+    case 'media_prompt_enhancement':
       return {
         task,
         executionMode: 'dedicated_pipeline',
@@ -420,6 +475,10 @@ function createSeedEntry(
     | 'verificationStatus'
     | 'verifiedCapabilities'
     | 'lastVerifiedAt'
+    | 'tested'
+    | 'reachable'
+    | 'lastProbeAt'
+    | 'lastProbeLatencyMs'
     | 'cooldownUntil'
   > & {
     verificationStatus?: ModelVerificationStatus;
@@ -431,6 +490,10 @@ function createSeedEntry(
     verificationStatus: seed.verificationStatus ?? 'registered',
     verifiedCapabilities: {},
     lastVerifiedAt: null,
+    tested: false,
+    reachable: null,
+    lastProbeAt: null,
+    lastProbeLatencyMs: null,
     cooldownUntil: 0,
   };
 }
@@ -468,6 +531,7 @@ export function buildDefaultModelEntries(): ModelRegistryEntry[] {
         'prompt_polish',
         'style_training',
         'memory_evolution',
+        'media_prompt_enhancement',
       ],
       contextWindow: 1_048_576,
       maxOutputTokens: 65_536,
@@ -514,6 +578,7 @@ export function buildDefaultModelEntries(): ModelRegistryEntry[] {
         'prompt_polish',
         'style_training',
         'memory_evolution',
+        'media_prompt_enhancement',
       ],
       contextWindow: 1_048_576,
       maxOutputTokens: 65_536,
@@ -988,8 +1053,15 @@ export function buildDefaultModelEntries(): ModelRegistryEntry[] {
       enabled: true,
       speedClass: 'ultra_fast',
       qualityClass: 'standard',
-      supportedTasks: ['fast', 'normal', 'debate_challenger', 'debate_proposer'],
-      supportedOperations: ['prompt_polish', 'style_training', 'memory_evolution'],
+      supportedTasks: ['fast', 'normal', 'code', 'reasoning', 'canvas', 'debate_challenger', 'debate_proposer', 'debate_analyst', 'debate_judge'],
+      supportedOperations: [
+        'prompt_polish',
+        'style_training',
+        'memory_evolution',
+        'study_pack_generation',
+        'svg_diagram_generation',
+        'media_prompt_enhancement',
+      ],
       contextWindow: 128_000,
       maxOutputTokens: 8_192,
       capabilities: {
@@ -1036,7 +1108,14 @@ export function buildDefaultModelEntries(): ModelRegistryEntry[] {
       speedClass: 'fast',
       qualityClass: 'high',
       supportedTasks: ALL_CHAT_TASKS_EXCEPT_GROUNDED,
-      supportedOperations: [],
+      supportedOperations: [
+        'prompt_polish',
+        'style_training',
+        'memory_evolution',
+        'study_pack_generation',
+        'svg_diagram_generation',
+        'media_prompt_enhancement',
+      ],
       contextWindow: 128_000,
       maxOutputTokens: 8_192,
       capabilities: {
@@ -1415,7 +1494,7 @@ export class ModelRegistry {
   /**
    * Checks whether a model is registered, enabled, not permanently missing/unsupported, and not in model cooldown.
    */
-  isModelEnabled(modelId: string, providerId?: ProviderId): boolean {
+  isModelEnabled(modelId: string, providerId?: ProviderId, nowMs = Date.now()): boolean {
     const entry = this.getModelById(modelId, providerId);
     if (!entry || !entry.enabled) return false;
     if (
@@ -1425,7 +1504,7 @@ export class ModelRegistry {
     ) {
       return false;
     }
-    if (entry.cooldownUntil > Date.now()) {
+    if (entry.cooldownUntil > nowMs) {
       return false;
     }
     return true;
@@ -1449,6 +1528,11 @@ export class ModelRegistry {
     verifiedCapability?: CapabilityKey;
     errorCode?: ProviderErrorCode;
     cooldownMs?: number;
+    nowMs?: number;
+    tested?: boolean;
+    reachable?: boolean | null;
+    probeLatencyMs?: number | null;
+    isProbe?: boolean;
   }): ModelRegistryEntry | undefined {
     let entry = this.getModelById(params.modelId, params.providerId);
 
@@ -1458,12 +1542,32 @@ export class ModelRegistry {
     }
     if (!entry) return undefined;
 
-    const now = Date.now();
+    const now = params.nowMs ?? Date.now();
     entry.verificationStatus = params.status;
+
+    if (params.tested !== undefined) {
+      entry.tested = params.tested;
+    } else if (params.status !== 'registered' && params.status !== 'unverified') {
+      entry.tested = true;
+    }
+
+    if (params.reachable !== undefined) {
+      entry.reachable = params.reachable;
+    } else if (params.status === 'verified') {
+      entry.reachable = true;
+    }
+
+    if (params.isProbe) {
+      entry.lastProbeAt = now;
+      if (params.probeLatencyMs !== undefined) {
+        entry.lastProbeLatencyMs = params.probeLatencyMs;
+      }
+    }
 
     if (params.status === 'verified') {
       entry.lastVerifiedAt = now;
       entry.cooldownUntil = 0;
+      entry.lastErrorCode = undefined;
       if (params.verifiedCapability) {
         entry.verifiedCapabilities[params.verifiedCapability] = 'verified';
       }
@@ -1477,6 +1581,8 @@ export class ModelRegistry {
       }
       if (typeof params.cooldownMs === 'number' && params.cooldownMs > 0) {
         entry.cooldownUntil = now + params.cooldownMs;
+      } else if (params.cooldownMs === 0) {
+        entry.cooldownUntil = 0;
       }
     }
 

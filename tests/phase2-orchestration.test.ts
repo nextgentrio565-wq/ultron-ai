@@ -491,6 +491,8 @@ async function main() {
     const router = new ModelRouter({
       now: () => clock,
       retryBackoffsMs: [10],
+      // Legacy multi-provider adapter test fixture covering V2 Perplexity adapter
+      allowedChatModels: null,
       adapters: {
         openai: createFakeAdapter('openai', { configured: false }),
         anthropic: createFakeAdapter('anthropic', { configured: false }),
@@ -603,6 +605,8 @@ async function main() {
     );
 
     const allConfiguredRouter = new ModelRouter({
+      // Legacy 6/8-provider adapter contract test fixture
+      allowedChatModels: null,
       adapters: {
         openai: createFakeAdapter('openai', { defaultModel: 'gpt-4o-mini' }),
         anthropic: createFakeAdapter('anthropic', { defaultModel: 'claude-3-5-sonnet-latest' }),

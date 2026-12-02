@@ -2,15 +2,21 @@ import { createDefaultAdapters } from './adapters.ts';
 import {
   type ModelRegistry,
   type ModelRegistryEntry,
+  V1_APPROVED_CHAT_MODEL_KEYS,
+  V1_APPROVED_CHAT_MODELS,
   buildCapabilityMatrix,
   defaultModelRegistry,
   getTaskCapabilityRequirements,
+  makeModelKey,
 } from './modelRegistry.ts';
 import {
+  type ApprovedModelHealthReport,
+  type AuxiliaryTextOperationKind,
   type CapabilityKey,
   type ExecutionTelemetryRecord,
   type LLMProviderAdapter,
   type ModelPerformanceStats,
+  type ModelVerificationProbeSummary,
   type ProviderConfigurationState,
   ProviderError,
   type ProviderErrorCode,
@@ -81,10 +87,47 @@ export interface ModelRouterConstructorOptions {
   registry?: ModelRegistry;
   now?: () => number;
   retryBackoffsMs?: number[];
+  /**
+   * Authoritative chat/text allowlist of `${providerId}::${modelId}` keys.
+   * Defaults to `V1_APPROVED_CHAT_MODEL_KEYS` (exact 4-model V1 lineup).
+   * Pass `null` explicitly only in legacy multi-provider adapter tests.
+   */
+  allowedChatModels?: ReadonlySet<string> | null;
+}
+
+export interface AuxiliaryTextExecutionOptions<T = string> {
+  parentSignal?: AbortSignal;
+  timeoutMs?: number;
+  lowLatency?: boolean;
+  temperature?: number;
+  maxTokens?: number;
+  responseMimeType?: 'application/json' | 'text/plain';
+  responseSchema?: Record<string, unknown>;
+  /**
+   * Optional parser/validator for model output. If parsing fails, the router cleanly
+   * falls back to the next approved model without poisoning provider health.
+   */
+  parseOutput?: (rawText: string, provider: ProviderId, model: string) => T;
+}
+
+export interface AuxiliaryTextExecutionResult<T = string> {
+  data: T;
+  rawText: string;
+  label: string;
+  isFallback: boolean;
+  fallbackUsed: boolean;
+  provider: ProviderId;
+  model: string;
+  requestedModel: string;
+  actualModel: string;
+  attemptedModels: string[];
+  routingTrace: RoutingDecisionTrace;
 }
 
 interface InternalHealthState {
   consecutiveFailures: number;
+  consecutiveNetworkErrors: number;
+  recentServerErrorModels: Map<string, number>;
   cooldownUntil: number;
   lastLatencyMs?: number;
   lastErrorCode?: ProviderErrorCode;
@@ -93,9 +136,21 @@ interface InternalHealthState {
   authFailed: boolean;
 }
 
+interface InternalModelHealthState {
+  consecutiveFailures: number;
+  cooldownUntil: number;
+  lastLatencyMs?: number;
+  lastErrorCode?: ProviderErrorCode;
+  lastErrorAt?: number;
+  lastVerifiedAt?: number;
+  actualModel?: string;
+}
+
 const RATE_LIMIT_COOLDOWN_MS = 20_000;
 const REPEATED_FAILURE_COOLDOWN_MS = 15_000;
 const MODEL_NOT_FOUND_COOLDOWN_MS = 300_000; // 5 minutes model-isolated cooldown
+const VERIFICATION_PROBE_CACHE_TTL_MS = 60_000;
+const VERIFICATION_PROBE_TIMEOUT_MS = 10_000;
 const TELEMETRY_MAX_RECORDS = 240;
 const TELEMETRY_FRESHNESS_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
 const TELEMETRY_MIN_SAMPLES_FOR_ROUTING = 3;
@@ -116,9 +171,13 @@ export class ModelRouter {
   private readonly adapters: Record<ProviderId, LLMProviderAdapter>;
   private readonly registry: ModelRegistry;
   private readonly health = new Map<ProviderId, InternalHealthState>();
+  private readonly modelHealth = new Map<string, InternalModelHealthState>();
   private readonly telemetry: ExecutionTelemetryRecord[] = [];
   private readonly now: () => number;
   private readonly retryBackoffsMs: number[];
+  private readonly allowedChatModels: ReadonlySet<string> | null;
+  private lastVerificationSummary: ModelVerificationProbeSummary | null = null;
+  private inFlightVerification: Promise<ModelVerificationProbeSummary> | null = null;
 
   constructor(
     optionsOrAdapters?: ModelRouterConstructorOptions | Record<ProviderId, LLMProviderAdapter>,
@@ -130,7 +189,8 @@ export class ModelRouter {
       ('adapters' in optionsOrAdapters ||
         'now' in optionsOrAdapters ||
         'retryBackoffsMs' in optionsOrAdapters ||
-        'registry' in optionsOrAdapters);
+        'registry' in optionsOrAdapters ||
+        'allowedChatModels' in optionsOrAdapters);
 
     if (isOptionsObject) {
       const opts = optionsOrAdapters as ModelRouterConstructorOptions;
@@ -138,6 +198,10 @@ export class ModelRouter {
       this.registry = opts.registry ?? registryArg ?? defaultModelRegistry;
       this.now = opts.now ?? (() => Date.now());
       this.retryBackoffsMs = opts.retryBackoffsMs ?? [350, 900];
+      this.allowedChatModels =
+        opts.allowedChatModels === undefined
+          ? V1_APPROVED_CHAT_MODEL_KEYS
+          : opts.allowedChatModels;
     } else {
       this.adapters =
         (optionsOrAdapters as Record<ProviderId, LLMProviderAdapter> | undefined) ??
@@ -145,11 +209,14 @@ export class ModelRouter {
       this.registry = registryArg ?? defaultModelRegistry;
       this.now = () => Date.now();
       this.retryBackoffsMs = [350, 900];
+      this.allowedChatModels = V1_APPROVED_CHAT_MODEL_KEYS;
     }
 
     for (const id of Object.keys(this.adapters) as ProviderId[]) {
       this.health.set(id, {
         consecutiveFailures: 0,
+        consecutiveNetworkErrors: 0,
+        recentServerErrorModels: new Map(),
         cooldownUntil: 0,
         authFailed: false,
       });
@@ -164,15 +231,79 @@ export class ModelRouter {
     return this.adapters[id];
   }
 
+  getAllowedChatModelKeys(): ReadonlySet<string> | null {
+    return this.allowedChatModels;
+  }
+
+  isModelAllowlisted(providerId: ProviderId, modelId: string): boolean {
+    if (this.allowedChatModels === null) {
+      return true;
+    }
+    return this.allowedChatModels.has(makeModelKey(providerId, modelId));
+  }
+
+  private getActiveChatModelsForProvider(id: ProviderId): ModelRegistryEntry[] {
+    const enabled = this.registry
+      .listModelsByProvider(id, { enabledOnly: true })
+      .filter(
+        (m) =>
+          m.executionMode === 'chat_adapter' &&
+          this.isModelAllowlisted(m.providerId, m.modelId),
+      );
+    // Multi-model providers can route across multiple sibling models concurrently
+    if (id === 'gemini' || id === 'groq' || id === 'openrouter') {
+      return enabled;
+    }
+    const defaultModel = this.adapters[id]?.defaultModel;
+    if (!defaultModel) return enabled;
+    const matched = enabled.filter((m) => m.modelId === defaultModel);
+    return matched.length > 0 ? matched : enabled;
+  }
+
   isProviderConfigured(id: ProviderId): boolean {
     const adapter = this.adapters[id];
     return Boolean(adapter && adapter.isConfigured());
   }
 
-  isCoolingDown(id: ProviderId): boolean {
+  getModelCooldownUntil(id: ProviderId, modelId: string): number {
+    const key = makeModelKey(id, modelId);
+    const mState = this.modelHealth.get(key);
+    const entry = this.registry.getModelById(modelId, id);
+    return Math.max(mState?.cooldownUntil ?? 0, entry?.cooldownUntil ?? 0);
+  }
+
+  isModelCoolingDown(id: ProviderId, modelId: string): boolean {
+    return this.now() < this.getModelCooldownUntil(id, modelId);
+  }
+
+  isProviderCircuitOpen(id: ProviderId): boolean {
     const state = this.health.get(id);
     if (!state) return false;
-    return this.now() < state.cooldownUntil;
+    return state.authFailed || this.now() < state.cooldownUntil;
+  }
+
+  /**
+   * Returns true if a provider-wide circuit breaker is active OR if every active
+   * allowlisted chat model on that provider is currently in model-level cooldown.
+   * When a provider has multiple models (e.g. gemini-4-hydrogen + gemini-3.1-flash-lite)
+   * and only one hits 429, `isCoolingDown('gemini')` remains `false` so healthy siblings stay active.
+   */
+  isCoolingDown(id: ProviderId): boolean {
+    const currentNow = this.now();
+    const state = this.health.get(id);
+    if (state && currentNow < state.cooldownUntil) {
+      return true;
+    }
+    const activeModels = this.getActiveChatModelsForProvider(id);
+    if (activeModels.length === 0) {
+      // Fallback for dynamically injected test adapters whose model may not be pre-seeded
+      const defaultModel = this.adapters[id]?.defaultModel;
+      if (defaultModel && this.isModelAllowlisted(id, defaultModel)) {
+        return this.isModelCoolingDown(id, defaultModel);
+      }
+      return false;
+    }
+    return activeModels.every((m) => this.isModelCoolingDown(id, m.modelId));
   }
 
   isProviderHealthy(id: ProviderId): boolean {
@@ -195,6 +326,19 @@ export class ModelRouter {
     if (currentNow < state.cooldownUntil) {
       return state.lastErrorCode === 'rate_limit' ? 'rate_limited' : 'cooldown';
     }
+    const activeModels = this.getActiveChatModelsForProvider(id);
+    if (activeModels.length > 0) {
+      const coolingModels = activeModels.filter((m) => this.isModelCoolingDown(id, m.modelId));
+      if (coolingModels.length === activeModels.length) {
+        const allRateLimited = coolingModels.every(
+          (m) => this.modelHealth.get(makeModelKey(id, m.modelId))?.lastErrorCode === 'rate_limit',
+        );
+        return allRateLimited ? 'rate_limited' : 'cooldown';
+      }
+      if (coolingModels.length > 0) {
+        return 'degraded';
+      }
+    }
     if (state.consecutiveFailures > 0) {
       return 'degraded';
     }
@@ -205,8 +349,10 @@ export class ModelRouter {
   }
 
   /**
-   * Records a successful execution across provider health, model registry verification,
-   * per-capability verification, and privacy-safe performance telemetry.
+   * Records a successful execution across provider health, model health, model registry
+   * verification, per-capability verification, and privacy-safe performance telemetry.
+   * Note: succeeding on a healthy sibling model does NOT prematurely clear a still-active
+   * rate-limit cooldown on a different model of the same provider.
    */
   recordSuccess(
     id: ProviderId,
@@ -218,15 +364,19 @@ export class ModelRouter {
       ttftMs?: number;
       fallbackUsed?: boolean;
       verifiedCapability?: CapabilityKey;
+      isProbe?: boolean;
     },
   ): void {
     const currentNow = this.now();
-    const state = this.health.get(id) ?? {
+    const state: InternalHealthState = this.health.get(id) ?? {
       consecutiveFailures: 0,
+      consecutiveNetworkErrors: 0,
+      recentServerErrorModels: new Map(),
       cooldownUntil: 0,
       authFailed: false,
     };
     state.consecutiveFailures = 0;
+    state.consecutiveNetworkErrors = 0;
     state.cooldownUntil = 0;
     state.authFailed = false;
     state.lastLatencyMs = latencyMs;
@@ -237,11 +387,28 @@ export class ModelRouter {
     const actualModel = details?.actualModel || requestedModel;
     const verifiedCap = details?.verifiedCapability ?? 'output_text';
 
+    state.recentServerErrorModels.delete(requestedModel);
+
+    const modelKey = makeModelKey(id, requestedModel);
+    this.modelHealth.set(modelKey, {
+      consecutiveFailures: 0,
+      cooldownUntil: 0,
+      lastLatencyMs: latencyMs,
+      lastVerifiedAt: currentNow,
+      actualModel,
+    });
+
     this.registry.updateModelVerification({
       modelId: requestedModel,
       providerId: id,
       status: 'verified',
       verifiedCapability: verifiedCap,
+      cooldownMs: 0,
+      nowMs: currentNow,
+      tested: true,
+      reachable: true,
+      isProbe: details?.isProbe,
+      probeLatencyMs: details?.isProbe ? latencyMs : undefined,
     });
 
     if (actualModel !== requestedModel) {
@@ -250,6 +417,10 @@ export class ModelRouter {
         providerId: id,
         status: 'verified',
         verifiedCapability: verifiedCap,
+        cooldownMs: 0,
+        nowMs: currentNow,
+        tested: true,
+        reachable: true,
       });
     }
 
@@ -270,8 +441,15 @@ export class ModelRouter {
   }
 
   /**
-   * Records an execution failure while isolating model-specific errors (`model_not_found`,
-   * `unsupported_capability`, `context_limit_exceeded`, `access_restricted`) from provider-wide cooldowns.
+   * Records an execution failure with strict model-level isolation:
+   * - `model_not_found`, `unsupported_capability`, `access_restricted`, `rate_limit` (429),
+   *   `timeout`, `empty_response`, and single-model `server_error` isolate cooldowns strictly
+   *   to `(providerId, modelId)` so healthy sibling models remain immediately available.
+   * - Provider-wide circuit breaking triggers ONLY for genuinely provider-wide failures:
+   *   1. `auth_error` (401 invalid credentials)
+   *   2. Repeated `network_error` (>= 2 consecutive provider-level network failures)
+   *   3. Correlated `server_error` across >= 2 distinct models on the same provider within
+   *      the active failure window (or >= 3 consecutive 5xx on a single-model provider).
    */
   recordFailure(
     id: ProviderId,
@@ -284,6 +462,7 @@ export class ModelRouter {
       retryAfterMs?: number;
       fallbackUsed?: boolean;
       attemptedCapability?: CapabilityKey;
+      isProbe?: boolean;
     },
   ): void {
     const currentNow = this.now();
@@ -307,22 +486,53 @@ export class ModelRouter {
       return;
     }
 
-    const state = this.health.get(id) ?? {
+    const state: InternalHealthState = this.health.get(id) ?? {
       consecutiveFailures: 0,
+      consecutiveNetworkErrors: 0,
+      recentServerErrorModels: new Map(),
       cooldownUntil: 0,
       authFailed: false,
     };
 
-    // Stage 5: Isolate model-specific failures to the model in ModelRegistry rather than poisoning the entire provider!
+    const modelKey = makeModelKey(id, requestedModel);
+    const mState: InternalModelHealthState = this.modelHealth.get(modelKey) ?? {
+      consecutiveFailures: 0,
+      cooldownUntil: 0,
+    };
+
+    // Prune expired entries from correlated server-error window
+    for (const [mId, ts] of state.recentServerErrorModels.entries()) {
+      if (currentNow - ts > REPEATED_FAILURE_COOLDOWN_MS) {
+        state.recentServerErrorModels.delete(mId);
+      }
+    }
+
     if (code === 'model_not_found') {
+      mState.consecutiveFailures += 1;
+      mState.lastErrorCode = code;
+      mState.lastErrorAt = currentNow;
+      mState.cooldownUntil = currentNow + MODEL_NOT_FOUND_COOLDOWN_MS;
+      this.modelHealth.set(modelKey, mState);
+
       this.registry.updateModelVerification({
         modelId: requestedModel,
         providerId: id,
         status: 'not_found',
         errorCode: code,
         cooldownMs: MODEL_NOT_FOUND_COOLDOWN_MS,
+        nowMs: currentNow,
+        tested: true,
+        reachable: true,
+        isProbe: details?.isProbe,
+        probeLatencyMs: details?.isProbe ? (details.durationMs ?? null) : undefined,
       });
     } else if (code === 'unsupported_capability') {
+      mState.consecutiveFailures += 1;
+      mState.lastErrorCode = code;
+      mState.lastErrorAt = currentNow;
+      mState.cooldownUntil = currentNow + MODEL_NOT_FOUND_COOLDOWN_MS;
+      this.modelHealth.set(modelKey, mState);
+
       this.registry.updateModelVerification({
         modelId: requestedModel,
         providerId: id,
@@ -330,8 +540,19 @@ export class ModelRouter {
         verifiedCapability: details?.attemptedCapability,
         errorCode: code,
         cooldownMs: MODEL_NOT_FOUND_COOLDOWN_MS,
+        nowMs: currentNow,
+        tested: true,
+        reachable: true,
+        isProbe: details?.isProbe,
+        probeLatencyMs: details?.isProbe ? (details.durationMs ?? null) : undefined,
       });
     } else if (code === 'access_restricted') {
+      mState.consecutiveFailures += 1;
+      mState.lastErrorCode = code;
+      mState.lastErrorAt = currentNow;
+      mState.cooldownUntil = currentNow + RATE_LIMIT_COOLDOWN_MS * 2;
+      this.modelHealth.set(modelKey, mState);
+
       this.registry.updateModelVerification({
         modelId: requestedModel,
         providerId: id,
@@ -339,27 +560,83 @@ export class ModelRouter {
         verifiedCapability: details?.attemptedCapability,
         errorCode: code,
         cooldownMs: RATE_LIMIT_COOLDOWN_MS * 2,
+        nowMs: currentNow,
+        tested: true,
+        reachable: true,
+        isProbe: details?.isProbe,
+        probeLatencyMs: details?.isProbe ? (details.durationMs ?? null) : undefined,
       });
     } else if (code === 'context_limit_exceeded' || code === 'bad_request') {
       // Request-level constraint failure; do not mark provider or model unhealthy
-    } else {
-      // Provider-level operational failure (auth_error, rate_limit, server_error, timeout, network_error)
+    } else if (code === 'rate_limit') {
+      // Phase 2A: Model-isolated 429 cooldown — NEVER poisons healthy sibling models on the same provider!
+      const waitMs = details?.retryAfterMs
+        ? Math.max(RATE_LIMIT_COOLDOWN_MS, details.retryAfterMs)
+        : RATE_LIMIT_COOLDOWN_MS;
+      mState.consecutiveFailures += 1;
+      mState.lastErrorCode = code;
+      mState.lastErrorAt = currentNow;
+      mState.cooldownUntil = currentNow + waitMs;
+      this.modelHealth.set(modelKey, mState);
+
+      this.registry.updateModelVerification({
+        modelId: requestedModel,
+        providerId: id,
+        status: 'temporarily_unavailable',
+        errorCode: code,
+        cooldownMs: waitMs,
+        nowMs: currentNow,
+        tested: true,
+        reachable: true,
+        isProbe: details?.isProbe,
+        probeLatencyMs: details?.isProbe ? (details.durationMs ?? null) : undefined,
+      });
+    } else if (code === 'auth_error') {
+      // Genuinely provider-wide failure: invalid API credentials affect every model on this provider
       state.consecutiveFailures += 1;
       state.lastErrorCode = code;
       state.lastErrorAt = currentNow;
+      state.authFailed = true;
+      state.cooldownUntil = currentNow + 60_000;
+      this.health.set(id, state);
 
-      if (code === 'auth_error') {
-        state.authFailed = true;
-        state.cooldownUntil = currentNow + 60_000;
-      } else if (code === 'rate_limit') {
-        const waitMs = details?.retryAfterMs
-          ? Math.max(RATE_LIMIT_COOLDOWN_MS, details.retryAfterMs)
-          : RATE_LIMIT_COOLDOWN_MS;
-        state.cooldownUntil = currentNow + waitMs;
-      } else if (state.consecutiveFailures >= 2) {
+      mState.consecutiveFailures += 1;
+      mState.lastErrorCode = code;
+      mState.lastErrorAt = currentNow;
+      mState.cooldownUntil = currentNow + 60_000;
+      this.modelHealth.set(modelKey, mState);
+
+      this.registry.updateModelVerification({
+        modelId: requestedModel,
+        providerId: id,
+        status: 'access_restricted',
+        errorCode: code,
+        cooldownMs: 60_000,
+        nowMs: currentNow,
+        tested: true,
+        reachable: true,
+        isProbe: details?.isProbe,
+        probeLatencyMs: details?.isProbe ? (details.durationMs ?? null) : undefined,
+      });
+    } else if (code === 'network_error') {
+      // Repeated network failures indicate provider endpoint unreachability
+      mState.consecutiveFailures += 1;
+      mState.lastErrorCode = code;
+      mState.lastErrorAt = currentNow;
+      const modelCooldownMs =
+        mState.consecutiveFailures >= 2 ? REPEATED_FAILURE_COOLDOWN_MS : 0;
+      if (modelCooldownMs > 0) {
+        mState.cooldownUntil = currentNow + modelCooldownMs;
+      }
+      this.modelHealth.set(modelKey, mState);
+
+      state.consecutiveFailures += 1;
+      state.consecutiveNetworkErrors += 1;
+      state.lastErrorCode = code;
+      state.lastErrorAt = currentNow;
+      if (state.consecutiveNetworkErrors >= 2) {
         state.cooldownUntil = currentNow + REPEATED_FAILURE_COOLDOWN_MS;
       }
-
       this.health.set(id, state);
 
       this.registry.updateModelVerification({
@@ -367,6 +644,53 @@ export class ModelRouter {
         providerId: id,
         status: 'temporarily_unavailable',
         errorCode: code,
+        cooldownMs: modelCooldownMs > 0 ? modelCooldownMs : undefined,
+        nowMs: currentNow,
+        tested: true,
+        reachable: false,
+        isProbe: details?.isProbe,
+        probeLatencyMs: details?.isProbe ? (details.durationMs ?? null) : undefined,
+      });
+    } else {
+      // Model-level transient failures (`server_error`, `timeout`, `empty_response`, `unknown_error`):
+      // Isolate to the failing model first; only trip provider-wide circuit breaker on correlated
+      // multi-model `server_error` failures across the provider (or >= 3 consecutive 5xx on a single-model provider).
+      mState.consecutiveFailures += 1;
+      mState.lastErrorCode = code;
+      mState.lastErrorAt = currentNow;
+      const modelCooldownMs =
+        mState.consecutiveFailures >= 2 ? REPEATED_FAILURE_COOLDOWN_MS : 0;
+      if (modelCooldownMs > 0) {
+        mState.cooldownUntil = currentNow + modelCooldownMs;
+      }
+      this.modelHealth.set(modelKey, mState);
+
+      if (code === 'server_error') {
+        state.recentServerErrorModels.set(requestedModel, currentNow);
+        const activeModelCount = Math.max(1, this.getActiveChatModelsForProvider(id).length);
+        if (
+          state.recentServerErrorModels.size >= 2 ||
+          (activeModelCount <= 1 && mState.consecutiveFailures >= 3)
+        ) {
+          state.consecutiveFailures += 1;
+          state.lastErrorCode = code;
+          state.lastErrorAt = currentNow;
+          state.cooldownUntil = currentNow + REPEATED_FAILURE_COOLDOWN_MS;
+          this.health.set(id, state);
+        }
+      }
+
+      this.registry.updateModelVerification({
+        modelId: requestedModel,
+        providerId: id,
+        status: 'temporarily_unavailable',
+        errorCode: code,
+        cooldownMs: modelCooldownMs > 0 ? modelCooldownMs : undefined,
+        nowMs: currentNow,
+        tested: true,
+        reachable: code === 'timeout' ? false : true,
+        isProbe: details?.isProbe,
+        probeLatencyMs: details?.isProbe ? (details.durationMs ?? null) : undefined,
       });
     }
 
@@ -566,6 +890,16 @@ export class ModelRouter {
         continue;
       }
 
+      if (!this.isModelAllowlisted(item.provider, item.model)) {
+        rejectedCandidates.push({
+          provider: item.provider,
+          model: item.model,
+          reason: 'model_not_allowlisted',
+          detail: 'Model is outside the approved V1 four-model allowlist',
+        });
+        continue;
+      }
+
       const entry = this.resolveEntryForAdapterCandidate(item.provider, item.model, adapter);
 
       if (!entry.enabled) {
@@ -658,18 +992,41 @@ export class ModelRouter {
         continue;
       }
 
-      // Check model-level cooldown
-      if (entry.cooldownUntil > currentNow) {
+      // Recover expired model-level cooldown cleanly so the model automatically re-enters eligibility
+      const modelCooldownUntil = this.getModelCooldownUntil(item.provider, item.model);
+      if (modelCooldownUntil > 0 && currentNow >= modelCooldownUntil) {
+        const mKey = makeModelKey(item.provider, item.model);
+        const mState = this.modelHealth.get(mKey);
+        if (mState && currentNow >= mState.cooldownUntil) {
+          mState.cooldownUntil = 0;
+          mState.consecutiveFailures = 0;
+          this.modelHealth.set(mKey, mState);
+        }
+        if (entry.cooldownUntil > 0 && currentNow >= entry.cooldownUntil) {
+          entry.cooldownUntil = 0;
+          if (entry.verificationStatus === 'temporarily_unavailable') {
+            entry.verificationStatus = entry.lastVerifiedAt ? 'verified' : 'registered';
+          }
+        }
+      }
+
+      // Check model-level cooldown (isolated per-model — does NOT affect healthy sibling models)
+      if (this.isModelCoolingDown(item.provider, item.model)) {
+        const mKey = makeModelKey(item.provider, item.model);
+        const mErrCode = this.modelHealth.get(mKey)?.lastErrorCode ?? entry.lastErrorCode;
         rejectedCandidates.push({
           provider: item.provider,
           model: item.model,
           reason: 'model_temporarily_unavailable',
+          detail: mErrCode
+            ? `Model '${item.model}' is in isolated cooldown (${mErrCode})`
+            : `Model '${item.model}' is in isolated cooldown`,
         });
         cooldownBackups.push({ candidate: item, entry });
         continue;
       }
 
-      // Check provider-level health/cooldown
+      // Check genuinely provider-wide health/circuit breaker (auth_error / network_error / correlated 5xx)
       const providerHealth = this.health.get(item.provider);
       if (providerHealth?.authFailed) {
         rejectedCandidates.push({
@@ -849,6 +1206,27 @@ export class ModelRouter {
     }
 
     const parentSignal = opts.parentSignal ?? baseReq.signal;
+
+    // Enforce centralized allowlist when an explicit model override is requested by a caller
+    const explicitRequestedModel =
+      typeof baseReq.model === 'string' && baseReq.model.trim().length > 0
+        ? baseReq.model.trim()
+        : undefined;
+    if (explicitRequestedModel && this.allowedChatModels !== null) {
+      const matchedApproved = Array.from(this.allowedChatModels).some((key) =>
+        key.endsWith(`::${explicitRequestedModel}`),
+      );
+      if (!matchedApproved) {
+        throw new ProviderError({
+          provider: 'gemini',
+          code: 'access_restricted',
+          retryable: false,
+          modelId: explicitRequestedModel,
+          message: `Model '${explicitRequestedModel}' is not permitted in the approved V1 four-model lineup.`,
+        });
+      }
+    }
+
     const hasImageAttachments = Boolean(
       baseReq.attachments?.some((a) => a.isImage && a.content.startsWith('data:image/')),
     );
@@ -856,7 +1234,7 @@ export class ModelRouter {
       baseReq.attachments?.some((a) => !a.isImage && a.content.trim().length > 0),
     );
 
-    const { candidates, trace } = this.selectCandidatesWithTrace(taskKind, {
+    const { candidates: allCandidates, trace } = this.selectCandidatesWithTrace(taskKind, {
       hasImageAttachments,
       hasDocumentAttachments,
       preferProvider: opts.preferProvider,
@@ -866,6 +1244,10 @@ export class ModelRouter {
       estimatedInputTokens: opts.estimatedInputTokens,
       requiredOutputTokens: opts.requiredOutputTokens,
     });
+
+    const candidates = explicitRequestedModel
+      ? allCandidates.filter((c) => c.model === explicitRequestedModel)
+      : allCandidates;
 
     if (candidates.length === 0) {
       throw new ProviderError({
@@ -1067,6 +1449,644 @@ export class ModelRouter {
       : new Error('All configured AI providers failed.');
   }
 
+  /**
+   * Selects ordered, allowlisted, health-aware candidates for auxiliary text operations
+   * (`study_pack_generation`, `prompt_polish`, `style_training`, `memory_evolution`,
+   * `svg_diagram_generation`, `media_prompt_enhancement`).
+   */
+  selectAuxiliaryCandidatesWithTrace(
+    operation: AuxiliaryTextOperationKind,
+    options?: {
+      requireStructuredOutput?: boolean;
+      timeoutMs?: number;
+    },
+  ): {
+    candidates: RouteCandidate[];
+    trace: RoutingDecisionTrace;
+  } {
+    const rawPlan = this.buildAuxiliaryPlan(operation, options?.timeoutMs);
+    const capReqs = getTaskCapabilityRequirements(operation, {
+      requireStreaming: false,
+      requireStructuredOutput: options?.requireStructuredOutput,
+    });
+    const eligible: Array<{
+      candidate: RouteCandidate;
+      entry: ModelRegistryEntry;
+      score: number;
+      reasons: string[];
+      baseIndex: number;
+    }> = [];
+    const cooldownBackups: Array<{
+      candidate: RouteCandidate;
+      entry: ModelRegistryEntry;
+    }> = [];
+    const rejectedCandidates: RejectedCandidateTrace[] = [];
+    const currentNow = this.now();
+
+    for (let idx = 0; idx < rawPlan.length; idx++) {
+      const item = rawPlan[idx];
+      const adapter = this.adapters[item.provider];
+      if (!adapter) {
+        rejectedCandidates.push({
+          provider: item.provider,
+          model: item.model,
+          reason: 'adapter_unavailable',
+        });
+        continue;
+      }
+      if (!adapter.isConfigured()) {
+        rejectedCandidates.push({
+          provider: item.provider,
+          model: item.model,
+          reason: 'provider_not_configured',
+        });
+        continue;
+      }
+      if (!this.isModelAllowlisted(item.provider, item.model)) {
+        rejectedCandidates.push({
+          provider: item.provider,
+          model: item.model,
+          reason: 'model_not_allowlisted',
+          detail: 'Model is outside the approved V1 four-model allowlist',
+        });
+        continue;
+      }
+
+      const entry = this.resolveEntryForAdapterCandidate(item.provider, item.model, adapter);
+      if (!entry.enabled) {
+        rejectedCandidates.push({
+          provider: item.provider,
+          model: item.model,
+          reason: 'model_disabled',
+        });
+        continue;
+      }
+      if (entry.verificationStatus === 'not_found') {
+        rejectedCandidates.push({
+          provider: item.provider,
+          model: item.model,
+          reason: 'model_not_found',
+        });
+        continue;
+      }
+      if (entry.verificationStatus === 'access_restricted') {
+        rejectedCandidates.push({
+          provider: item.provider,
+          model: item.model,
+          reason: 'model_access_restricted',
+        });
+        continue;
+      }
+
+      // Recover expired model cooldown cleanly
+      const modelCooldownUntil = this.getModelCooldownUntil(item.provider, item.model);
+      if (modelCooldownUntil > 0 && currentNow >= modelCooldownUntil) {
+        const mKey = makeModelKey(item.provider, item.model);
+        const mState = this.modelHealth.get(mKey);
+        if (mState && currentNow >= mState.cooldownUntil) {
+          mState.cooldownUntil = 0;
+          mState.consecutiveFailures = 0;
+          this.modelHealth.set(mKey, mState);
+        }
+        if (entry.cooldownUntil > 0 && currentNow >= entry.cooldownUntil) {
+          entry.cooldownUntil = 0;
+          if (entry.verificationStatus === 'temporarily_unavailable') {
+            entry.verificationStatus = entry.lastVerifiedAt ? 'verified' : 'registered';
+          }
+        }
+      }
+
+      if (this.isModelCoolingDown(item.provider, item.model)) {
+        rejectedCandidates.push({
+          provider: item.provider,
+          model: item.model,
+          reason: 'model_temporarily_unavailable',
+        });
+        cooldownBackups.push({ candidate: item, entry });
+        continue;
+      }
+
+      const providerHealth = this.health.get(item.provider);
+      if (providerHealth?.authFailed) {
+        rejectedCandidates.push({
+          provider: item.provider,
+          model: item.model,
+          reason: 'provider_auth_failed',
+        });
+        continue;
+      }
+      if (!this.isProviderHealthy(item.provider)) {
+        rejectedCandidates.push({
+          provider: item.provider,
+          model: item.model,
+          reason: 'provider_in_cooldown',
+        });
+        cooldownBackups.push({ candidate: item, entry });
+        continue;
+      }
+
+      eligible.push({
+        candidate: item,
+        entry,
+        score: 1000 - idx * 25,
+        reasons: [`aux:${operation}`, `caps:${capReqs.requiredCapabilities.join('+')}`],
+        baseIndex: idx,
+      });
+    }
+
+    const finalEntries = [
+      ...eligible,
+      ...cooldownBackups.map((b, i) => ({
+        candidate: b.candidate,
+        entry: b.entry,
+        score: 100 - i * 10,
+        reasons: ['cooldown_demoted_backup'],
+        baseIndex: 1000 + i,
+      })),
+    ];
+
+    const candidates = finalEntries.map((e) => e.candidate);
+    const trace: RoutingDecisionTrace = {
+      requestedTask: 'normal',
+      requiredCapabilities: capReqs.requiredCapabilities,
+      preferredCapabilities: capReqs.preferredCapabilities,
+      selectedProvider: candidates[0]?.provider ?? null,
+      selectedModel: candidates[0]?.model ?? null,
+      eligibleCandidates: finalEntries.map((e) => ({
+        provider: e.candidate.provider,
+        model: e.candidate.model,
+        modelOrigin: e.entry.modelOrigin,
+        isDynamicRoute: e.entry.isDynamicRoute,
+        score: e.score,
+        reasons: e.reasons,
+      })),
+      rejectedCandidates,
+      fallbackUsed: false,
+      telemetryRanked: false,
+    };
+
+    return { candidates, trace };
+  }
+
+  /**
+   * Executes an auxiliary text-generation workload (`prompt_polish`, `style_training`,
+   * `memory_evolution`, `study_pack_generation`, `svg_diagram_generation`,
+   * `media_prompt_enhancement`) through the unified ModelRouter architecture with
+   * centralized V1 allowlist enforcement, per-model failure isolation, telemetry, and fallback.
+   */
+  async executeAuxiliaryText<T = string>(
+    operation: AuxiliaryTextOperationKind,
+    request: {
+      systemInstruction: string;
+      prompt: string;
+      nonGeminiSystemInstruction?: string;
+    },
+    options?: AuxiliaryTextExecutionOptions<T>,
+  ): Promise<AuxiliaryTextExecutionResult<T>> {
+    const parentSignal = options?.parentSignal;
+    const requireStructured = options?.responseMimeType === 'application/json';
+    const { candidates, trace } = this.selectAuxiliaryCandidatesWithTrace(operation, {
+      requireStructuredOutput: requireStructured,
+      timeoutMs: options?.timeoutMs,
+    });
+
+    if (candidates.length === 0) {
+      throw new ProviderError({
+        provider: 'gemini',
+        code: 'auth_error',
+        retryable: false,
+        message: `No approved configured AI models are available for ${operation}.`,
+      });
+    }
+
+    const attemptedModels: string[] = [];
+    let lastError: unknown = null;
+
+    for (let idx = 0; idx < candidates.length; idx++) {
+      const candidate = candidates[idx];
+      const adapter = this.adapters[candidate.provider];
+      const isFallback = idx > 0;
+      attemptedModels.push(candidate.model);
+
+      if (parentSignal?.aborted) {
+        throw new ProviderError({
+          provider: candidate.provider,
+          code: 'aborted',
+          retryable: false,
+          modelId: candidate.model,
+          message: 'Request aborted by client',
+        });
+      }
+
+      const attemptStart = this.now();
+      const attemptController = new AbortController();
+      const timeoutMs = options?.timeoutMs ?? candidate.timeoutMs;
+      const timer = setTimeout(() => attemptController.abort(), timeoutMs);
+      const onOuterAbort = () => attemptController.abort();
+      parentSignal?.addEventListener('abort', onOuterAbort, { once: true });
+
+      try {
+        const effectiveSystem =
+          candidate.provider !== 'gemini' && request.nonGeminiSystemInstruction
+            ? request.nonGeminiSystemInstruction
+            : request.systemInstruction;
+
+        const streamRes = await adapter.streamChat(
+          {
+            model: candidate.model,
+            systemInstruction: effectiveSystem,
+            history: [],
+            prompt: request.prompt,
+            userPrompt: request.prompt,
+            lowLatency: options?.lowLatency ?? candidate.lowLatency,
+            temperature: options?.temperature,
+            maxTokens: options?.maxTokens,
+            responseMimeType:
+              candidate.provider === 'gemini' ? options?.responseMimeType : undefined,
+            responseSchema:
+              candidate.provider === 'gemini' ? options?.responseSchema : undefined,
+            signal: attemptController.signal,
+          },
+          {},
+        );
+
+        if (parentSignal?.aborted) {
+          throw new ProviderError({
+            provider: candidate.provider,
+            code: 'aborted',
+            retryable: false,
+            modelId: candidate.model,
+            message: 'Request aborted by client',
+          });
+        }
+
+        const rawText = streamRes.text;
+        const parsedData = options?.parseOutput
+          ? options.parseOutput(rawText, candidate.provider, candidate.model)
+          : (rawText as unknown as T);
+
+        const latencyMs = streamRes.latencyMs ?? Math.max(1, this.now() - attemptStart);
+        const verifiedCap: CapabilityKey =
+          operation === 'svg_diagram_generation'
+            ? 'output_svg'
+            : requireStructured
+              ? 'structured_output'
+              : 'output_text';
+
+        this.recordSuccess(candidate.provider, latencyMs, {
+          requestedModel: streamRes.requestedModel || candidate.model,
+          actualModel: streamRes.actualModel || streamRes.model,
+          task: operation,
+          ttftMs: streamRes.ttftMs,
+          fallbackUsed: isFallback,
+          verifiedCapability: verifiedCap,
+        });
+
+        trace.selectedProvider = candidate.provider;
+        trace.selectedModel = streamRes.actualModel || streamRes.model;
+        trace.fallbackUsed = isFallback;
+
+        return {
+          data: parsedData,
+          rawText,
+          label: candidate.label,
+          isFallback,
+          fallbackUsed: isFallback,
+          provider: candidate.provider,
+          model: streamRes.model,
+          requestedModel: streamRes.requestedModel || candidate.model,
+          actualModel: streamRes.actualModel || streamRes.model,
+          attemptedModels,
+          routingTrace: trace,
+        };
+      } catch (err) {
+        lastError = err;
+        const durationMs = Math.max(0, this.now() - attemptStart);
+
+        if (parentSignal?.aborted) {
+          this.recordFailure(candidate.provider, 'aborted', {
+            requestedModel: candidate.model,
+            task: operation,
+            durationMs,
+            fallbackUsed: isFallback,
+          });
+          throw new ProviderError({
+            provider: candidate.provider,
+            code: 'aborted',
+            retryable: false,
+            modelId: candidate.model,
+            message: 'Request aborted by client',
+          });
+        }
+
+        if (err instanceof ProviderError) {
+          this.recordFailure(candidate.provider, err.code, {
+            requestedModel: candidate.model,
+            task: operation,
+            durationMs,
+            retryAfterMs: err.retryAfterMs,
+            fallbackUsed: isFallback,
+          });
+        } else if (attemptController.signal.aborted) {
+          this.recordFailure(candidate.provider, 'timeout', {
+            requestedModel: candidate.model,
+            task: operation,
+            durationMs,
+            fallbackUsed: isFallback,
+          });
+        }
+        // If `parseOutput` threw a non-ProviderError (e.g., malformed JSON), fall back cleanly
+        // to the next approved model without falsely penalizing provider health.
+      } finally {
+        clearTimeout(timer);
+        parentSignal?.removeEventListener('abort', onOuterAbort);
+      }
+    }
+
+    throw lastError instanceof Error
+      ? lastError
+      : new Error(`All approved AI models failed for ${operation}.`);
+  }
+
+  /**
+   * Returns honest, secret-free runtime health & verification status for each of the
+   * four approved V1 models, clearly distinguishing registered, configured, reachable,
+   * tested, and verified states.
+   */
+  getApprovedModelsHealth(): ApprovedModelHealthReport[] {
+    const currentNow = this.now();
+    return V1_APPROVED_CHAT_MODELS.map((spec) => {
+      const entry = this.registry.getModelById(spec.modelId, spec.providerId);
+      const configured = this.isProviderConfigured(spec.providerId);
+      const cooldownUntil = this.getModelCooldownUntil(spec.providerId, spec.modelId);
+      const modelCoolingDown = currentNow < cooldownUntil;
+      const mState = this.modelHealth.get(makeModelKey(spec.providerId, spec.modelId));
+
+      // Auto-recover display status if cooldown expired
+      let verificationStatus = entry?.verificationStatus ?? 'registered';
+      if (
+        verificationStatus === 'temporarily_unavailable' &&
+        !modelCoolingDown &&
+        entry &&
+        entry.cooldownUntil > 0 &&
+        currentNow >= entry.cooldownUntil
+      ) {
+        verificationStatus = entry.lastVerifiedAt ? 'verified' : 'registered';
+      }
+
+      const verified =
+        verificationStatus === 'verified' && Boolean(entry?.lastVerifiedAt);
+
+      return {
+        modelId: spec.modelId,
+        providerId: spec.providerId,
+        modelOrigin: entry?.modelOrigin ?? 'dynamic',
+        displayName: entry?.displayName ?? spec.modelId,
+        role: spec.role,
+        registered: Boolean(entry),
+        v1Approved: true,
+        configured,
+        reachable: configured ? (entry?.reachable ?? null) : false,
+        tested: Boolean(entry?.tested),
+        verified,
+        verificationStatus,
+        verifiedCapabilities: { ...(entry?.verifiedCapabilities ?? {}) },
+        modelCoolingDown,
+        modelCooldownUntil: modelCoolingDown ? cooldownUntil : 0,
+        lastVerifiedAt: entry?.lastVerifiedAt ?? null,
+        lastProbeAt: entry?.lastProbeAt ?? null,
+        lastProbeLatencyMs: entry?.lastProbeLatencyMs ?? null,
+        lastErrorCode: entry?.lastErrorCode ?? mState?.lastErrorCode,
+        actualModel: mState?.actualModel,
+      };
+    });
+  }
+
+  /**
+   * Performs a safe, bounded, deduplicated live verification probe across all four
+   * approved V1 models using existing server credentials and tiny non-sensitive prompts.
+   * Never claims a model is verified unless its live upstream call returns non-empty output.
+   */
+  async verifyApprovedModels(options?: {
+    force?: boolean;
+    signal?: AbortSignal;
+    timeoutMs?: number;
+  }): Promise<ModelVerificationProbeSummary> {
+    const currentNow = this.now();
+    if (
+      !options?.force &&
+      this.lastVerificationSummary &&
+      currentNow - this.lastVerificationSummary.probedAt < VERIFICATION_PROBE_CACHE_TTL_MS
+    ) {
+      return {
+        ...this.lastVerificationSummary,
+        cached: true,
+        models: this.getApprovedModelsHealth(),
+      };
+    }
+
+    if (this.inFlightVerification) {
+      return this.inFlightVerification;
+    }
+
+    const probeTimeoutMs = Math.min(
+      15_000,
+      Math.max(2_000, options?.timeoutMs ?? VERIFICATION_PROBE_TIMEOUT_MS),
+    );
+
+    const runVerification = async (): Promise<ModelVerificationProbeSummary> => {
+      await Promise.all(
+        V1_APPROVED_CHAT_MODELS.map(async (spec) => {
+          const adapter = this.adapters[spec.providerId];
+          if (!adapter || !adapter.isConfigured()) {
+            this.registry.updateModelVerification({
+              modelId: spec.modelId,
+              providerId: spec.providerId,
+              status: 'unverified',
+              nowMs: this.now(),
+              tested: false,
+              reachable: false,
+              isProbe: true,
+              probeLatencyMs: null,
+            });
+            return;
+          }
+
+          const startedAt = this.now();
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), probeTimeoutMs);
+          const onOuterAbort = () => controller.abort();
+          options?.signal?.addEventListener('abort', onOuterAbort, { once: true });
+
+          try {
+            const res = await adapter.streamChat(
+              {
+                model: spec.modelId,
+                systemInstruction: 'Reply with only the word OK.',
+                history: [],
+                prompt: 'OK',
+                userPrompt: 'OK',
+                lowLatency: true,
+                maxTokens: 256,
+                signal: controller.signal,
+              },
+              {},
+            );
+
+            const latencyMs = res.latencyMs ?? Math.max(1, this.now() - startedAt);
+            if (!res.text || !res.text.trim()) {
+              this.recordFailure(spec.providerId, 'empty_response', {
+                requestedModel: spec.modelId,
+                durationMs: latencyMs,
+                task: 'fast',
+                isProbe: true,
+              });
+              return;
+            }
+
+            this.recordSuccess(spec.providerId, latencyMs, {
+              requestedModel: res.requestedModel || spec.modelId,
+              actualModel: res.actualModel || res.model,
+              task: 'fast',
+              ttftMs: res.ttftMs,
+              verifiedCapability: 'output_text',
+              isProbe: true,
+            });
+          } catch (err) {
+            const durationMs = Math.max(1, this.now() - startedAt);
+            if (options?.signal?.aborted) {
+              return;
+            }
+            const pErr =
+              err instanceof ProviderError
+                ? err
+                : new ProviderError({
+                    provider: spec.providerId,
+                    code: controller.signal.aborted ? 'timeout' : 'network_error',
+                    retryable: true,
+                    modelId: spec.modelId,
+                    message: err instanceof Error ? err.message : String(err),
+                  });
+
+            this.recordFailure(spec.providerId, pErr.code, {
+              requestedModel: spec.modelId,
+              durationMs,
+              retryAfterMs: pErr.retryAfterMs,
+              task: 'fast',
+              isProbe: true,
+            });
+          } finally {
+            clearTimeout(timer);
+            options?.signal?.removeEventListener('abort', onOuterAbort);
+          }
+        }),
+      );
+
+      const models = this.getApprovedModelsHealth();
+      const verifiedCount = models.filter((m) => m.verified).length;
+      const summary: ModelVerificationProbeSummary = {
+        probedAt: this.now(),
+        cached: false,
+        allApprovedVerified: verifiedCount === models.length,
+        verifiedCount,
+        totalApproved: models.length,
+        models,
+      };
+      this.lastVerificationSummary = summary;
+      return summary;
+    };
+
+    this.inFlightVerification = runVerification().finally(() => {
+      this.inFlightVerification = null;
+    });
+    return this.inFlightVerification;
+  }
+
+  private buildAuxiliaryPlan(
+    operation: AuxiliaryTextOperationKind,
+    timeoutOverrideMs?: number,
+  ): RouteCandidate[] {
+    const t = (fallbackMs: number) => timeoutOverrideMs ?? fallbackMs;
+    switch (operation) {
+      case 'study_pack_generation':
+      case 'svg_diagram_generation':
+        return [
+          {
+            provider: 'gemini',
+            model: 'gemini-4-hydrogen',
+            label: 'gemini-4-hydrogen',
+            lowLatency: operation === 'study_pack_generation',
+            timeoutMs: t(26_000),
+            fastFailOnRateLimit: true,
+          },
+          {
+            provider: 'gemini',
+            model: 'gemini-3.1-flash-lite',
+            label: 'gemini-3.1-flash-lite',
+            lowLatency: false,
+            timeoutMs: t(24_000),
+            fastFailOnRateLimit: true,
+          },
+          {
+            provider: 'groq',
+            model: 'openai/gpt-oss-120b',
+            label: 'openai/gpt-oss-120b (Groq)',
+            lowLatency: false,
+            timeoutMs: t(20_000),
+            fastFailOnRateLimit: true,
+          },
+          {
+            provider: 'groq',
+            model: 'openai/gpt-oss-20b',
+            label: 'openai/gpt-oss-20b (Groq)',
+            lowLatency: true,
+            timeoutMs: t(16_000),
+            fastFailOnRateLimit: true,
+          },
+        ];
+
+      case 'prompt_polish':
+      case 'style_training':
+      case 'memory_evolution':
+      case 'media_prompt_enhancement':
+      default:
+        return [
+          {
+            provider: 'gemini',
+            model: 'gemini-3.1-flash-lite',
+            label: 'gemini-3.1-flash-lite',
+            lowLatency: true,
+            timeoutMs: t(8_500),
+            fastFailOnRateLimit: true,
+          },
+          {
+            provider: 'gemini',
+            model: 'gemini-4-hydrogen',
+            label: 'gemini-4-hydrogen',
+            lowLatency: true,
+            timeoutMs: t(9_500),
+            fastFailOnRateLimit: true,
+          },
+          {
+            provider: 'groq',
+            model: 'openai/gpt-oss-20b',
+            label: 'openai/gpt-oss-20b (Groq)',
+            lowLatency: true,
+            timeoutMs: t(7_000),
+            fastFailOnRateLimit: true,
+          },
+          {
+            provider: 'groq',
+            model: 'openai/gpt-oss-120b',
+            label: 'openai/gpt-oss-120b (Groq)',
+            lowLatency: true,
+            timeoutMs: t(9_000),
+            fastFailOnRateLimit: true,
+          },
+        ];
+    }
+  }
+
   private buildRawPlan(taskKind: TaskKind): RouteCandidate[] {
     const openAiModel = this.adapters.openai.defaultModel;
     const anthropicModel = this.adapters.anthropic.defaultModel;
@@ -1094,6 +2114,22 @@ export class ModelRouter {
             label: 'gemini-3.1-flash-lite',
             lowLatency: true,
             timeoutMs: 16_000,
+            fastFailOnRateLimit: true,
+          },
+          {
+            provider: 'gemini',
+            model: geminiDefault,
+            label: geminiDefault,
+            lowLatency: true,
+            timeoutMs: 18_000,
+            fastFailOnRateLimit: true,
+          },
+          {
+            provider: 'groq',
+            model: 'openai/gpt-oss-120b',
+            label: 'openai/gpt-oss-120b (Groq)',
+            lowLatency: true,
+            timeoutMs: 18_000,
             fastFailOnRateLimit: true,
           },
           {
@@ -1205,6 +2241,13 @@ export class ModelRouter {
             fastFailOnRateLimit: true,
           },
           {
+            provider: 'groq',
+            model: groqDefault,
+            label: `${groqDefault} (Groq)`,
+            timeoutMs: 16_000,
+            fastFailOnRateLimit: true,
+          },
+          {
             provider: 'openrouter',
             model: openRouterModel,
             label: `${openRouterModel} (OpenRouter)`,
@@ -1263,6 +2306,13 @@ export class ModelRouter {
             model: 'gemini-3.1-flash-lite',
             label: 'gemini-3.1-flash-lite',
             timeoutMs: 18_000,
+            fastFailOnRateLimit: true,
+          },
+          {
+            provider: 'groq',
+            model: groqDefault,
+            label: `${groqDefault} (Groq)`,
+            timeoutMs: 16_000,
             fastFailOnRateLimit: true,
           },
           {
@@ -1332,6 +2382,13 @@ export class ModelRouter {
             timeoutMs: 22_000,
             fastFailOnRateLimit: true,
           },
+          {
+            provider: 'groq',
+            model: 'openai/gpt-oss-120b',
+            label: 'openai/gpt-oss-120b (Groq)',
+            timeoutMs: 18_000,
+            fastFailOnRateLimit: true,
+          },
         ];
 
       case 'debate_analyst':
@@ -1382,6 +2439,13 @@ export class ModelRouter {
             fastFailOnRateLimit: true,
           },
           {
+            provider: 'groq',
+            model: groqDefault,
+            label: `${groqDefault} (Groq)`,
+            timeoutMs: 16_000,
+            fastFailOnRateLimit: true,
+          },
+          {
             provider: 'openrouter',
             model: openRouterModel,
             label: `${openRouterModel} (OpenRouter)`,
@@ -1425,7 +2489,7 @@ export class ModelRouter {
             provider: 'gemini',
             model: 'gemini-3.1-flash-lite',
             label: 'gemini-3.1-flash-lite',
-            useWebSearch: false,
+            useWebSearch: true,
             timeoutMs: 20_000,
             fastFailOnRateLimit: true,
           },
@@ -1434,6 +2498,13 @@ export class ModelRouter {
             model: 'openai/gpt-oss-120b',
             label: 'openai/gpt-oss-120b (Groq)',
             timeoutMs: 18_000,
+            fastFailOnRateLimit: true,
+          },
+          {
+            provider: 'groq',
+            model: groqDefault,
+            label: `${groqDefault} (Groq)`,
+            timeoutMs: 16_000,
             fastFailOnRateLimit: true,
           },
           {
@@ -1502,6 +2573,13 @@ export class ModelRouter {
             model: 'openai/gpt-oss-120b',
             label: 'openai/gpt-oss-120b (Groq)',
             timeoutMs: 18_000,
+            fastFailOnRateLimit: true,
+          },
+          {
+            provider: 'groq',
+            model: groqDefault,
+            label: `${groqDefault} (Groq)`,
+            timeoutMs: 16_000,
             fastFailOnRateLimit: true,
           },
           {

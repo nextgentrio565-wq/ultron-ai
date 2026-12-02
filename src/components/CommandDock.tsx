@@ -1265,7 +1265,7 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
 
   return (
     <div
-      className={`w-full max-w-[800px] mx-auto transition-[padding] duration-150 ${
+      className={`w-full max-w-[780px] mx-auto transition-[padding] duration-150 ${
         isFrontPage
           ? 'px-0 py-0'
           : isKeyboardOpen
@@ -1307,113 +1307,68 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
         onChange={(e) => void handleAttachFiles(e.target.files, 'image')}
       />
 
-      {/* Spring-Animated Multi-Layered Spatial Command Console */}
-      <motion.div
-        animate={
-          prefersReducedMotion
-            ? { scale: 1 }
-            : { scale: isFocused ? 1.006 : 1 }
-        }
-        transition={
-          prefersReducedMotion
-            ? { duration: 0.1 }
-            : { type: 'spring', stiffness: 380, damping: 28 }
-        }
-        className="relative"
-      >
-        {/* Contextual Ambient Under-Glow Aura */}
+      {/* Single-Elevation Precision Glass Command Surface */}
+      <div className="relative">
+        {/* Subtle Contextual Ambient Illumination Beneath Surface */}
         <motion.div
           aria-hidden="true"
           animate={{
-            opacity: isFocused ? 0.95 : isFrontPage ? 0.56 : 0.28,
-            scale: prefersReducedMotion ? 1 : isFocused ? 1.02 : 0.98,
+            opacity: isFocused ? 0.72 : isFrontPage ? 0.36 : 0.16,
           }}
           transition={{ duration: 0.28, ease: EASE_OUT_EXPO }}
-          className="pointer-events-none absolute -inset-x-6 -bottom-5 -top-3 rounded-[36px]"
+          className="pointer-events-none absolute -inset-x-4 -bottom-4 -top-2 rounded-[32px]"
           style={{
-            background: `radial-gradient(ellipse 76% 85% at 50% 55%, ${dockUnderGlow}, transparent 74%)`,
-            willChange: 'transform, opacity',
+            background: `radial-gradient(ellipse 72% 78% at 50% 60%, ${dockUnderGlow}, transparent 74%)`,
+            willChange: 'opacity',
           }}
         />
 
-        {/* Beat 4 One-Shot Focus-Ring Invitation Pulse on Mount */}
-        {!prefersReducedMotion && (
-          <motion.div
-            aria-hidden="true"
-            initial={{ opacity: 0, scale: 0.992 }}
-            animate={{ opacity: [0, 0.72, 0], scale: [0.992, 1.008, 1.015] }}
-            transition={{ duration: 0.62, delay: 0.36, ease: EASE_OUT_EXPO }}
-            className="pointer-events-none absolute -inset-[2px] rounded-[30px] border-[1.5px]"
-            style={{
-              borderColor: modeTintColor,
-              willChange: 'transform, opacity',
-            }}
-          />
-        )}
-
-        {/* Outer Architectural Console Chassis */}
         <div
-          className="relative rounded-[28px] p-1.5 sm:p-2 border transition-[border-color,box-shadow] duration-200 ultron-console-shell"
+          className="relative rounded-[24px] border transition-[border-color,box-shadow] duration-200 ultron-dock-glass"
           style={{
             borderColor: isFocused ? dockBorderColor : 'var(--border-strong)',
             boxShadow: isFocused
-              ? `0 28px 68px -12px rgba(0, 0, 0, 0.56), 0 0 0 1px ${dockBorderColor}, 0 0 36px -8px ${dockUnderGlow}, inset 0 1px 0 rgba(255, 255, 255, 0.22)`
+              ? `0 24px 56px -16px rgba(0, 0, 0, 0.48), 0 0 0 1px ${dockBorderColor}, inset 0 1px 0 rgba(255, 255, 255, 0.14)`
               : undefined,
           }}
         >
-          {/* Corner Precision Technical Accent Brackets */}
-          <span
-            aria-hidden="true"
-            className="pointer-events-none absolute top-2.5 left-3.5 w-3 h-3 border-t-[1.5px] border-l-[1.5px] rounded-tl-md transition-opacity duration-200"
-            style={{
-              borderColor: modeTintColor,
-              opacity: isFocused ? 0.9 : 0.45,
-            }}
-          />
-          <span
-            aria-hidden="true"
-            className="pointer-events-none absolute top-2.5 right-3.5 w-3 h-3 border-t-[1.5px] border-r-[1.5px] rounded-tr-md transition-opacity duration-200"
-            style={{
-              borderColor: modeTintColor,
-              opacity: isFocused ? 0.9 : 0.45,
-            }}
-          />
-
-          {/* Top Energy Rail Sweep */}
+          {/* Subtle Top Hairline Light Sweep on Focus / Polish */}
           <div
             aria-hidden="true"
-            className="pointer-events-none absolute inset-x-8 top-0 h-[1.5px] overflow-hidden rounded-t-[28px]"
+            className="pointer-events-none absolute inset-x-6 top-0 h-[1px] overflow-hidden rounded-t-[24px]"
           >
             <motion.div
               className="w-full h-full"
-              animate={{ opacity: isFocused ? 0.95 : 0.45 }}
+              animate={{ opacity: isFocused ? 0.85 : 0.25 }}
               transition={{ duration: 0.22 }}
               style={{
-                background: `linear-gradient(90deg, transparent 5%, ${modeTintColor} 50%, transparent 95%)`,
+                background: `linear-gradient(90deg, transparent 8%, ${modeTintColor} 50%, transparent 92%)`,
               }}
             />
             {focusSweepSeq > 0 && !prefersReducedMotion && (
               <motion.span
                 key={`focus-sweep-${focusSweepSeq}`}
                 initial={{ x: '-110%', opacity: 0 }}
-                animate={{ x: '115%', opacity: [0, 0.95, 0] }}
+                animate={{ x: '115%', opacity: [0, 0.85, 0] }}
                 transition={{ duration: 0.55, ease: EASE_OUT_EXPO }}
                 className="absolute inset-y-0 left-0 w-1/2"
                 style={{
-                  background: `linear-gradient(90deg, transparent 0%, ${modeTintColor} 45%, rgba(255,255,255,0.9) 55%, transparent 100%)`,
+                  background: `linear-gradient(90deg, transparent 0%, ${modeTintColor} 48%, rgba(255,255,255,0.8) 55%, transparent 100%)`,
                   willChange: 'transform, opacity',
                 }}
               />
             )}
           </div>
 
-          {/* TOP COMMAND RIBBON: 5-Mode Intelligence Selector Deck + Active Persona & Live Voice */}
-          <div className="px-2 sm:px-2.5 pt-1 pb-1.5 flex items-center justify-between gap-2">
-            {/* 5-Mode Intelligence Segmented Deck */}
+          {/* TOP MODE RIBBON: 5-Mode Segmented Switcher + Active Role & Live Voice */}
+          <div
+            className="px-3 sm:px-4 py-2 border-b flex items-center justify-between gap-2"
+            style={{ borderColor: 'var(--border-subtle)' }}
+          >
             <div
               role="tablist"
               aria-label="Composer mode"
-              className="flex items-center gap-0.5 p-0.5 rounded-2xl border overflow-x-auto no-scrollbar min-w-0"
+              className="flex items-center gap-0.5 p-0.5 rounded-xl border overflow-x-auto no-scrollbar min-w-0"
               style={{
                 backgroundColor: 'var(--bg-input)',
                 borderColor: 'var(--border-subtle)',
@@ -1422,7 +1377,7 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
               {DOCK_MODES.map((opt) => {
                 const active = activeDockMode === opt.id;
                 return (
-                  <motion.button
+                  <button
                     key={opt.id}
                     type="button"
                     role="tab"
@@ -1430,12 +1385,9 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
                     title={opt.tooltip}
                     aria-label={opt.label}
                     onClick={() => handleSelectDockMode(opt.id)}
-                    whileHover={prefersReducedMotion ? undefined : TACTILE_HOVER}
-                    whileTap={prefersReducedMotion ? undefined : TACTILE_TAP}
-                    transition={TACTILE_TRANSITION}
-                    className={`relative min-h-[30px] ${
+                    className={`relative min-h-[28px] ${
                       active ? 'px-2.5 sm:px-3' : 'px-2 sm:px-2.5'
-                    } py-1 rounded-xl text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer touch-manipulation transition-colors`}
+                    } py-1 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer touch-manipulation transition-colors`}
                     style={{
                       color: active ? 'var(--text-primary)' : 'var(--text-muted)',
                     }}
@@ -1444,72 +1396,47 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
                       <motion.span
                         layoutId="dock-mode-selector"
                         transition={prefersReducedMotion ? { duration: 0.1 } : TAB_SPRING}
-                        className="absolute inset-0 rounded-xl border"
+                        className="absolute inset-0 rounded-lg border"
                         style={{
                           backgroundColor: 'var(--bg-elevated)',
                           borderColor:
-                            opt.id === 'normal' ? 'var(--accent-border)' : `${opt.tint}75`,
-                          boxShadow: `0 4px 14px -4px ${opt.id === 'normal' ? 'var(--accent-border)' : opt.tint}`,
+                            opt.id === 'normal' ? 'var(--accent-border)' : `${opt.tint}66`,
                         }}
                       />
                     )}
                     <span className="relative z-10 inline-flex items-center gap-1.5">
                       <span style={{ color: active ? opt.tint : undefined }}>{opt.icon}</span>
-                      <span className={active ? 'inline font-semibold' : 'hidden sm:inline'}>
+                      <span className={active ? 'inline font-medium' : 'hidden sm:inline'}>
                         {opt.label}
                       </span>
-                      {active && (
-                        <span
-                          aria-hidden="true"
-                          className="w-1.5 h-1.5 rounded-full shrink-0"
-                          style={{
-                            backgroundColor: opt.tint,
-                            boxShadow: `0 0 8px ${opt.tint}`,
-                          }}
-                        />
-                      )}
                     </span>
-                  </motion.button>
+                  </button>
                 );
               })}
             </div>
 
-            {/* Right Top Ribbon: Active Role / Persona Pill & Quick Live Voice Orb Trigger */}
             <div className="flex items-center gap-1.5 shrink-0">
-              <motion.button
+              <button
                 type="button"
-                whileHover={prefersReducedMotion ? undefined : TACTILE_HOVER}
-                whileTap={prefersReducedMotion ? undefined : TACTILE_TAP}
-                transition={TACTILE_TRANSITION}
                 onClick={() => onOpenDrawer('roles')}
                 title={`Active persona: ${activeRoleName} (click to configure roles & skills)`}
-                className="hidden md:inline-flex items-center gap-1.5 h-7.5 px-2.5 rounded-xl border text-[11px] font-medium cursor-pointer transition-colors hover:border-[var(--border-strong)]"
-                style={{
-                  backgroundColor: 'var(--bg-input)',
-                  borderColor: 'var(--border-subtle)',
-                  color: 'var(--text-secondary)',
-                }}
+                className="hidden md:inline-flex items-center gap-1.5 h-7.5 px-2.5 rounded-lg text-[11.5px] font-medium cursor-pointer transition-colors hover:bg-white/5"
+                style={{ color: 'var(--text-secondary)' }}
               >
                 <SlidersHorizontal className="w-3 h-3 shrink-0" style={{ color: modeTintColor }} />
                 <span className="truncate max-w-[120px]">{activeRoleName}</span>
                 {enabledSkillsCount > 0 && (
                   <span
-                    className="font-mono text-[10px] px-1 rounded-md"
-                    style={{
-                      backgroundColor: 'var(--bg-elevated)',
-                      color: modeTintColor,
-                    }}
+                    className="font-mono text-[10px] tabular-nums"
+                    style={{ color: modeTintColor }}
                   >
                     +{enabledSkillsCount}
                   </span>
                 )}
-              </motion.button>
+              </button>
 
-              <motion.button
+              <button
                 type="button"
-                whileHover={prefersReducedMotion ? undefined : TACTILE_HOVER}
-                whileTap={prefersReducedMotion ? undefined : TACTILE_TAP}
-                transition={TACTILE_TRANSITION}
                 onClick={() => {
                   stopAllMicInput(true);
                   setVoiceStatus('');
@@ -1517,96 +1444,73 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
                 }}
                 title="Launch full-screen Live Voice Orb"
                 aria-label="Launch Live Voice Mode"
-                className="inline-flex items-center gap-1.5 h-7.5 px-2.5 rounded-xl border text-[11px] font-medium cursor-pointer transition-colors hover:border-[var(--accent-border)]"
+                className="inline-flex items-center gap-1.5 h-7.5 px-2.5 rounded-lg border text-[11.5px] font-medium cursor-pointer transition-colors hover:border-[var(--accent-border)]"
                 style={{
-                  backgroundColor: 'var(--bg-input)',
                   borderColor: 'var(--border-subtle)',
                   color: 'var(--text-secondary)',
                 }}
               >
                 <AudioWaveform className="w-3.5 h-3.5 shrink-0" style={{ color: modeTintColor }} />
                 <span className="hidden sm:inline">Live Voice</span>
-              </motion.button>
+              </button>
             </div>
           </div>
 
-          {/* INNER HIGH-CONTRAST GLASS INPUT DECK */}
-          <div
-            className="relative rounded-[22px] border transition-colors duration-200 ultron-dock-glass"
-            style={{
-              borderColor: isFocused ? dockBorderColor : 'var(--border-subtle)',
-            }}
-          >
-            {/* Glowing Vertical Mode-Accent Laser Rail on Left Edge */}
-            <motion.span
-              aria-hidden="true"
-              animate={{
-                opacity: isFocused ? 1 : 0.65,
-                scaleY: isFocused ? 1 : 0.72,
-              }}
-              transition={{ duration: 0.22, ease: EASE_OUT_EXPO }}
-              className="pointer-events-none absolute left-0 top-4 bottom-4 w-[3px] rounded-r-full"
-              style={{
-                backgroundColor: modeTintColor,
-                boxShadow: `0 0 14px ${modeTintColor}`,
-              }}
-            />
-
-            {/* Strong Debate Prompt Emphasizer Clarifying Chips */}
-            <AnimatePresence initial={false}>
-              {mode === 'debate' &&
-                outputType === 'chat' &&
-                emphasizeChips.length > 0 &&
-                !isGenerating && (
-                  <motion.div
-                    key="debate-emphasize-chips"
-                    initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: -4 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: -4 }}
-                    transition={{ duration: 0.18, ease: EASE_OUT_EXPO }}
-                    className="px-4 pt-2.5 pb-1.5 border-b flex flex-wrap items-center gap-1.5"
-                    style={{ borderColor: 'var(--border-subtle)' }}
+          {/* Strong Debate Prompt Emphasizer Clarifying Chips */}
+          <AnimatePresence initial={false}>
+            {mode === 'debate' &&
+              outputType === 'chat' &&
+              emphasizeChips.length > 0 &&
+              !isGenerating && (
+                <motion.div
+                  key="debate-emphasize-chips"
+                  initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: -4 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: -4 }}
+                  transition={{ duration: 0.18, ease: EASE_OUT_EXPO }}
+                  className="px-4 pt-2.5 pb-1.5 border-b flex flex-wrap items-center gap-1.5"
+                  style={{ borderColor: 'var(--border-subtle)' }}
+                >
+                  <span
+                    className="text-[11px] font-medium mr-0.5 inline-flex items-center gap-1 shrink-0"
+                    style={{ color: '#A855F7' }}
                   >
-                    <span
-                      className="text-[11px] font-medium mr-0.5 inline-flex items-center gap-1 shrink-0"
-                      style={{ color: '#A855F7' }}
+                    <Scale className="w-3 h-3" />
+                    Council focus:
+                  </span>
+                  {emphasizeChips.map((chip, idx) => (
+                    <motion.button
+                      key={`${chip.label}-${idx}`}
+                      type="button"
+                      whileHover={prefersReducedMotion ? undefined : TACTILE_HOVER}
+                      whileTap={prefersReducedMotion ? undefined : TACTILE_TAP}
+                      transition={TACTILE_TRANSITION}
+                      onClick={() => onSelectEmphasizeChip?.(chip)}
+                      title={chip.focus}
+                      className="px-2.5 py-1 rounded-lg text-[11px] font-medium border transition-colors hover:bg-purple-500/15 cursor-pointer touch-manipulation"
+                      style={{
+                        borderColor: 'rgba(168, 85, 247, 0.36)',
+                        backgroundColor: 'rgba(168, 85, 247, 0.08)',
+                        color: 'var(--text-primary)',
+                      }}
                     >
-                      <Scale className="w-3 h-3" />
-                      Council focus:
-                    </span>
-                    {emphasizeChips.map((chip, idx) => (
-                      <motion.button
-                        key={`${chip.label}-${idx}`}
-                        type="button"
-                        whileHover={prefersReducedMotion ? undefined : TACTILE_HOVER}
-                        whileTap={prefersReducedMotion ? undefined : TACTILE_TAP}
-                        transition={TACTILE_TRANSITION}
-                        onClick={() => onSelectEmphasizeChip?.(chip)}
-                        title={chip.focus}
-                        className="px-2.5 py-1 rounded-full text-[11px] font-medium border transition-colors hover:bg-purple-500/15 cursor-pointer touch-manipulation"
-                        style={{
-                          borderColor: 'rgba(168, 85, 247, 0.38)',
-                          backgroundColor: 'rgba(168, 85, 247, 0.08)',
-                          color: 'var(--text-primary)',
-                        }}
-                      >
-                        {chip.label}
-                      </motion.button>
-                    ))}
-                    {onDismissEmphasizeChips && (
-                      <button
-                        type="button"
-                        onClick={onDismissEmphasizeChips}
-                        aria-label="Dismiss focus options"
-                        className="ml-auto p-1 rounded-full hover:bg-white/10 transition-colors cursor-pointer"
-                        style={{ color: 'var(--text-muted)' }}
-                      >
-                        <X className="w-3 h-3" />
-                      </button>
-                    )}
-                  </motion.div>
-                )}
-            </AnimatePresence>
+                      {chip.label}
+                    </motion.button>
+                  ))}
+                  {onDismissEmphasizeChips && (
+                    <button
+                      type="button"
+                      onClick={onDismissEmphasizeChips}
+                      aria-label="Dismiss focus options"
+                      className="ml-auto p-1 rounded-lg hover:bg-white/10 transition-colors cursor-pointer"
+                      style={{ color: 'var(--text-muted)' }}
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  )}
+                </motion.div>
+              )}
+          </AnimatePresence>
 
             {/* Image / Video Studio Options (only shown when Image or Video mode is active) */}
             <AnimatePresence initial={false}>
@@ -2242,13 +2146,6 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
                   ) : (
                     <Volume2 className="w-4 h-4 shrink-0" />
                   )}
-                  {autoVoiceMode !== 'off' && (
-                    <span
-                      aria-hidden="true"
-                      className="absolute -top-0.5 -right-0.5 w-2 h-2 rounded-full"
-                      style={{ backgroundColor: modeTintColor }}
-                    />
-                  )}
                 </motion.button>
 
                 <AnimatedMicButton
@@ -2275,9 +2172,8 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
                 />
               </div>
             </div>
-          </div>
         </div>
-      </motion.div>
+      </div>
 
       {/* Transient Voice Dictation or Attachment Limit Notice */}
       <AnimatePresence>

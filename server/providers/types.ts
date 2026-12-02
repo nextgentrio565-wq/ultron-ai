@@ -50,16 +50,20 @@ export type TaskKind =
  * (`transcribeAudioBuffer`, `synthesizeHumanSpeech`, `generateStudioImage`, `generateStudioVideo`, etc.)
  * rather than generic `streamChat()`.
  */
+export type AuxiliaryTextOperationKind =
+  | 'study_pack_generation'
+  | 'prompt_polish'
+  | 'style_training'
+  | 'memory_evolution'
+  | 'svg_diagram_generation'
+  | 'media_prompt_enhancement';
+
 export type DedicatedOperationKind =
   | 'audio_transcription'
   | 'speech_synthesis'
   | 'image_generation'
-  | 'svg_diagram_generation'
   | 'video_generation'
-  | 'study_pack_generation'
-  | 'prompt_polish'
-  | 'style_training'
-  | 'memory_evolution';
+  | AuxiliaryTextOperationKind;
 
 export type UltronWorkloadKind = TaskKind | DedicatedOperationKind;
 
@@ -265,6 +269,8 @@ export interface UnifiedChatRequest {
   lowLatency?: boolean;
   temperature?: number;
   maxTokens?: number;
+  responseMimeType?: 'application/json' | 'text/plain';
+  responseSchema?: Record<string, unknown>;
   signal: AbortSignal;
 }
 
@@ -349,6 +355,7 @@ export interface ProviderHealthSnapshot {
 
 export type CandidateRejectionReason =
   | 'model_not_registered'
+  | 'model_not_allowlisted'
   | 'model_disabled'
   | 'provider_not_configured'
   | 'adapter_unavailable'
@@ -362,6 +369,38 @@ export type CandidateRejectionReason =
   | 'context_window_exceeded'
   | 'output_budget_exceeded'
   | 'dedicated_pipeline_only';
+
+export interface ApprovedModelHealthReport {
+  modelId: string;
+  providerId: ProviderId;
+  modelOrigin: ModelOrigin;
+  displayName: string;
+  role: string;
+  registered: boolean;
+  v1Approved: boolean;
+  configured: boolean;
+  reachable: boolean | null;
+  tested: boolean;
+  verified: boolean;
+  verificationStatus: ModelVerificationStatus;
+  verifiedCapabilities: Partial<Record<CapabilityKey, ModelVerificationStatus>>;
+  modelCoolingDown: boolean;
+  modelCooldownUntil: number;
+  lastVerifiedAt: number | null;
+  lastProbeAt: number | null;
+  lastProbeLatencyMs: number | null;
+  lastErrorCode?: ProviderErrorCode;
+  actualModel?: string;
+}
+
+export interface ModelVerificationProbeSummary {
+  probedAt: number;
+  cached: boolean;
+  allApprovedVerified: boolean;
+  verifiedCount: number;
+  totalApproved: number;
+  models: ApprovedModelHealthReport[];
+}
 
 export interface RejectedCandidateTrace {
   provider: ProviderId;

@@ -189,6 +189,8 @@ async function main() {
       const registry = new ModelRegistry();
       const router = new ModelRouter({
         registry,
+        // Legacy 8-provider capability matrix test fixture
+        allowedChatModels: null,
         adapters: {
           gemini: createFakeAdapter('gemini', {
             configured: true,
@@ -270,6 +272,8 @@ async function main() {
       const registry = new ModelRegistry();
       const router = new ModelRouter({
         registry,
+        // Legacy fixture verifying sibling llama-3.3-70b-versatile isolation
+        allowedChatModels: null,
         adapters: {
           gemini: createFakeAdapter('gemini', { configured: true, defaultModel: 'gemini-4-hydrogen' }),
           openai: createFakeAdapter('openai', { configured: false }),
@@ -571,6 +575,8 @@ async function main() {
     'Strong Debate handles a failing council specialist seat gracefully without fabricating consensus',
     async () => {
       const debateRouter = new ModelRouter({
+        // Legacy multi-provider debate partial failure fixture (OpenAI/Grok/DeepSeek/Gemini)
+        allowedChatModels: null,
         adapters: {
           openai: createFakeAdapter('openai', { defaultModel: 'gpt-4o-mini' }),
           grok: createFakeAdapter('grok', {

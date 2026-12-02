@@ -785,21 +785,54 @@ export class GeminiAdapter implements LLMProviderAdapter {
     if (req.lowLatency) {
       config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
     }
+    if (req.responseMimeType) {
+      config.responseMimeType = req.responseMimeType;
+    }
+    if (req.responseSchema) {
+      config.responseSchema = req.responseSchema;
+    }
+    if (req.signal) {
+      config.abortSignal = req.signal;
+    }
 
     let fullText = '';
     let citations: GroundedCitation[] = [];
 
-    try {
-      const responseStream = await ai.models.generateContentStream({
-        model: requestedModel,
-        contents,
-        config,
-      });
+    let abortReject: ((err: Error) => void) | null = null;
+    const onSignalAbort = () => {
+      abortReject?.(new Error('Request aborted by client or timeout'));
+    };
+    const abortPromise = req.signal
+      ? new Promise<never>((_resolve, reject) => {
+          abortReject = reject;
+          if (req.signal.aborted) {
+            reject(new Error('Request aborted by client or timeout'));
+            return;
+          }
+          req.signal.addEventListener('abort', onSignalAbort, { once: true });
+        })
+      : null;
+    abortPromise?.catch(() => {});
 
-      for await (const chunk of responseStream) {
+    const raceWithAbort = <T>(p: Promise<T>): Promise<T> =>
+      abortPromise ? Promise.race([p, abortPromise]) : p;
+
+    try {
+      const responseStream = await raceWithAbort(
+        ai.models.generateContentStream({
+          model: requestedModel,
+          contents,
+          config,
+        }),
+      );
+
+      const iterator = responseStream[Symbol.asyncIterator]();
+      while (true) {
         if (req.signal?.aborted) {
-          throw new Error('Request aborted by client');
+          throw new Error('Request aborted by client or timeout');
         }
+        const { done, value: chunk } = await raceWithAbort(iterator.next());
+        if (done) break;
         const delta = sanitizeDeltaChunk(chunk.text ?? '');
         if (delta) {
           if (ttftMs === undefined) {
@@ -824,6 +857,10 @@ export class GeminiAdapter implements LLMProviderAdapter {
       }
     } catch (err) {
       throw normalizeProviderError('gemini', err, req.signal, requestedModel);
+    } finally {
+      if (req.signal) {
+        req.signal.removeEventListener('abort', onSignalAbort);
+      }
     }
 
     const trimmed = fullText.trim();

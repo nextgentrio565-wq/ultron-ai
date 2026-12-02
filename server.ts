@@ -39,6 +39,11 @@ import {
   redactSensitiveSecrets,
 } from './server/ledger.ts';
 import { resolveMediaAssetPath } from './server/mediaStore.ts';
+import { isApprovedV1ChatModel } from './server/providers/modelRegistry.ts';
+import type {
+  ApprovedModelHealthReport,
+  ModelVerificationProbeSummary,
+} from './server/providers/types.ts';
 import {
   analyzeSkillInjectionRisk,
   safeFetchText,
@@ -76,6 +81,7 @@ export interface ApiRouteTimeouts {
   fetchUrlMs: number;
   mediaImageMs: number;
   mediaVideoMs: number;
+  healthVerifyMs: number;
 }
 
 const DEFAULT_ROUTE_TIMEOUTS: ApiRouteTimeouts = {
@@ -91,6 +97,7 @@ const DEFAULT_ROUTE_TIMEOUTS: ApiRouteTimeouts = {
   fetchUrlMs: 15_000,
   mediaImageMs: 60_000,
   mediaVideoMs: 180_000,
+  healthVerifyMs: 20_000,
 };
 
 export interface ApiAppDeps {
@@ -109,6 +116,12 @@ export interface ApiAppDeps {
   safeFetchText: typeof safeFetchText;
   resolveMediaAssetPath: typeof resolveMediaAssetPath;
   createReadStream: typeof fs.createReadStream;
+  getApprovedModelsHealth?: () => ApprovedModelHealthReport[];
+  verifyApprovedModels?: (options?: {
+    force?: boolean;
+    signal?: AbortSignal;
+    timeoutMs?: number;
+  }) => Promise<ModelVerificationProbeSummary>;
 }
 
 function attachSseKeepalive(
@@ -267,6 +280,9 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
     const registry = getDefaultModelRegistry();
     const providers = getProvidersHealthMap();
     const providerSnapshots = router.getHealthSnapshots();
+    const approvedModels = deps.getApprovedModelsHealth
+      ? deps.getApprovedModelsHealth()
+      : router.getApprovedModelsHealth();
     const models = registry.listModels().map((m) => ({
       modelId: m.modelId,
       displayName: m.displayName,
@@ -275,6 +291,11 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
       isDynamicRoute: m.isDynamicRoute,
       executionMode: m.executionMode,
       enabled: m.enabled,
+      v1Approved: isApprovedV1ChatModel(m.providerId, m.modelId),
+      configured: providers[m.providerId],
+      tested: m.tested,
+      reachable: providers[m.providerId] ? m.reachable : false,
+      verified: m.verificationStatus === 'verified' && Boolean(m.lastVerifiedAt),
       speedClass: m.speedClass,
       qualityClass: m.qualityClass,
       supportedTasks: m.supportedTasks,
@@ -285,18 +306,64 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
       verificationStatus: m.verificationStatus,
       verifiedCapabilities: m.verifiedCapabilities,
       lastVerifiedAt: m.lastVerifiedAt,
+      lastProbeAt: m.lastProbeAt,
+      lastProbeLatencyMs: m.lastProbeLatencyMs,
       lastErrorCode: m.lastErrorCode,
     }));
     const telemetryStats = router.getAllModelPerformanceStats();
 
     res.json({
       ok: true,
+      v1Scope: {
+        enforced: router.getAllowedChatModelKeys() !== null,
+        approvedModelCount: approvedModels.length,
+        approvedModels,
+      },
       providers,
       providerSnapshots,
       models,
       telemetryStats,
     });
   });
+
+  // Bounded live verification probe across the four approved V1 models (secret-free, cached 60s unless force=true)
+  app.post('/api/health/verify', jsonSmall, asyncHandler(async (req, res) => {
+    const gate = await enforceEndpointGate(
+      req,
+      res,
+      'health_verify',
+      4,
+      'Too many model verification probes in the past minute. Please wait before retrying.',
+    );
+    if (!gate) return;
+
+    const force = req.body?.force === true;
+    const guard = createRequestAbortGuard(res, timeouts.healthVerifyMs);
+    try {
+      const verifyFn =
+        deps.verifyApprovedModels ??
+        ((opts) => getDefaultModelRouter().verifyApprovedModels(opts));
+      const summary = await verifyFn({
+        force,
+        signal: guard.signal,
+      });
+      if (!guard.clientAborted() && !res.headersSent) {
+        res.json({
+          ok: true,
+          ...summary,
+        });
+      }
+    } catch (err) {
+      if (guard.clientAborted() || res.headersSent) return;
+      if (guard.timedOut()) {
+        res.status(504).json({ error: 'Model verification probe timed out. Please try again.' });
+        return;
+      }
+      res.status(503).json({ error: sanitizeFriendlyError(err) });
+    } finally {
+      guard.cleanup();
+    }
+  }));
 
   // Exam & Concept Study Pack Generator
   app.post('/api/study-pack', jsonSmall, asyncHandler(async (req, res) => {
