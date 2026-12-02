@@ -73,6 +73,7 @@ export interface ExecuteTaskOptions extends ProviderStreamCallbacks {
   enableWebGrounding?: boolean;
   requireGroundedSearch?: boolean;
   preferGroundedSearch?: boolean;
+  requireImageInput?: boolean;
   lowLatency?: boolean;
   preferProvider?: ProviderId;
   excludeProviders?: ProviderId[];
@@ -962,6 +963,9 @@ export class ModelRouter {
         if (reqCap === 'web_search' && item.provider === 'gemini' && !item.useWebSearch) {
           effectiveState = 'unsupported';
         }
+        if (reqCap === 'input_image' && adapter.supportsImageAttachments === false) {
+          effectiveState = 'unsupported';
+        }
         if (effectiveState !== 'supported') {
           failedCap = { key: reqCap, state: effectiveState };
           break;
@@ -1245,10 +1249,15 @@ export class ModelRouter {
     }
 
     const hasImageAttachments = Boolean(
-      baseReq.attachments?.some((a) => a.isImage && a.content.startsWith('data:image/')),
+      opts.requireImageInput ||
+        baseReq.attachments?.some(
+          (a) =>
+            Boolean(a?.validatedImage) ||
+            Boolean(a?.isImage && typeof a.content === 'string' && a.content.startsWith('data:image/')),
+        ),
     );
     const hasDocumentAttachments = Boolean(
-      baseReq.attachments?.some((a) => !a.isImage && a.content.trim().length > 0),
+      baseReq.attachments?.some((a) => !a.isImage && !a.validatedImage && a.content.trim().length > 0),
     );
 
     const { candidates: allCandidates, trace } = this.selectCandidatesWithTrace(taskKind, {
@@ -1270,12 +1279,13 @@ export class ModelRouter {
       throw new ProviderError({
         provider: 'gemini',
         code:
-          opts.requireGroundedSearch || taskKind === 'grounded_search'
+          hasImageAttachments || opts.requireGroundedSearch || taskKind === 'grounded_search'
             ? 'unsupported_capability'
             : 'auth_error',
         retryable: false,
-        message:
-          opts.requireGroundedSearch || taskKind === 'grounded_search'
+        message: hasImageAttachments
+          ? 'No configured AI model with verified image understanding capability is currently available.'
+          : opts.requireGroundedSearch || taskKind === 'grounded_search'
             ? 'No configured AI provider with verified live web search capability is currently available.'
             : 'No configured AI providers are available to satisfy this request.',
       });

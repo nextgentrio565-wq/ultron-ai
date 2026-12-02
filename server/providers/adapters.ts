@@ -10,6 +10,11 @@ import {
   mergeUniqueCitations,
 } from '../contextBudget.ts';
 import {
+  MAX_IMAGE_BYTES,
+  parseDataUrlOrBase64,
+  validateImageBuffer,
+} from '../attachmentIngestion.ts';
+import {
   type AdapterCapabilities,
   type FetchLike,
   type LLMProviderAdapter,
@@ -794,7 +799,47 @@ export class GeminiAdapter implements LLMProviderAdapter {
     const ai = this.getClient();
 
     const userPrompt = req.prompt ?? req.userPrompt ?? '';
-    const contents = formatContentsForGemini(req.history, userPrompt) as Content[];
+    const inlineImages: Array<{ mimeType: string; data: string }> = [];
+    if (Array.isArray(req.attachments) && req.attachments.length > 0) {
+      for (const att of req.attachments) {
+        if (!att) continue;
+        if (att.validatedImage?.mimeType && att.validatedImage?.base64Data) {
+          inlineImages.push({
+            mimeType: att.validatedImage.mimeType,
+            data: att.validatedImage.base64Data,
+          });
+          continue;
+        }
+        if (att.isImage && typeof att.content === 'string' && att.content.startsWith('data:image/')) {
+          try {
+            const decoded = parseDataUrlOrBase64(att.content, MAX_IMAGE_BYTES, att.name);
+            const verified = validateImageBuffer(decoded.buffer, {
+              attachmentName: att.name,
+              declaredMime: decoded.declaredMime ?? att.mimeType,
+              maxBytes: MAX_IMAGE_BYTES,
+            });
+            inlineImages.push({
+              mimeType: verified.mimeType,
+              data: verified.base64Data,
+            });
+          } catch (imgErr) {
+            throw new ProviderError({
+              provider: 'gemini',
+              code: 'bad_request',
+              retryable: false,
+              modelId: requestedModel,
+              message: imgErr instanceof Error ? imgErr.message : 'Invalid image attachment',
+            });
+          }
+        }
+      }
+    }
+
+    const contents = formatContentsForGemini(
+      req.history,
+      userPrompt,
+      inlineImages.length > 0 ? inlineImages : undefined,
+    ) as Content[];
 
     const isGemini4 = requestedModel.startsWith('gemini-4');
     const config: Record<string, unknown> = {
@@ -1461,6 +1506,22 @@ export class GroqAdapter implements LLMProviderAdapter {
         retryable: false,
         authFailed: true,
         message: 'GROQ_API_KEY is not configured',
+      });
+    }
+    const hasImages = Boolean(
+      req.attachments?.some(
+        (a) =>
+          Boolean(a?.validatedImage) ||
+          Boolean(a?.isImage && typeof a.content === 'string' && a.content.startsWith('data:image/')),
+      ),
+    );
+    if (hasImages) {
+      throw new ProviderError({
+        provider: 'groq',
+        code: 'unsupported_capability',
+        retryable: false,
+        modelId: req.model || this.defaultModel,
+        message: 'Groq text-only models do not support image attachments.',
       });
     }
     return streamOpenAICompatibleChat({

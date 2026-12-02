@@ -1,4 +1,6 @@
 import {
+  type AttachmentContextReport,
+  type AttachmentPayload,
   auditGroundedResponseUrls,
   type ContextBudgetReport,
   detectInteractiveCanvasRequest,
@@ -11,6 +13,10 @@ import {
   type ResearchGroundingReport,
   validateAndCanonicalizeCitationUrl,
 } from '../contextBudget.ts';
+import {
+  AttachmentIngestionError,
+  ingestChatAttachments,
+} from '../attachmentIngestion.ts';
 import {
   sanitizeResponseMarkdown,
   sanitizeStreamDeltaChunk,
@@ -47,7 +53,7 @@ export interface OrchestratorChatPayload {
   roleName?: string;
   roleRules?: string;
   skills?: { name: string; content: string }[];
-  attachments?: { name: string; content: string; type: 'file' | 'url'; isImage?: boolean }[];
+  attachments?: AttachmentPayload[];
   personalIntelligence?: {
     interests?: string;
     learningStyle?: string;
@@ -69,6 +75,7 @@ export interface AdaptiveContextResult {
   budgetedHistory: HistoryItem[];
   contextualPrompt: string;
   budgetReport: ContextBudgetReport;
+  attachmentReport?: AttachmentContextReport;
   allowTables?: boolean;
 }
 
@@ -359,27 +366,49 @@ export class IntelligenceOrchestrator {
 
     if (isCancelled()) return;
 
+    let ingestedAttachments;
+    try {
+      ingestedAttachments = ingestChatAttachments(payload.attachments);
+    } catch (ingestErr) {
+      if (isCancelled()) return;
+      const msg =
+        ingestErr instanceof AttachmentIngestionError
+          ? ingestErr.message
+          : this.sanitizeFriendlyError(ingestErr);
+      safeSend('error', {
+        message: msg,
+        ...(ingestErr instanceof AttachmentIngestionError ? { code: ingestErr.code } : {}),
+      });
+      return;
+    }
+
+    const normalizedPayload: OrchestratorChatPayload = {
+      ...payload,
+      attachments: ingestedAttachments.attachments,
+    };
+    const hasValidatedImages = ingestedAttachments.validatedImages.length > 0;
+
     const requestInteractiveCanvas =
-      payload.mode !== 'fast' && detectInteractiveCanvasRequest(payload.prompt);
-    const explicitWebSearchRequested = payload.useWebSearch === true;
+      normalizedPayload.mode !== 'fast' &&
+      detectInteractiveCanvasRequest(normalizedPayload.prompt);
+    const explicitWebSearchRequested = normalizedPayload.useWebSearch === true;
     const heuristicWebGrounding =
-      payload.mode !== 'fast' &&
-      payload.useWebSearch !== false &&
+      normalizedPayload.mode !== 'fast' &&
+      normalizedPayload.useWebSearch !== false &&
       !requestInteractiveCanvas &&
-      needsWebGrounding(payload.prompt);
+      needsWebGrounding(normalizedPayload.prompt);
     const wantsWebGrounding = explicitWebSearchRequested || heuristicWebGrounding;
     const fastModeBlockedWebSearch =
-      payload.mode === 'fast' && explicitWebSearchRequested;
-    const allowTables = needsComparisonTable(payload.prompt);
+      normalizedPayload.mode === 'fast' && explicitWebSearchRequested;
+    const allowTables = needsComparisonTable(normalizedPayload.prompt);
 
-    let taskKind = classifyChatTask(payload, {
+    let taskKind = classifyChatTask(normalizedPayload, {
       enableWebGrounding: wantsWebGrounding,
       requestInteractiveCanvas,
     });
 
-    // Stage 10 + Phase 2A + Phase 3: Determine web grounding capability BEFORE building
-    // adaptive context so the live research quality prompt is actually injected when
-    // grounded search will run, and never injected when running ungrounded.
+    // Stage 10 + Phase 2A + Phase 3 + Phase 4: Determine web grounding & vision capability BEFORE
+    // building adaptive context so prompts and routing stay strictly truthful.
     let actuallyEnableWebSearch = false;
     let groundingUnavailable = false;
     if (fastModeBlockedWebSearch) {
@@ -388,12 +417,13 @@ export class IntelligenceOrchestrator {
     } else if (taskKind === 'grounded_search') {
       const initialGroundedCandidates = this.router.selectCandidates('grounded_search', {
         requireGroundedSearch: true,
+        hasImageAttachments: hasValidatedImages,
       });
       if (initialGroundedCandidates.length > 0) {
         actuallyEnableWebSearch = true;
       } else if (!explicitWebSearchRequested) {
         taskKind = classifyChatTask(
-          { ...payload, useWebSearch: false },
+          { ...normalizedPayload, useWebSearch: false },
           {
             enableWebGrounding: false,
             requestInteractiveCanvas,
@@ -408,7 +438,7 @@ export class IntelligenceOrchestrator {
       }
     }
 
-    const adaptive = this.buildAdaptiveContext(payload, {
+    const adaptive = this.buildAdaptiveContext(normalizedPayload, {
       requestInteractiveCanvas,
       allowTables,
       isDebateMode: false,
@@ -419,6 +449,7 @@ export class IntelligenceOrchestrator {
     if (taskKind === 'grounded_search' && actuallyEnableWebSearch) {
       const budgetedGroundedCandidates = this.router.selectCandidates('grounded_search', {
         requireGroundedSearch: true,
+        hasImageAttachments: hasValidatedImages,
         estimatedInputTokens: adaptive.budgetReport.estimatedContextTokens,
       });
       if (budgetedGroundedCandidates.length === 0 && !explicitWebSearchRequested) {
@@ -472,11 +503,13 @@ export class IntelligenceOrchestrator {
             systemInstruction: systemInstructionOverride ?? adaptive.systemInstruction,
             history: adaptive.budgetedHistory,
             prompt: adaptive.contextualPrompt,
+            attachments: normalizedPayload.attachments,
           },
           {
             enableWebGrounding: useGrounding,
             requireGroundedSearch: requireGrounding,
-            lowLatency: payload.mode === 'fast',
+            requireImageInput: hasValidatedImages,
+            lowLatency: normalizedPayload.mode === 'fast',
             estimatedInputTokens: adaptive.budgetReport.estimatedContextTokens,
             timeoutMs: normalPerAttemptTimeoutMs,
             parentSignal: normalGuard.signal,
@@ -528,7 +561,7 @@ export class IntelligenceOrchestrator {
               requestInteractiveCanvas,
             },
           );
-          const ungroundedAdaptive = this.buildAdaptiveContext(payload, {
+          const ungroundedAdaptive = this.buildAdaptiveContext(normalizedPayload, {
             requestInteractiveCanvas,
             allowTables,
             isDebateMode: false,
@@ -564,8 +597,30 @@ export class IntelligenceOrchestrator {
       const adapterSupportsGrounding = Boolean(
         execAdapter?.supportsWebSearch || execAdapter?.supportsWebGrounding,
       );
+      const adapterSupportsImages = Boolean(
+        execAdapter?.supportsImageAttachments !== false,
+      );
       const groundingRequested = wantsWebGrounding;
-      const attachedUrlSources = extractAttachedUrlSources(payload.attachments);
+      const attachedUrlSources = extractAttachedUrlSources(normalizedPayload.attachments);
+      const attachmentReport: AttachmentContextReport | undefined = adaptive.attachmentReport
+        ? {
+            ...adaptive.attachmentReport,
+            imageUnderstandingUsed: Boolean(hasValidatedImages && adapterSupportsImages),
+          }
+        : ingestedAttachments.attachments.length > 0
+          ? {
+              totalAttachments: ingestedAttachments.attachments.length,
+              validatedImagesCount: ingestedAttachments.validatedImages.length,
+              placeholderImagesCount: ingestedAttachments.placeholderImageNames.length,
+              documentsCount: ingestedAttachments.extractedDocumentCount,
+              urlsCount: ingestedAttachments.urlCount,
+              truncatedCount: 0,
+              omittedCount: 0,
+              imageUnderstandingUsed: Boolean(hasValidatedImages && adapterSupportsImages),
+              warnings: ingestedAttachments.warnings,
+              items: [],
+            }
+          : undefined;
 
       if (groundingRequested && actuallyEnableWebSearch && adapterSupportsGrounding) {
         citations = mergeUniqueCitations(citations, exec.result.citations);
@@ -721,6 +776,7 @@ export class IntelligenceOrchestrator {
         thinkingSteps,
         usedMemories: adaptive.usedMemories,
         contextBudget: adaptive.budgetReport,
+        ...(attachmentReport ? { attachmentReport } : {}),
         routingTrace: exec.routingTrace,
         groundingRequested,
         groundingUsed,
@@ -741,6 +797,7 @@ export class IntelligenceOrchestrator {
         fallbackUsed,
         usedMemories: adaptive.usedMemories,
         contextBudget: adaptive.budgetReport,
+        ...(attachmentReport ? { attachmentReport } : {}),
         citations,
         routingTrace: exec.routingTrace,
         groundingRequested,
@@ -785,19 +842,44 @@ export class IntelligenceOrchestrator {
 
     if (isCancelled()) return;
 
-    const allowTables = needsComparisonTable(payload.prompt);
-    const wantsWebGrounding =
-      payload.useWebSearch === true ||
-      (payload.useWebSearch !== false && needsWebGrounding(payload.prompt));
+    let ingestedAttachments;
+    try {
+      ingestedAttachments = ingestChatAttachments(payload.attachments);
+    } catch (ingestErr) {
+      if (isCancelled()) return;
+      const msg =
+        ingestErr instanceof AttachmentIngestionError
+          ? ingestErr.message
+          : this.sanitizeFriendlyError(ingestErr);
+      safeSend('error', {
+        message: msg,
+        ...(ingestErr instanceof AttachmentIngestionError ? { code: ingestErr.code } : {}),
+      });
+      return;
+    }
 
-    const ungroundedAdaptive = this.buildAdaptiveContext(payload, {
+    const normalizedPayload: OrchestratorChatPayload = {
+      ...payload,
+      attachments: ingestedAttachments.attachments,
+    };
+    const hasValidatedImages = ingestedAttachments.validatedImages.length > 0;
+    const textOnlyAttachments = ingestedAttachments.attachments.filter(
+      (a) => !a.validatedImage && !(a.isImage && a.content.startsWith('data:image/')),
+    );
+
+    const allowTables = needsComparisonTable(normalizedPayload.prompt);
+    const wantsWebGrounding =
+      normalizedPayload.useWebSearch === true ||
+      (normalizedPayload.useWebSearch !== false && needsWebGrounding(normalizedPayload.prompt));
+
+    const ungroundedAdaptive = this.buildAdaptiveContext(normalizedPayload, {
       requestInteractiveCanvas: false,
       allowTables,
       isDebateMode: true,
       enableWebGrounding: false,
     });
     const adaptive = wantsWebGrounding
-      ? this.buildAdaptiveContext(payload, {
+      ? this.buildAdaptiveContext(normalizedPayload, {
           requestInteractiveCanvas: false,
           allowTables,
           isDebateMode: true,
@@ -858,13 +940,16 @@ export class IntelligenceOrchestrator {
       history: HistoryItem[];
       maxTokens: number;
       enableWebGrounding?: boolean;
+      includeImageAttachments?: boolean;
     }): Promise<CouncilSeatResult> => {
       if (isCancelled()) {
         throw new Error('Request aborted');
       }
 
+      const seatHasImages = Boolean(params.includeImageAttachments && hasValidatedImages);
       const candidates = this.router.selectCandidates(params.taskKind, {
         preferGroundedSearch: Boolean(params.enableWebGrounding),
+        hasImageAttachments: seatHasImages,
         estimatedInputTokens: adaptive.budgetReport.estimatedContextTokens,
       });
       const initialModelLabel = candidates[0]?.label || 'Multi-Model Council';
@@ -884,17 +969,23 @@ export class IntelligenceOrchestrator {
         const seatBaseInstruction = params.enableWebGrounding
           ? groundedSpecialistSystemInstruction
           : specialistSystemInstruction;
+        const imageAccessNote =
+          hasValidatedImages && !seatHasImages
+            ? '\n[IMAGE ACCESS LIMITATION: You are a text-only council specialist and did NOT receive raw image pixels for the attached image(s). Analyze the text/logical framing only, NEVER claim to have seen the image, and leave visual inspection to the multimodal Fact & Code Verifier and Final Judge.]'
+            : '';
         const exec = await this.router.executeTask(
           params.taskKind,
           {
-            systemInstruction: `${seatBaseInstruction}\n\n${params.roleDirective}`,
+            systemInstruction: `${seatBaseInstruction}${imageAccessNote}\n\n${params.roleDirective}`,
             history: params.history,
             prompt: params.promptText,
+            attachments: seatHasImages ? normalizedPayload.attachments : textOnlyAttachments,
             maxTokens: params.maxTokens,
           },
           {
             enableWebGrounding: params.enableWebGrounding,
             preferGroundedSearch: Boolean(params.enableWebGrounding),
+            requireImageInput: seatHasImages,
             lowLatency: true,
             estimatedInputTokens: adaptive.budgetReport.estimatedContextTokens,
             timeoutMs: seatPerAttemptTimeoutMs,
@@ -1050,6 +1141,7 @@ export class IntelligenceOrchestrator {
           history: r1History,
           maxTokens: DEBATE_R1_SEAT_MAX_TOKENS,
           enableWebGrounding: wantsWebGrounding,
+          includeImageAttachments: hasValidatedImages,
         }),
       ]);
 
@@ -1204,6 +1296,7 @@ export class IntelligenceOrchestrator {
 
       const judgeCandidates = this.router.selectCandidates('debate_judge', {
         preferGroundedSearch: wantsWebGrounding,
+        hasImageAttachments: hasValidatedImages,
         estimatedInputTokens: adaptive.budgetReport.estimatedContextTokens,
       });
 
@@ -1224,10 +1317,12 @@ export class IntelligenceOrchestrator {
             systemInstruction: adaptive.systemInstruction,
             history: judgeHistory,
             prompt: judgePrompt,
+            attachments: normalizedPayload.attachments,
           },
           {
             enableWebGrounding: wantsWebGrounding,
             preferGroundedSearch: wantsWebGrounding,
+            requireImageInput: hasValidatedImages,
             lowLatency: false,
             estimatedInputTokens: adaptive.budgetReport.estimatedContextTokens,
             timeoutMs: judgePerAttemptTimeoutMs,
@@ -1272,6 +1367,7 @@ export class IntelligenceOrchestrator {
       const judgeGroundingSupported = Boolean(
         judgeAdapter?.supportsWebSearch || judgeAdapter?.supportsWebGrounding,
       );
+      const judgeImagesSupported = Boolean(judgeAdapter?.supportsImageAttachments !== false);
       const verifierSeats = [r1Verifier, ...r2Seats.filter((s) => s.id === 'verifier')];
       const verifierGroundingSupported = verifierSeats.some((s) => {
         if (s.failed || !s.provider) return false;
@@ -1279,7 +1375,26 @@ export class IntelligenceOrchestrator {
         return Boolean(adapter?.supportsWebSearch || adapter?.supportsWebGrounding);
       });
       const groundingRequested = wantsWebGrounding;
-      const attachedUrlSources = extractAttachedUrlSources(payload.attachments);
+      const attachedUrlSources = extractAttachedUrlSources(normalizedPayload.attachments);
+      const attachmentReport: AttachmentContextReport | undefined = adaptive.attachmentReport
+        ? {
+            ...adaptive.attachmentReport,
+            imageUnderstandingUsed: Boolean(hasValidatedImages && judgeImagesSupported),
+          }
+        : ingestedAttachments.attachments.length > 0
+          ? {
+              totalAttachments: ingestedAttachments.attachments.length,
+              validatedImagesCount: ingestedAttachments.validatedImages.length,
+              placeholderImagesCount: ingestedAttachments.placeholderImageNames.length,
+              documentsCount: ingestedAttachments.extractedDocumentCount,
+              urlsCount: ingestedAttachments.urlCount,
+              truncatedCount: 0,
+              omittedCount: 0,
+              imageUnderstandingUsed: Boolean(hasValidatedImages && judgeImagesSupported),
+              warnings: ingestedAttachments.warnings,
+              items: [],
+            }
+          : undefined;
 
       if (groundingRequested) {
         if (judgeGroundingSupported) {
@@ -1470,6 +1585,7 @@ export class IntelligenceOrchestrator {
         debateRounds: runRound2 ? 2 : 1,
         usedMemories: adaptive.usedMemories,
         contextBudget: adaptive.budgetReport,
+        ...(attachmentReport ? { attachmentReport } : {}),
         routingTrace: judgeExec.routingTrace,
         groundingRequested,
         groundingUsed,
@@ -1492,6 +1608,7 @@ export class IntelligenceOrchestrator {
         fallbackUsed: anyFallback,
         usedMemories: adaptive.usedMemories,
         contextBudget: adaptive.budgetReport,
+        ...(attachmentReport ? { attachmentReport } : {}),
         citations: allCitations,
         routingTrace: judgeExec.routingTrace,
         groundingRequested,

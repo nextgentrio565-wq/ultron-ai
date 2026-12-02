@@ -33,6 +33,14 @@ import {
   type VoiceStylePreset,
 } from './server/aiEngine.ts';
 import {
+  AttachmentIngestionError,
+  ephemeralAttachmentStore,
+  ingestChatAttachments,
+  ingestSingleAttachment,
+  type RawAttachmentInput,
+} from './server/attachmentIngestion.ts';
+import type { AttachmentPayload } from './server/contextBudget.ts';
+import {
   type CallerVerificationOptions,
   consumeEndpointRateLimit,
   type RateCheckResult,
@@ -83,6 +91,7 @@ export interface ApiRouteTimeouts {
   mediaImageMs: number;
   mediaVideoMs: number;
   healthVerifyMs: number;
+  attachmentExtractMs: number;
 }
 
 const DEFAULT_ROUTE_TIMEOUTS: ApiRouteTimeouts = {
@@ -99,6 +108,7 @@ const DEFAULT_ROUTE_TIMEOUTS: ApiRouteTimeouts = {
   mediaImageMs: 60_000,
   mediaVideoMs: 180_000,
   healthVerifyMs: 20_000,
+  attachmentExtractMs: 20_000,
 };
 
 export interface ApiAppDeps {
@@ -239,10 +249,11 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
     next();
   });
 
-  // Per-route JSON body size limits (replacing single global 8MB parser)
+  // Per-route JSON body size limits (preserving strict 1MB /api/chat cap; 8MB dedicated /api/attachments/extract)
   const jsonSmall = express.json({ limit: '128kb' });
   const jsonChat = express.json({ limit: '1mb' });
   const jsonAudio = express.json({ limit: '7mb' });
+  const jsonAttachment = express.json({ limit: '8mb' });
 
   // Express 4 async route wrapper so pre-try awaits (e.g. enforceEndpointGate) and unhandled promise rejections reach central error middleware
   const asyncHandler = (
@@ -450,16 +461,40 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
           .slice(0, 6)
       : [];
 
-    const attachments = Array.isArray(body.attachments)
-      ? body.attachments
-          .filter(
-            (a): a is { name: string; content: string; type: 'file' | 'url' } =>
-              typeof a?.name === 'string' &&
-              typeof a?.content === 'string' &&
-              (a?.type === 'file' || a?.type === 'url'),
-          )
-          .slice(0, 8)
-      : [];
+    let attachments: AttachmentPayload[] = [];
+    if (Array.isArray(body.attachments) && body.attachments.length > 0) {
+      // Strictly pick only allowed raw client fields (never trust client-provided validatedImage/format)
+      const rawAttachments: RawAttachmentInput[] = body.attachments.map((raw) => {
+        const rec = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+        return {
+          name: rec.name,
+          content: rec.content,
+          data: rec.data,
+          type: rec.type,
+          mimeType: rec.mimeType,
+          encoding: rec.encoding,
+          isImage: rec.isImage,
+          attachmentId: rec.attachmentId,
+        };
+      });
+      try {
+        const ingested = ingestChatAttachments(rawAttachments, {
+          callerKey: gate.caller.key,
+        });
+        attachments = ingested.attachments;
+      } catch (err) {
+        if (err instanceof AttachmentIngestionError) {
+          res.status(err.httpStatus).json({
+            error: err.message,
+            code: err.code,
+            ...(err.attachmentName ? { attachmentName: err.attachmentName } : {}),
+          });
+          return;
+        }
+        res.status(400).json({ error: sanitizeFriendlyError(err) });
+        return;
+      }
+    }
 
     const rawPi = body.personalIntelligence;
     const personalIntelligence: PersonalIntelligenceContext | undefined =
@@ -542,6 +577,91 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
           // Ignore broken pipe / reset socket during SSE teardown
         }
       }
+    }
+  }));
+
+  // Dedicated Image & Document Validation / Extraction Endpoint (PNG/JPEG/WebP/GIF, PDF, DOCX, text/code)
+  // Supports large binary uploads up to 4MB/image and 5MB/PDF or DOCX, returning a caller-scoped attachmentId
+  // that can be referenced safely from /api/chat without exceeding /api/chat's strict 1MB JSON limit.
+  app.post('/api/attachments/extract', jsonAttachment, asyncHandler(async (req, res) => {
+    const gate = await enforceEndpointGate(
+      req,
+      res,
+      'attachment_extract',
+      20,
+      'Attachment processing rate limit reached. Please wait a moment before uploading again.',
+    );
+    if (!gate) return;
+
+    const guard = createRequestAbortGuard(res, timeouts.attachmentExtractMs);
+    try {
+      const body = (req.body || {}) as Record<string, unknown>;
+      const rawInput: RawAttachmentInput = {
+        name: body.name,
+        content: body.content,
+        data: body.data,
+        type: body.type === 'url' ? 'url' : 'file',
+        mimeType: body.mimeType,
+        encoding: body.encoding,
+        isImage: body.isImage,
+      };
+
+      const { normalized, summary } = ingestSingleAttachment(rawInput, {
+        callerKey: gate.caller.key,
+        allowPlaceholderImages: false,
+      });
+
+      if (guard.clientAborted() || res.headersSent) return;
+
+      const storedBytes =
+        normalized.validatedImage?.byteSize ??
+        normalized.originalBytes ??
+        Buffer.byteLength(normalized.content, 'utf8');
+      const attachmentId = ephemeralAttachmentStore.put(gate.caller.key, normalized, storedBytes);
+
+      res.json({
+        ok: true,
+        attachmentId,
+        name: normalized.name,
+        kind: summary.kind,
+        mimeType: normalized.mimeType,
+        byteSize: summary.byteSize ?? storedBytes,
+        ...(normalized.validatedImage
+          ? {
+              width: normalized.validatedImage.width,
+              height: normalized.validatedImage.height,
+              sha256Prefix: normalized.validatedImage.sha256Prefix,
+              imageBytesDelivered: true,
+            }
+          : {
+              extractedText: normalized.content,
+              extractedChars: normalized.content.length,
+              ...(typeof normalized.pageCount === 'number'
+                ? { pageCount: normalized.pageCount }
+                : {}),
+              ...(typeof normalized.sectionCount === 'number'
+                ? { sectionCount: normalized.sectionCount }
+                : {}),
+            }),
+        warnings: summary.warnings ?? [],
+      });
+    } catch (err) {
+      if (guard.clientAborted() || res.headersSent) return;
+      if (guard.timedOut()) {
+        res.status(504).json({ error: 'Attachment processing timed out. Please try a smaller file.' });
+        return;
+      }
+      if (err instanceof AttachmentIngestionError) {
+        res.status(err.httpStatus).json({
+          error: err.message,
+          code: err.code,
+          ...(err.attachmentName ? { attachmentName: err.attachmentName } : {}),
+        });
+        return;
+      }
+      res.status(400).json({ error: sanitizeFriendlyError(err) });
+    } finally {
+      guard.cleanup();
     }
   }));
 

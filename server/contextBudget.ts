@@ -435,38 +435,295 @@ export function budgetConversationHistory<T extends { sender: 'user' | 'assistan
   };
 }
 
+export interface BudgetedAttachmentItem {
+  name: string;
+  type: 'file' | 'url';
+  kind: 'image' | 'image_placeholder' | 'pdf' | 'docx' | 'text' | 'code' | 'url';
+  mimeType?: string;
+  width?: number;
+  height?: number;
+  pageCount?: number;
+  sectionCount?: number;
+  originalChars: number;
+  includedChars: number;
+  omittedChars: number;
+  truncated: boolean;
+  omittedCompletely: boolean;
+  imageBytesDelivered?: boolean;
+  warnings?: string[];
+}
+
+export interface AttachmentBudgetResult {
+  formattedPromptPrefix: string;
+  totalTokens: number;
+  items: BudgetedAttachmentItem[];
+  truncatedCount: number;
+  omittedCount: number;
+  validatedImageCount: number;
+  placeholderImageCount: number;
+}
+
+/**
+ * Performs boundary-aware balanced extraction for large documents so key headings,
+ * opening context, page/section markers, and closing conclusions are preserved
+ * rather than blindly slicing off the end.
+ */
+function buildBalancedDocumentExcerpt(
+  text: string,
+  maxChars: number,
+): { excerpt: string; truncated: boolean; omittedChars: number } {
+  if (text.length <= maxChars) {
+    return { excerpt: text, truncated: false, omittedChars: 0 };
+  }
+
+  const headBudget = Math.max(400, Math.floor(maxChars * 0.55));
+  const tailBudget = Math.max(250, Math.floor(maxChars * 0.3));
+  const outlineBudget = Math.max(120, maxChars - headBudget - tailBudget - 220);
+
+  // Snap head end to a paragraph/line boundary when practical
+  let headEnd = headBudget;
+  const headBreak = text.lastIndexOf('\n', headBudget);
+  if (headBreak > Math.floor(headBudget * 0.7)) {
+    headEnd = headBreak;
+  }
+
+  // Snap tail start to a paragraph/line boundary when practical
+  let tailStart = Math.max(headEnd, text.length - tailBudget);
+  const tailBreak = text.indexOf('\n', tailStart);
+  if (tailBreak > 0 && tailBreak < text.length - Math.floor(tailBudget * 0.6)) {
+    tailStart = tailBreak + 1;
+  }
+
+  const headPart = text.slice(0, headEnd).trimEnd();
+  const middleRaw = text.slice(headEnd, tailStart);
+  const tailPart = text.slice(tailStart).trimStart();
+
+  // Extract page/section markers from the omitted middle span for navigation awareness
+  const middleMarkers: string[] = [];
+  if (outlineBudget > 80 && middleRaw.length > 0) {
+    const markerLines = middleRaw
+      .split('\n')
+      .map((l) => l.trim())
+      .filter((l) => /^(\[Page \d+\]|#{1,6}\s+\S)/.test(l));
+    let used = 0;
+    for (const marker of markerLines) {
+      if (used + marker.length + 3 > outlineBudget) break;
+      middleMarkers.push(marker);
+      used += marker.length + 3;
+    }
+  }
+
+  const omittedChars = Math.max(0, text.length - headPart.length - tailPart.length);
+  const coveragePct = Math.max(
+    1,
+    Math.min(99, Math.round(((headPart.length + tailPart.length) / text.length) * 100)),
+  );
+  const markerNote =
+    middleMarkers.length > 0
+      ? `\n[Omitted middle section/page markers: ${middleMarkers.join(' | ')}]`
+      : '';
+  const bridge = `\n\n…[Document truncated to fit context budget: included ${headPart.length + tailPart.length} of ${text.length} chars (~${coveragePct}% coverage); omitted ${omittedChars} middle chars.${markerNote}]\n\n`;
+
+  return {
+    excerpt: `${headPart}${bridge}${tailPart}`,
+    truncated: true,
+    omittedChars,
+  };
+}
+
 export function budgetAttachments(
-  attachments: { name: string; content: string; type: 'file' | 'url' }[] | undefined,
+  attachments: AttachmentPayload[] | undefined,
   tokenBudget = ATTACHMENTS_TOKEN_BUDGET,
-): { formattedPromptPrefix: string; totalTokens: number } {
+): AttachmentBudgetResult {
   if (!attachments || attachments.length === 0) {
-    return { formattedPromptPrefix: '', totalTokens: 0 };
+    return {
+      formattedPromptPrefix: '',
+      totalTokens: 0,
+      items: [],
+      truncatedCount: 0,
+      omittedCount: 0,
+      validatedImageCount: 0,
+      placeholderImageCount: 0,
+    };
   }
 
   const capped = attachments.slice(0, 8);
-  const perAttChars = Math.max(1200, Math.floor((tokenBudget * 4) / capped.length));
+  const textAttachments = capped.filter(
+    (a) => a && !a.validatedImage && !a.isPlaceholderOnly && !(a.isImage && a.content.startsWith('data:image/')),
+  );
+  const perTextAttChars =
+    textAttachments.length > 0
+      ? Math.max(1200, Math.floor((tokenBudget * 4) / textAttachments.length))
+      : tokenBudget * 4;
+
   const blocks: string[] = [];
+  const items: BudgetedAttachmentItem[] = [];
   let totalTokens = 0;
+  let truncatedCount = 0;
+  let omittedCount = 0;
+  let validatedImageCount = 0;
+  let placeholderImageCount = 0;
+  let imageIndex = 0;
 
   for (const att of capped) {
     if (!att || typeof att.content !== 'string') continue;
     const safeName = sanitizeBoundaryAttr(att.name || 'attachment', 140);
-    const rawSlice = att.content.slice(0, perAttChars);
-    const escapedBody = escapeUntrustedBoundary(rawSlice);
-    const truncatedNotice = att.content.length > perAttChars ? '\n…[truncated to fit context budget]' : '';
+
+    // 1. Validated multimodal image: NEVER dump base64 text into prompt; emit concise metadata reference
+    if (att.validatedImage) {
+      imageIndex += 1;
+      validatedImageCount += 1;
+      const metaBlock = `<attached_image index="${imageIndex}" name="${safeName}" mime="${att.validatedImage.mimeType}" dimensions="${att.validatedImage.width}x${att.validatedImage.height}" bytes="${att.validatedImage.byteSize}" />`;
+      blocks.push(metaBlock);
+      totalTokens += 258; // conservative vision tile token estimate
+      items.push({
+        name: att.name,
+        type: 'file',
+        kind: 'image',
+        mimeType: att.validatedImage.mimeType,
+        width: att.validatedImage.width,
+        height: att.validatedImage.height,
+        originalChars: 0,
+        includedChars: 0,
+        omittedChars: 0,
+        truncated: false,
+        omittedCompletely: false,
+        imageBytesDelivered: true,
+      });
+      continue;
+    }
+
+    // 2. Placeholder-only image (no real bytes): emit explicit honesty notice so model never hallucinates seeing it
+    if (att.isPlaceholderOnly) {
+      placeholderImageCount += 1;
+      const noteBlock = `<unverified_image_placeholder name="${safeName}">\nNo image bytes were attached for "${safeName}". Do NOT guess, invent, or pretend you visually inspected this image.\n</unverified_image_placeholder>`;
+      blocks.push(noteBlock);
+      totalTokens += estimateTokens(noteBlock);
+      items.push({
+        name: att.name,
+        type: 'file',
+        kind: 'image_placeholder',
+        mimeType: att.mimeType,
+        originalChars: att.content.length,
+        includedChars: 0,
+        omittedChars: att.content.length,
+        truncated: false,
+        omittedCompletely: true,
+        imageBytesDelivered: false,
+        warnings: att.extractionWarnings,
+      });
+      continue;
+    }
+
+    // 3. Guard against raw base64 image data URL accidentally passed without validatedImage
+    if (att.isImage && att.content.startsWith('data:image/')) {
+      imageIndex += 1;
+      const metaBlock = `<attached_image index="${imageIndex}" name="${safeName}" />`;
+      blocks.push(metaBlock);
+      totalTokens += 258;
+      items.push({
+        name: att.name,
+        type: 'file',
+        kind: 'image',
+        mimeType: att.mimeType,
+        originalChars: 0,
+        includedChars: 0,
+        omittedChars: 0,
+        truncated: false,
+        omittedCompletely: false,
+        imageBytesDelivered: true,
+      });
+      continue;
+    }
+
+    // 4. Document, code, text, or webpage attachment
+    const kind: BudgetedAttachmentItem['kind'] =
+      att.type === 'url'
+        ? 'url'
+        : att.format === 'pdf' || att.format === 'docx' || att.format === 'code'
+          ? att.format
+          : 'text';
+
+    const remainingTokens = Math.max(0, tokenBudget - totalTokens);
+    const remainingChars = remainingTokens * 4;
+    const effectiveCharCap =
+      blocks.length === 0
+        ? Math.min(perTextAttChars, Math.max(1200, tokenBudget * 4))
+        : Math.min(perTextAttChars, remainingChars);
+
+    if (blocks.length > 0 && remainingChars < 400) {
+      // Never silently drop: record explicit omission notice in prompt & report
+      omittedCount += 1;
+      const omittedNotice = `<omitted_file_attachment name="${safeName}" format="${kind}" originalChars="${att.content.length}">\n[Omitted from prompt because total attachment context budget (${tokenBudget} tokens) was exhausted. Do not guess its contents.]\n</omitted_file_attachment>`;
+      blocks.push(omittedNotice);
+      items.push({
+        name: att.name,
+        type: att.type,
+        kind,
+        mimeType: att.mimeType,
+        pageCount: att.pageCount,
+        sectionCount: att.sectionCount,
+        originalChars: att.content.length,
+        includedChars: 0,
+        omittedChars: att.content.length,
+        truncated: true,
+        omittedCompletely: true,
+        warnings: [
+          ...(att.extractionWarnings ?? []),
+          `Attachment "${att.name}" was omitted because the context token budget was exhausted.`,
+        ],
+      });
+      continue;
+    }
+
+    const balanced = buildBalancedDocumentExcerpt(att.content, Math.max(600, effectiveCharCap));
+    const escapedBody = escapeUntrustedBoundary(balanced.excerpt);
+    const metaAttrs = [
+      att.type === 'url' ? `source="${safeName}"` : `name="${safeName}"`,
+      att.format && att.type !== 'url' ? `format="${sanitizeBoundaryAttr(att.format, 24)}"` : '',
+      typeof att.pageCount === 'number' ? `pages="${att.pageCount}"` : '',
+      typeof att.sectionCount === 'number' ? `sections="${att.sectionCount}"` : '',
+    ]
+      .filter(Boolean)
+      .join(' ');
+
     const block =
       att.type === 'url'
-        ? `<untrusted_webpage_content source="${safeName}">\n${escapedBody}${truncatedNotice}\n</untrusted_webpage_content>`
-        : `<untrusted_file_attachment name="${safeName}">\n${escapedBody}${truncatedNotice}\n</untrusted_file_attachment>`;
+        ? `<untrusted_webpage_content ${metaAttrs}>\n${escapedBody}\n</untrusted_webpage_content>`
+        : `<untrusted_file_attachment ${metaAttrs}>\n${escapedBody}\n</untrusted_file_attachment>`;
+
     const cost = estimateTokens(block);
-    if (blocks.length > 0 && totalTokens + cost > tokenBudget) break;
     blocks.push(block);
     totalTokens += cost;
+
+    if (balanced.truncated) {
+      truncatedCount += 1;
+    }
+
+    items.push({
+      name: att.name,
+      type: att.type,
+      kind,
+      mimeType: att.mimeType,
+      pageCount: att.pageCount,
+      sectionCount: att.sectionCount,
+      originalChars: att.content.length,
+      includedChars: Math.max(0, att.content.length - balanced.omittedChars),
+      omittedChars: balanced.omittedChars,
+      truncated: balanced.truncated,
+      omittedCompletely: false,
+      warnings: att.extractionWarnings,
+    });
   }
 
   return {
     formattedPromptPrefix: blocks.join('\n\n'),
     totalTokens,
+    items,
+    truncatedCount,
+    omittedCount,
+    validatedImageCount,
+    placeholderImageCount,
   };
 }
 
@@ -915,11 +1172,43 @@ export interface ConversationTurnInput {
 
 export type HistoryItem = ConversationTurnInput;
 
+export interface ValidatedAttachmentImage {
+  mimeType: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif';
+  base64Data: string;
+  byteSize: number;
+  width: number;
+  height: number;
+  sha256Prefix?: string;
+}
+
 export interface AttachmentPayload {
   name: string;
   content: string;
   type: 'file' | 'url';
   isImage?: boolean;
+  mimeType?: string;
+  encoding?: 'base64' | 'utf8';
+  attachmentId?: string;
+  format?: 'pdf' | 'docx' | 'text' | 'code' | 'url' | 'image';
+  validatedImage?: ValidatedAttachmentImage;
+  pageCount?: number;
+  sectionCount?: number;
+  originalBytes?: number;
+  extractionWarnings?: string[];
+  isPlaceholderOnly?: boolean;
+}
+
+export interface AttachmentContextReport {
+  totalAttachments: number;
+  validatedImagesCount: number;
+  placeholderImagesCount: number;
+  documentsCount: number;
+  urlsCount: number;
+  truncatedCount: number;
+  omittedCount: number;
+  imageUnderstandingUsed: boolean;
+  warnings: string[];
+  items: BudgetedAttachmentItem[];
 }
 
 export interface SkillPayload {
@@ -942,9 +1231,13 @@ export interface AnthropicFormattedPayload {
   messages: AnthropicMessage[];
 }
 
+export type GeminiContentPart =
+  | { text: string }
+  | { inlineData: { mimeType: string; data: string } };
+
 export interface GeminiContentItem {
   role: 'user' | 'model';
-  parts: Array<{ text: string }>;
+  parts: GeminiContentPart[];
 }
 
 /**
@@ -1022,11 +1315,22 @@ export function formatMessagesForAnthropic(
 }
 
 /**
- * Formats a shared Ultron conversation history and current user prompt into Google Gemini `contents`.
+ * Formats a shared Ultron conversation history, current user prompt, and optional
+ * validated multimodal image parts into Google Gemini `contents`.
  */
 export function formatContentsForGemini(
   history: ConversationTurnInput[],
   currentPrompt: string,
+): Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }>;
+export function formatContentsForGemini(
+  history: ConversationTurnInput[],
+  currentPrompt: string,
+  inlineImages: Array<{ mimeType: string; data: string }> | undefined,
+): GeminiContentItem[];
+export function formatContentsForGemini(
+  history: ConversationTurnInput[],
+  currentPrompt: string,
+  inlineImages?: Array<{ mimeType: string; data: string }>,
 ): GeminiContentItem[] {
   const contents: GeminiContentItem[] = [];
 
@@ -1039,9 +1343,24 @@ export function formatContentsForGemini(
     });
   }
 
+  const userParts: GeminiContentPart[] = [];
+  if (inlineImages && inlineImages.length > 0) {
+    for (const img of inlineImages) {
+      if (img && img.mimeType && img.data) {
+        userParts.push({
+          inlineData: {
+            mimeType: img.mimeType,
+            data: img.data,
+          },
+        });
+      }
+    }
+  }
+  userParts.push({ text: currentPrompt });
+
   contents.push({
     role: 'user',
-    parts: [{ text: currentPrompt }],
+    parts: userParts,
   });
 
   return contents;
