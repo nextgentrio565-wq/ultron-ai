@@ -228,6 +228,15 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
   const jsonChat = express.json({ limit: '1mb' });
   const jsonAudio = express.json({ limit: '7mb' });
 
+  // Express 4 async route wrapper so pre-try awaits (e.g. enforceEndpointGate) and unhandled promise rejections reach central error middleware
+  const asyncHandler = (
+    fn: (req: express.Request, res: express.Response, next: express.NextFunction) => Promise<unknown>,
+  ): express.RequestHandler => {
+    return (req, res, next) => {
+      Promise.resolve(fn(req, res, next)).catch(next);
+    };
+  };
+
   async function enforceEndpointGate(
     req: express.Request,
     res: express.Response,
@@ -288,7 +297,7 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
   });
 
   // Exam & Concept Study Pack Generator
-  app.post('/api/study-pack', jsonSmall, async (req, res) => {
+  app.post('/api/study-pack', jsonSmall, asyncHandler(async (req, res) => {
     const gate = await enforceEndpointGate(
       req,
       res,
@@ -329,10 +338,10 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
     } finally {
       guard.cleanup();
     }
-  });
+  }));
 
   // Streaming Chat & 4-AI Strong Debate Endpoint (SSE)
-  app.post('/api/chat', jsonChat, async (req, res) => {
+  app.post('/api/chat', jsonChat, asyncHandler(async (req, res) => {
     const gate = await enforceEndpointGate(
       req,
       res,
@@ -449,10 +458,10 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
         res.end();
       }
     }
-  });
+  }));
 
   // Audio Transcription Backup Endpoint (MediaRecorder -> Gemini) — Rate-Limited & Timeout-Bounded
-  app.post('/api/transcribe', jsonAudio, async (req, res) => {
+  app.post('/api/transcribe', jsonAudio, asyncHandler(async (req, res) => {
     const gate = await enforceEndpointGate(
       req,
       res,
@@ -491,10 +500,10 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
     } finally {
       guard.cleanup();
     }
-  });
+  }));
 
   // Fast Smart Prompt Editor, Auto-Fix & Strong Debate Prompt Emphasizer Endpoint
-  app.post('/api/polish-prompt', jsonSmall, async (req, res) => {
+  app.post('/api/polish-prompt', jsonSmall, asyncHandler(async (req, res) => {
     const gate = await enforceEndpointGate(
       req,
       res,
@@ -537,10 +546,10 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
     } finally {
       guard.cleanup();
     }
-  });
+  }));
 
   // Interactive Response Style Trainer Endpoint (distills user coaching or ideal examples into permanent rules)
-  app.post('/api/train-style', jsonSmall, async (req, res) => {
+  app.post('/api/train-style', jsonSmall, asyncHandler(async (req, res) => {
     const gate = await enforceEndpointGate(
       req,
       res,
@@ -589,10 +598,10 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
     } finally {
       guard.cleanup();
     }
-  });
+  }));
 
   // Non-blocking Autonomous Self-Learning & Memory Consolidation Endpoint (auth + rate limit enforced BEFORE early return)
-  app.post('/api/evolve-memory', jsonSmall, async (req, res) => {
+  app.post('/api/evolve-memory', jsonSmall, asyncHandler(async (req, res) => {
     const gate = await enforceEndpointGate(
       req,
       res,
@@ -664,7 +673,7 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
     } finally {
       guard.cleanup();
     }
-  });
+  }));
 
   // Dedicated generous per-caller sliding-window rate limit for neural TTS chunks (60/min)
   const ALLOWED_SPEAKER_IDS = new Set<CouncilMemberId>([
@@ -676,7 +685,7 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
   ]);
 
   // Human-like Neural Text-to-Speech Endpoint (Gemini 3.8 TTS -> 24kHz WAV)
-  app.post('/api/tts', jsonSmall, async (req, res) => {
+  app.post('/api/tts', jsonSmall, asyncHandler(async (req, res) => {
     const gate = await enforceEndpointGate(
       req,
       res,
@@ -740,7 +749,7 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
     } finally {
       guard.cleanup();
     }
-  });
+  }));
 
   const ALLOWED_IMAGE_ASPECTS = new Set<ImageAspectRatio>(['16:9', '1:1', '9:16', '4:3']);
   const ALLOWED_IMAGE_STYLES = new Set<ImageStylePreset>([
@@ -758,15 +767,6 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
     'natural-handheld',
     'time-lapse',
   ]);
-
-  // Helper for Express 4 async route error wrapping
-  const asyncHandler = (
-    fn: (req: express.Request, res: express.Response, next: express.NextFunction) => Promise<unknown>,
-  ) => {
-    return (req: express.Request, res: express.Response, next: express.NextFunction) => {
-      fn(req, res, next).catch(next);
-    };
-  };
 
   // Serve cached HD image & MP4 binary assets with Range support, auth fail-closed check & rate limiting
   app.get(
@@ -842,7 +842,7 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
   );
 
   // Image & Diagram Creation Studio Endpoint (supports JSON and SSE progress streaming)
-  app.post('/api/media/image', jsonSmall, async (req, res) => {
+  app.post('/api/media/image', jsonSmall, asyncHandler(async (req, res) => {
     const gate = await enforceEndpointGate(
       req,
       res,
@@ -979,10 +979,10 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
     } finally {
       guard.cleanup();
     }
-  });
+  }));
 
   // Video Creation Studio Endpoint (Omni Flash + async polling + SSE progress streaming)
-  app.post('/api/media/video', jsonSmall, async (req, res) => {
+  app.post('/api/media/video', jsonSmall, asyncHandler(async (req, res) => {
     const gate = await enforceEndpointGate(
       req,
       res,
@@ -1117,10 +1117,10 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
     } finally {
       guard.cleanup();
     }
-  });
+  }));
 
   // Dynamic GitHub Skill Loader Endpoint (SSRF-Hardened + Rate-Limited + Timeout-Bounded + Injection Scan)
-  app.post('/api/fetch-skill', jsonSmall, async (req, res) => {
+  app.post('/api/fetch-skill', jsonSmall, asyncHandler(async (req, res) => {
     const gate = await enforceEndpointGate(
       req,
       res,
@@ -1176,10 +1176,10 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
     } finally {
       guard.cleanup();
     }
-  });
+  }));
 
   // Web URL Reader Connector Endpoint (SSRF-Hardened + Rate-Limited + Timeout-Bounded)
-  app.post('/api/fetch-url', jsonSmall, async (req, res) => {
+  app.post('/api/fetch-url', jsonSmall, asyncHandler(async (req, res) => {
     const gate = await enforceEndpointGate(
       req,
       res,
@@ -1232,9 +1232,15 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
     } finally {
       guard.cleanup();
     }
+  }));
+
+  // Ensure unmatched /api/* routes return JSON 404 and never fall through to the SPA catch-all
+  app.all('/api/*', (_req, res) => {
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.status(404).json({ error: 'API endpoint not found.' });
   });
 
-  // Clean JSON error middleware for body-parser 413 (Payload Too Large) and 400 (Malformed JSON)
+  // Clean JSON error middleware for body-parser 413 (Payload Too Large), 400 (Malformed JSON), and async route rejections
   app.use(
     (
       err: Error & { status?: number; statusCode?: number; type?: string },
@@ -1276,12 +1282,6 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
 
 async function startServer() {
   const app = createApiApp();
-
-  // Ensure unmatched /api/* routes return JSON 404 and never fall through to the SPA catch-all
-  app.all('/api/*', (_req, res) => {
-    res.setHeader('Content-Type', 'application/json; charset=utf-8');
-    res.status(404).json({ error: 'API endpoint not found.' });
-  });
 
   const isProd = process.env.NODE_ENV === 'production';
   if (!isProd) {
