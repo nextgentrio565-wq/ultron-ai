@@ -1,4 +1,4 @@
-export type ChatMode = 'normal' | 'debate';
+export type ChatMode = 'normal' | 'fast' | 'debate';
 export type OutputType = 'chat' | 'image' | 'video';
 export type MediaType = 'none' | 'image' | 'svg' | 'video' | 'canvas';
 export type DrawerType = 'roles' | 'skills' | 'connectors' | 'drive' | null;

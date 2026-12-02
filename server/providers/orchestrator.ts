@@ -6,18 +6,18 @@ import {
   type HistoryItem,
   mergeUniqueCitations,
   needsWebGrounding,
-} from '../contextBudget';
+} from '../contextBudget.ts';
 import {
   sanitizeResponseMarkdown,
   sanitizeStreamDeltaChunk,
-} from '../../src/lib/cleanText';
-import { needsComparisonTable } from '../../src/lib/responseActions';
-import { type ModelRouter, defaultModelRouter } from './router';
+} from '../../src/lib/cleanText.ts';
+import { needsComparisonTable } from '../../src/lib/responseActions.ts';
+import { type ModelRouter, defaultModelRouter } from './router.ts';
 import type {
   ProviderId,
   RoutingDecisionTrace,
   TaskKind,
-} from './types';
+} from './types.ts';
 
 export type CouncilMemberId = 'logic' | 'challenger' | 'verifier' | 'judge' | 'fast';
 

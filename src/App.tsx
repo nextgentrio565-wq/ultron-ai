@@ -52,6 +52,7 @@ import {
   deleteCloudPublicShare,
   deleteCloudSkill,
   deleteCloudThread,
+  ensureCloudThreadForWrite,
   ensureUserProfile,
   fetchPublicShareSnapshot,
   fetchThreadMessagesOnce,
@@ -176,6 +177,7 @@ import { ExportThreadMenu } from './components/ExportThreadMenu';
 import {
   FrontQuickActionPayload,
   InteractiveFrontPage,
+  ThemeOriginPoint,
   VisualFrontMode,
 } from './components/InteractiveFrontPage';
 import {
@@ -296,6 +298,9 @@ export default function App() {
   const [threads, setThreads] = useState<ChatThread[]>([]);
   const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
   const [messagesByThread, setMessagesByThread] = useState<Record<string, ChatMessage[]>>({});
+  const activeAuthUidRef = useRef<string | null>(null);
+  const cloudThreadIdsRef = useRef<Set<string>>(new Set());
+  const pendingCloudThreadIdsRef = useRef<Set<string>>(new Set());
   const [customRoles, setCustomRoles] = useState<RoleItem[]>([]);
   const [savedSkills, setSavedSkills] = useState<SkillItem[]>([]);
   const [builtInSkillStates, setBuiltInSkillStates] = useState<Record<string, boolean>>({});
@@ -375,6 +380,7 @@ export default function App() {
   const isEvolvingMemoryRef = useRef(false);
   const prevThemeRef = useRef<ThemeId>(settings.theme);
   const themeCrossfadeTimerRef = useRef<number | null>(null);
+  const themeOriginRef = useRef<ThemeOriginPoint | null>(null);
   const recentlyCompletedTimerRef = useRef<number | null>(null);
   const [debateEmphasizeChips, setDebateEmphasizeChips] = useState<
     Array<{ label: string; focus: string }>
@@ -402,12 +408,24 @@ export default function App() {
     key: number;
     fromBg: string;
     fromGlow: string;
+    toGlow: string;
+    originX: number;
+    originY: number;
+    rippleSize: number;
   } | null>(null);
   const [autoFixOnSend, setAutoFixOnSend] = useState<boolean>(() => {
     try {
       return window.localStorage.getItem('ultron_ai_autofix_send_v1') === 'true';
     } catch {
       return false;
+    }
+  });
+  const [mentorCardsEnabled, setMentorCardsEnabled] = useState<boolean>(() => {
+    try {
+      const saved = window.localStorage.getItem('ultron_ai_mentor_cards_v1');
+      return saved === null ? true : saved === 'true';
+    } catch {
+      return true;
     }
   });
   const [isPolishingPrompt, setIsPolishingPrompt] = useState(false);
@@ -471,6 +489,18 @@ export default function App() {
 
       if (!reducedMotion) {
         const outgoingMeta = THEMES.find((t) => t.id === prevTheme);
+        const incomingMeta = THEMES.find((t) => t.id === settings.theme);
+        const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
+        const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
+        const originX = themeOriginRef.current?.x ?? vw / 2;
+        const originY = themeOriginRef.current?.y ?? vh / 2;
+        themeOriginRef.current = null;
+        const maxDist = Math.hypot(
+          Math.max(originX, vw - originX),
+          Math.max(originY, vh - originY),
+        );
+        const rippleSize = Math.max(320, Math.ceil(maxDist * 2.15));
+
         if (themeCrossfadeTimerRef.current) {
           window.clearTimeout(themeCrossfadeTimerRef.current);
         }
@@ -479,13 +509,19 @@ export default function App() {
           key: Date.now(),
           fromBg: outgoingMeta?.swatches[0] || '#090A0F',
           fromGlow: outgoingMeta?.defaultGlow || '#F43F5E',
+          toGlow: incomingMeta?.defaultGlow || settings.coreGlowColor || '#F43F5E',
+          originX,
+          originY,
+          rippleSize,
         });
 
         themeCrossfadeTimerRef.current = window.setTimeout(() => {
           root.classList.remove('theme-crossfading');
           setThemeCrossfade(null);
           themeCrossfadeTimerRef.current = null;
-        }, 360);
+        }, 560);
+      } else {
+        themeOriginRef.current = null;
       }
 
       prevThemeRef.current = settings.theme;
@@ -544,6 +580,9 @@ export default function App() {
     if (!authReady) return;
 
     if (!user) {
+      activeAuthUidRef.current = null;
+      cloudThreadIdsRef.current.clear();
+      pendingCloudThreadIdsRef.current.clear();
       const guest = loadGuestWorkspace();
       setThreads(guest.threads);
       setMessagesByThread(guest.messagesByThread);
@@ -556,6 +595,22 @@ export default function App() {
       return;
     }
 
+    // Clear stale guest or previous-account workspace state on sign-in / account switch
+    // so a non-existent guest thread ID can never be updated or receive cloud messages.
+    if (activeAuthUidRef.current !== user.uid) {
+      activeAuthUidRef.current = user.uid;
+      cloudThreadIdsRef.current.clear();
+      pendingCloudThreadIdsRef.current.clear();
+      setActiveThreadId(null);
+      setThreads([]);
+      setMessagesByThread({});
+      setCustomRoles([]);
+      setSavedSkills([]);
+      setPublicShares([]);
+      setRetryCard(null);
+      setErrorBanner('');
+    }
+
     let cancelled = false;
     void ensureUserProfile(user);
     void loadCloudUserSettings(user.uid).then((cloudSettings) => {
@@ -563,7 +618,19 @@ export default function App() {
     });
 
     const unsubThreads = subscribeUserThreads(user.uid, (list) => {
-      if (!cancelled) setThreads(list);
+      if (cancelled) return;
+      const nextCloudIds = new Set(list.map((t) => t.id));
+      for (const id of nextCloudIds) {
+        pendingCloudThreadIdsRef.current.delete(id);
+      }
+      for (const pendingId of pendingCloudThreadIdsRef.current) {
+        nextCloudIds.add(pendingId);
+      }
+      cloudThreadIdsRef.current = nextCloudIds;
+      setThreads(list);
+      setActiveThreadId((curr) =>
+        curr && !nextCloudIds.has(curr) ? null : curr,
+      );
     });
     const unsubRoles = subscribeCustomRoles(user.uid, (list) => {
       if (!cancelled) setCustomRoles(list);
@@ -804,12 +871,28 @@ export default function App() {
   // Subscribe to active thread messages in Cloud Firestore
   useEffect(() => {
     if (!authReady || !user || !activeThreadId) return;
-    const unsub = subscribeThreadMessages(user.uid, activeThreadId, (msgs) => {
-      indexedSearchThreadsRef.current.add(activeThreadId);
-      setMessagesByThread((prev) => ({
-        ...prev,
-        [activeThreadId]: msgs,
-      }));
+    if (
+      !cloudThreadIdsRef.current.has(activeThreadId) &&
+      !pendingCloudThreadIdsRef.current.has(activeThreadId)
+    ) {
+      return;
+    }
+    const subscribedThreadId = activeThreadId;
+    const unsub = subscribeThreadMessages(user.uid, subscribedThreadId, (msgs) => {
+      indexedSearchThreadsRef.current.add(subscribedThreadId);
+      setMessagesByThread((prev) => {
+        if (
+          msgs.length === 0 &&
+          isGeneratingRef.current &&
+          (prev[subscribedThreadId]?.length ?? 0) > 0
+        ) {
+          return prev;
+        }
+        return {
+          ...prev,
+          [subscribedThreadId]: msgs,
+        };
+      });
     });
     return () => unsub();
   }, [authReady, user, activeThreadId]);
@@ -1295,6 +1378,8 @@ export default function App() {
       setActiveThreadId(null);
     }
     if (user) {
+      cloudThreadIdsRef.current.delete(id);
+      pendingCloudThreadIdsRef.current.delete(id);
       await deleteCloudThread(user.uid, id);
     } else {
       setThreads((prev) => prev.filter((t) => t.id !== id));
@@ -1311,7 +1396,12 @@ export default function App() {
       prev.map((t) => (t.id === id ? { ...t, label } : t)),
     );
     if (user) {
-      await updateCloudThread(id, { label });
+      if (!cloudThreadIdsRef.current.has(id)) return;
+      try {
+        await updateCloudThread(id, { label });
+      } catch {
+        setErrorBanner('Could not update thread label in Cloud History. Please try again.');
+      }
     }
   };
 
@@ -1543,7 +1633,30 @@ export default function App() {
       const now = Date.now();
       let targetThreadId = activeThreadId;
 
-      if (!targetThreadId) {
+      if (user) {
+        try {
+          const ensured = await ensureCloudThreadForWrite({
+            id: targetThreadId,
+            ownerId,
+            title: `Study Pack: ${pack.topic}`.slice(0, 62),
+            mode: 'normal',
+            outputType: 'chat',
+            roleId: activeRole.id,
+            existsInCloud: Boolean(targetThreadId && cloudThreadIdsRef.current.has(targetThreadId)),
+          });
+          targetThreadId = ensured.threadId;
+          cloudThreadIdsRef.current.add(targetThreadId);
+          if (ensured.created) {
+            pendingCloudThreadIdsRef.current.add(targetThreadId);
+          }
+          if (targetThreadId !== activeThreadId) {
+            setActiveThreadId(targetThreadId);
+          }
+        } catch {
+          setErrorBanner('Could not save Study Pack to Cloud History. Please try again.');
+          return;
+        }
+      } else if (!targetThreadId) {
         targetThreadId = generateSafeId('thread');
         const newThread: ChatThread = {
           id: targetThreadId,
@@ -1556,11 +1669,7 @@ export default function App() {
           updatedAt: now,
         };
         setActiveThreadId(targetThreadId);
-        if (user) {
-          await createCloudThread(newThread);
-        } else {
-          setThreads((prev) => [newThread, ...prev]);
-        }
+        setThreads((prev) => [newThread, ...prev]);
       }
 
       const mdSections = [
@@ -1604,7 +1713,11 @@ export default function App() {
         [targetThreadId!]: [...(prev[targetThreadId!] || []), studyMsg],
       }));
       if (user) {
-        await createCloudMessage(studyMsg);
+        try {
+          await createCloudMessage(studyMsg);
+        } catch {
+          setErrorBanner('Study Pack inserted locally, but could not sync to Cloud History.');
+        }
       }
       setStudyPackOpen(false);
     },
@@ -1842,11 +1955,36 @@ export default function App() {
 
       const ownerId = user ? user.uid : 'guest';
       const now = Date.now();
+      const autoTitle = trimmed.replace(/\s+/g, ' ').slice(0, 62);
       let targetThreadId = activeThreadId;
 
-      if (!targetThreadId) {
+      if (user) {
+        try {
+          const ensured = await ensureCloudThreadForWrite({
+            id: targetThreadId,
+            ownerId,
+            title: autoTitle,
+            mode: useMode,
+            outputType: useOutput,
+            roleId: selectedRole.id,
+            existsInCloud: Boolean(targetThreadId && cloudThreadIdsRef.current.has(targetThreadId)),
+          });
+          targetThreadId = ensured.threadId;
+          cloudThreadIdsRef.current.add(targetThreadId);
+          if (ensured.created) {
+            pendingCloudThreadIdsRef.current.add(targetThreadId);
+          }
+          if (targetThreadId !== activeThreadId) {
+            setActiveThreadId(targetThreadId);
+          }
+        } catch {
+          setErrorBanner(
+            'Could not save this conversation to Cloud History. Please refresh or sign in again.',
+          );
+          return;
+        }
+      } else if (!targetThreadId) {
         targetThreadId = generateSafeId('thread');
-        const autoTitle = trimmed.replace(/\s+/g, ' ').slice(0, 62);
         const newThread: ChatThread = {
           id: targetThreadId,
           ownerId,
@@ -1858,17 +1996,7 @@ export default function App() {
           updatedAt: now,
         };
         setActiveThreadId(targetThreadId);
-        if (user) {
-          await createCloudThread(newThread);
-        } else {
-          setThreads((prev) => [newThread, ...prev]);
-        }
-      } else if (user) {
-        void updateCloudThread(targetThreadId, {
-          mode: useMode,
-          outputType: useOutput,
-          roleId: selectedRole.id,
-        });
+        setThreads((prev) => [newThread, ...prev]);
       } else {
         setThreads((prev) =>
           prev
@@ -1925,7 +2053,13 @@ export default function App() {
         }
 
         if (user) {
-          await createCloudMessage(userMsg);
+          try {
+            await createCloudMessage(userMsg);
+          } catch {
+            setErrorBanner(
+              'Message could not sync to Cloud History, continuing response in this session.',
+            );
+          }
         }
       }
 
@@ -1955,7 +2089,11 @@ export default function App() {
         }, 1400);
 
         if (user) {
-          await createCloudMessage(finalMsg);
+          try {
+            await createCloudMessage(finalMsg);
+          } catch {
+            setErrorBanner('Reply completed locally, but could not sync to Cloud History.');
+          }
         }
 
         // Auto-Voiceover or Live Voice Orb spoken response (skip duplicate playback if incremental streaming speech already handled this turn)
@@ -2207,7 +2345,12 @@ export default function App() {
       }
 
       // --- CHAT / 2-ROUND COUNCIL LIVE CHAT + FINAL ANALYZER SSE STREAMING FLOW ---
-      const initialLabel = useMode === 'debate' ? 'Council Live Chat · 2 Rounds' : '⚡ Fast';
+      const initialLabel =
+        useMode === 'debate'
+          ? 'Council Live Chat · 2 Rounds'
+          : useMode === 'fast'
+            ? '⚡ Fast'
+            : 'Normal';
       setStreamingMsg({
         id: assistantId,
         thinkingLabel: initialLabel,
@@ -2817,15 +2960,24 @@ export default function App() {
       }));
 
       setActiveSelection(null);
-      setMessagesByThread((prev) => ({ ...prev, [newThreadId]: copiedMessages }));
-      setActiveThreadId(newThreadId);
 
       if (user) {
-        await createCloudThread(newThread);
-        for (const msg of copiedMessages) {
-          await createCloudMessage(msg);
+        try {
+          await createCloudThread(newThread);
+          cloudThreadIdsRef.current.add(newThreadId);
+          pendingCloudThreadIdsRef.current.add(newThreadId);
+          setMessagesByThread((prev) => ({ ...prev, [newThreadId]: copiedMessages }));
+          setActiveThreadId(newThreadId);
+          for (const msg of copiedMessages) {
+            await createCloudMessage(msg);
+          }
+        } catch {
+          setErrorBanner('Could not create branched conversation in Cloud History. Please try again.');
+          return;
         }
       } else {
+        setMessagesByThread((prev) => ({ ...prev, [newThreadId]: copiedMessages }));
+        setActiveThreadId(newThreadId);
         setThreads((prev) => [newThread, ...prev]);
       }
 
@@ -2844,6 +2996,45 @@ export default function App() {
       // Ignore storage errors in restricted environments
     }
   }, []);
+
+  const handleToggleMentorCards = useCallback((val: boolean) => {
+    setMentorCardsEnabled(val);
+    try {
+      window.localStorage.setItem('ultron_ai_mentor_cards_v1', val ? 'true' : 'false');
+    } catch {
+      // Ignore storage errors in restricted environments
+    }
+  }, []);
+
+  const handleSelectFrontTheme = useCallback(
+    (nextThemeId: ThemeId, origin?: ThemeOriginPoint) => {
+      if (origin) {
+        themeOriginRef.current = origin;
+      }
+      const meta = THEMES.find((t) => t.id === nextThemeId);
+      handleUpdateSettings({
+        ...settings,
+        theme: nextThemeId,
+        coreGlowColor: meta?.defaultGlow || settings.coreGlowColor,
+      });
+    },
+    [handleUpdateSettings, settings],
+  );
+
+  const handleToggleFrontVoice = useCallback(
+    (enabled: boolean) => {
+      const nextVoice: AutoVoiceMode = enabled
+        ? mode === 'debate'
+          ? 'debate-and-judge'
+          : 'judge-only'
+        : 'off';
+      handleUpdateSettings({
+        ...settings,
+        autoVoiceMode: nextVoice,
+      });
+    },
+    [handleUpdateSettings, mode, settings],
+  );
 
   const handleComposerInputChange = useCallback((nextVal: string) => {
     setInput(nextVal);
@@ -3180,6 +3371,9 @@ export default function App() {
     } else if (nextMode === 'debate') {
       setOutputType('chat');
       setMode('debate');
+    } else if (nextMode === 'fast') {
+      setOutputType('chat');
+      setMode('fast');
     } else {
       setOutputType('chat');
       setMode('normal');
@@ -3256,17 +3450,18 @@ export default function App() {
             : 'quick-chat';
       const card = STARTER_CARDS.find((c) => c.id === targetId);
       if (card) {
-        setMode(card.mode);
+        const resolvedMode: ChatMode = mode === 'fast' ? 'fast' : card.mode;
+        setMode(resolvedMode);
         setOutputType(card.outputType);
         if (card.roleId) setActiveRoleId(card.roleId);
         void executePrompt(card.prompt, {
-          mode: card.mode,
+          mode: resolvedMode,
           outputType: card.outputType,
           roleId: card.roleId,
         });
       }
     },
-    [executePrompt, handleOpenStudyPack],
+    [executePrompt, handleOpenStudyPack, mode],
   );
 
   // Stable callbacks for React.memo(CommandDock) so 60fps token streaming never re-renders the composer dock
@@ -3603,6 +3798,7 @@ export default function App() {
                     }
                     animateFooter={recentlyCompletedMsgId === msg.id}
                     reducedMotion={prefersReducedMotion}
+                    showMentorCards={mentorCardsEnabled}
                   />
                 </div>
               ) : (
@@ -3612,6 +3808,7 @@ export default function App() {
                       content={msg.content}
                       justFinished={recentlyCompletedMsgId === msg.id}
                       reducedMotion={prefersReducedMotion}
+                      showMentorCards={mentorCardsEnabled}
                       onSubmitClarification={(nextPrompt) =>
                         void executePrompt(nextPrompt, { outputType: 'chat' })
                       }
@@ -4401,23 +4598,40 @@ export default function App() {
   return (
     <MotionConfig reducedMotion="user">
       <LayoutGroup>
-        {/* Subtle GPU-Composited Cross-Fade Veil during Theme Switches */}
+        {/* GPU-Composited Cross-Fade Veil & Theme-Wide Radial Color Ripple */}
         <AnimatePresence>
           {themeCrossfade && (
-            <motion.div
-              key={themeCrossfade.key}
-              aria-hidden="true"
-              initial={{ opacity: 0.34 }}
-              animate={{ opacity: 0 }}
-              exit={{ opacity: 0 }}
-              transition={{ duration: 0.34, ease: EASE_OUT_EXPO }}
-              className="pointer-events-none fixed inset-0 z-[60]"
-              style={{
-                backgroundColor: themeCrossfade.fromBg,
-                backgroundImage: `radial-gradient(ellipse 68% 48% at 50% 0%, ${themeCrossfade.fromGlow}26, transparent 72%)`,
-                willChange: 'opacity',
-              }}
-            />
+            <React.Fragment key={themeCrossfade.key}>
+              <motion.div
+                aria-hidden="true"
+                initial={{ opacity: 0.28 }}
+                animate={{ opacity: 0 }}
+                exit={{ opacity: 0 }}
+                transition={{ duration: 0.34, ease: EASE_OUT_EXPO }}
+                className="pointer-events-none fixed inset-0 z-[60]"
+                style={{
+                  backgroundColor: themeCrossfade.fromBg,
+                  backgroundImage: `radial-gradient(ellipse 68% 48% at 50% 0%, ${themeCrossfade.fromGlow}26, transparent 72%)`,
+                  willChange: 'opacity',
+                }}
+              />
+              <motion.div
+                aria-hidden="true"
+                initial={{ scale: 0.04, opacity: 0.44 }}
+                animate={{ scale: 1, opacity: 0 }}
+                exit={{ opacity: 0 }}
+                transition={{ duration: 0.54, ease: EASE_OUT_EXPO }}
+                className="pointer-events-none fixed z-[61] rounded-full"
+                style={{
+                  left: themeCrossfade.originX - themeCrossfade.rippleSize / 2,
+                  top: themeCrossfade.originY - themeCrossfade.rippleSize / 2,
+                  width: themeCrossfade.rippleSize,
+                  height: themeCrossfade.rippleSize,
+                  background: `radial-gradient(circle, ${themeCrossfade.toGlow}38 0%, ${themeCrossfade.toGlow}18 46%, transparent 72%)`,
+                  willChange: 'transform, opacity',
+                }}
+              />
+            </React.Fragment>
           )}
         </AnimatePresence>
 
@@ -4493,7 +4707,9 @@ export default function App() {
                       ? 'radial-gradient(ellipse 68% 42% at 50% 0%, rgba(245, 158, 11, 0.14), transparent 72%)'
                       : mode === 'debate'
                         ? 'radial-gradient(ellipse 68% 42% at 50% 0%, rgba(168, 85, 247, 0.16), transparent 72%)'
-                        : 'radial-gradient(ellipse 68% 42% at 50% 0%, rgba(0, 0, 0, 0), transparent 72%)',
+                        : mode === 'fast'
+                          ? 'radial-gradient(ellipse 68% 42% at 50% 0%, rgba(6, 182, 212, 0.14), transparent 72%)'
+                          : 'radial-gradient(ellipse 68% 42% at 50% 0%, rgba(0, 0, 0, 0), transparent 72%)',
               }}
               transition={{ duration: 0.45, ease: 'easeOut' }}
             />
@@ -4647,7 +4863,7 @@ export default function App() {
           className="relative z-10 flex-1 min-h-0 overflow-y-auto overscroll-contain"
           style={{ overflowAnchor: 'none' }}
         >
-          <AnimatePresence mode="wait" initial={false}>
+          <AnimatePresence mode="popLayout" initial={false}>
           {showWelcome ? (
             <InteractiveFrontPage
               key="front-canvas"
@@ -4656,22 +4872,27 @@ export default function App() {
               coreGlowColor={settings.coreGlowColor}
               themeId={settings.theme}
               authError={authError}
-              activeRoleName={activeRole.name}
-              memoriesCount={filterVisibleMemories(settings.memories).length}
-              enabledSkillsCount={enabledSkills.length}
-              driveConnected={Boolean(driveAccessToken)}
+              autoFixOnSend={autoFixOnSend}
+              voiceEnabled={settings.autoVoiceMode !== 'off'}
+              cardsEnabled={mentorCardsEnabled}
               onSelectMode={handleSelectVisualMode}
+              onSelectTheme={handleSelectFrontTheme}
+              onToggleAutoFix={handleToggleAutoFixOnSend}
+              onToggleVoice={handleToggleFrontVoice}
+              onToggleCards={handleToggleMentorCards}
               onQuickAction={handleFrontQuickAction}
-              onOpenDrawer={(d) => setOpenDrawer(d)}
-              onOpenMemoryInspector={() => handleOpenSettingsTab('intelligence')}
             />
           ) : (
             <motion.div
               key={activeThreadId || 'active-stream'}
-              initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: 12 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: -6, transition: { duration: 0.14 } }}
-              transition={prefersReducedMotion ? { duration: 0.14 } : { duration: 0.24, ease: EASE_OUT_EXPO }}
+              initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: 14, scale: 0.99 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: -8, transition: { duration: 0.15 } }}
+              transition={
+                prefersReducedMotion
+                  ? { duration: 0.14 }
+                  : { type: 'spring', stiffness: 360, damping: 32, mass: 0.8 }
+              }
               className="max-w-[820px] mx-auto px-3 sm:px-6 pt-3 sm:pt-6 pb-4 sm:pb-8 space-y-5 sm:space-y-8"
               style={{ willChange: 'transform, opacity' }}
             >
@@ -4924,6 +5145,7 @@ export default function App() {
                                 content={streamingMsg.content}
                                 isStreaming
                                 reducedMotion={prefersReducedMotion}
+                                showMentorCards={mentorCardsEnabled}
                                 allowTables={streamingMsg.allowTables ?? true}
                               />
                               <GroundedCitationsBar citations={streamingMsg.citations} compact />
@@ -5046,6 +5268,7 @@ export default function App() {
                               content={streamingMsg.content}
                               isStreaming
                               reducedMotion={prefersReducedMotion}
+                              showMentorCards={mentorCardsEnabled}
                               allowTables={streamingMsg.allowTables ?? true}
                             />
                             <GroundedCitationsBar citations={streamingMsg.citations} compact />

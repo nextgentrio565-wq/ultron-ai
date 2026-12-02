@@ -97,8 +97,45 @@ function toEpochMs(val: unknown): number {
   return Date.now();
 }
 
+const SAFE_FIRESTORE_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
+const VALID_MEDIA_TYPES = new Set<ChatMessage['mediaType']>([
+  'none',
+  'image',
+  'svg',
+  'video',
+  'canvas',
+]);
+
 function clampString(val: string | undefined, max: number): string {
   return (val ?? '').slice(0, max);
+}
+
+export function sanitizeFirestoreId(val: string | undefined, fallback: string): string {
+  const trimmed = (val ?? '').trim();
+  if (SAFE_FIRESTORE_ID_REGEX.test(trimmed)) return trimmed;
+  return fallback;
+}
+
+export function isRecoverableMissingThreadError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') {
+    const msg = String(error ?? '').toLowerCase();
+    return (
+      msg.includes('missing or insufficient permissions') ||
+      msg.includes('permission-denied') ||
+      msg.includes('no document to update') ||
+      msg.includes('not-found')
+    );
+  }
+  const rec = error as { code?: unknown; message?: unknown };
+  const code = typeof rec.code === 'string' ? rec.code.toLowerCase() : '';
+  if (code === 'permission-denied' || code === 'not-found') return true;
+  const msg = typeof rec.message === 'string' ? rec.message.toLowerCase() : '';
+  return (
+    msg.includes('missing or insufficient permissions') ||
+    msg.includes('permission-denied') ||
+    msg.includes('no document to update') ||
+    msg.includes('not-found')
+  );
 }
 
 const VALID_THEMES = new Set<ThemeId>([
@@ -304,6 +341,12 @@ export async function saveCloudUserSettings(uid: string, settings: UserSettings)
   }
 }
 
+function normalizeChatMode(raw: unknown): ChatMode {
+  if (raw === 'debate') return 'debate';
+  if (raw === 'fast') return 'fast';
+  return 'normal';
+}
+
 export function subscribeUserThreads(
   uid: string,
   onUpdate: (threads: ChatThread[]) => void,
@@ -319,7 +362,7 @@ export function subscribeUserThreads(
           id: d.id,
           ownerId: String(data.ownerId || uid),
           title: String(data.title || 'New Chat'),
-          mode: data.mode === 'debate' ? 'debate' : 'normal',
+          mode: normalizeChatMode(data.mode),
           outputType:
             data.outputType === 'image' || data.outputType === 'video' ? data.outputType : 'chat',
           roleId: String(data.roleId || 'human-companion'),
@@ -367,7 +410,7 @@ function mapCloudMessageDoc(
     ownerId: String(data.ownerId || uid),
     sender: data.sender === 'user' ? 'user' : 'assistant',
     content: String(data.content || ''),
-    mode: data.mode === 'debate' ? 'debate' : 'normal',
+    mode: normalizeChatMode(data.mode),
     outputType:
       data.outputType === 'image' || data.outputType === 'video' ? data.outputType : 'chat',
     thinkingLabel: typeof data.thinkingLabel === 'string' ? data.thinkingLabel : undefined,
@@ -434,14 +477,18 @@ export async function createCloudThread(params: {
   outputType: OutputType;
   roleId: string;
 }): Promise<void> {
-  const path = `threads/${params.id}`;
+  const safeId = sanitizeFirestoreId(params.id, generateSafeId('thread'));
+  const path = `threads/${safeId}`;
+  const safeMode: ChatMode = normalizeChatMode(params.mode);
+  const safeOutputType: OutputType =
+    params.outputType === 'image' || params.outputType === 'video' ? params.outputType : 'chat';
   try {
-    await setDoc(doc(db, 'threads', params.id), {
+    await setDoc(doc(db, 'threads', safeId), {
       ownerId: params.ownerId,
       title: clampString(params.title.trim() || 'New Conversation', 160),
-      mode: params.mode,
-      outputType: params.outputType,
-      roleId: clampString(params.roleId || 'human-companion', 128),
+      mode: safeMode,
+      outputType: safeOutputType,
+      roleId: sanitizeFirestoreId(params.roleId, 'human-companion'),
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
@@ -467,9 +514,18 @@ export async function updateCloudThread(
   if (updates.title !== undefined) {
     payload.title = clampString(updates.title.trim() || 'New Conversation', 160);
   }
-  if (updates.mode !== undefined) payload.mode = updates.mode;
-  if (updates.outputType !== undefined) payload.outputType = updates.outputType;
-  if (updates.roleId !== undefined) payload.roleId = clampString(updates.roleId, 128);
+  if (updates.mode !== undefined) {
+    payload.mode = normalizeChatMode(updates.mode);
+  }
+  if (updates.outputType !== undefined) {
+    payload.outputType =
+      updates.outputType === 'image' || updates.outputType === 'video'
+        ? updates.outputType
+        : 'chat';
+  }
+  if (updates.roleId !== undefined) {
+    payload.roleId = sanitizeFirestoreId(updates.roleId, 'human-companion');
+  }
   if (updates.label !== undefined) {
     payload.label = isValidThreadLabelId(updates.label) ? updates.label : '';
   }
@@ -478,6 +534,85 @@ export async function updateCloudThread(
     await updateDoc(doc(db, 'threads', threadId), payload);
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export interface EnsureCloudThreadParams {
+  id: string | null;
+  ownerId: string;
+  title: string;
+  mode: ChatMode;
+  outputType: OutputType;
+  roleId: string;
+  existsInCloud: boolean;
+}
+
+/**
+ * Guarantees that a parent thread document owned by `ownerId` exists in Firestore
+ * BEFORE any child message writes occur (satisfying Firestore's Master Gate rules).
+ *
+ * - If `existsInCloud` is true, updates the thread metadata and transparently
+ *   recovers with a fresh cloud thread if the document was deleted remotely.
+ * - If `existsInCloud` is false (new chat or stale local/guest thread ID), skips
+ *   `updateDoc` completely and creates a valid cloud thread document directly.
+ */
+export async function ensureCloudThreadForWrite(
+  params: EnsureCloudThreadParams,
+): Promise<{ threadId: string; created: boolean }> {
+  const safeMode: ChatMode = normalizeChatMode(params.mode);
+  const safeOutputType: OutputType =
+    params.outputType === 'image' || params.outputType === 'video' ? params.outputType : 'chat';
+  const safeRoleId = sanitizeFirestoreId(params.roleId, 'human-companion');
+  const safeTitle = clampString(params.title.trim() || 'New Conversation', 160);
+
+  if (params.id && params.existsInCloud && SAFE_FIRESTORE_ID_REGEX.test(params.id)) {
+    try {
+      await updateDoc(doc(db, 'threads', params.id), {
+        mode: safeMode,
+        outputType: safeOutputType,
+        roleId: safeRoleId,
+        updatedAt: serverTimestamp(),
+      });
+      return { threadId: params.id, created: false };
+    } catch (error) {
+      if (!isRecoverableMissingThreadError(error)) {
+        handleFirestoreError(error, OperationType.UPDATE, `threads/${params.id}`);
+      }
+      // Parent thread was deleted remotely or never existed in Firestore; recover with a fresh thread below.
+    }
+  }
+
+  const candidateId =
+    params.id && !params.existsInCloud && SAFE_FIRESTORE_ID_REGEX.test(params.id)
+      ? params.id
+      : generateSafeId('thread');
+
+  try {
+    await setDoc(doc(db, 'threads', candidateId), {
+      ownerId: params.ownerId,
+      title: safeTitle,
+      mode: safeMode,
+      outputType: safeOutputType,
+      roleId: safeRoleId,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    return { threadId: candidateId, created: true };
+  } catch (error) {
+    // If candidateId collided with an existing doc (e.g. from another account), allocate a fresh thread ID once.
+    if (candidateId === params.id && isRecoverableMissingThreadError(error)) {
+      const freshId = generateSafeId('thread');
+      await createCloudThread({
+        id: freshId,
+        ownerId: params.ownerId,
+        title: safeTitle,
+        mode: safeMode,
+        outputType: safeOutputType,
+        roleId: safeRoleId,
+      });
+      return { threadId: freshId, created: true };
+    }
+    handleFirestoreError(error, OperationType.CREATE, `threads/${candidateId}`);
   }
 }
 
@@ -509,10 +644,11 @@ export async function createCloudMessage(msg: ChatMessage): Promise<void> {
   const docData: Record<string, unknown> = {
     ownerId: msg.ownerId,
     threadId: msg.threadId,
-    sender: msg.sender,
+    sender: msg.sender === 'user' ? 'user' : 'assistant',
     content: clampString(msg.content, 100_000),
-    mode: msg.mode,
-    outputType: msg.outputType,
+    mode: normalizeChatMode(msg.mode),
+    outputType:
+      msg.outputType === 'image' || msg.outputType === 'video' ? msg.outputType : 'chat',
     createdAt: serverTimestamp(),
   };
 
@@ -556,7 +692,7 @@ export async function createCloudMessage(msg: ChatMessage): Promise<void> {
       return item;
     });
   }
-  if (msg.mediaType && msg.mediaType !== 'none') {
+  if (msg.mediaType && msg.mediaType !== 'none' && VALID_MEDIA_TYPES.has(msg.mediaType)) {
     docData.mediaType = msg.mediaType;
   }
   if (msg.mediaBadge) {
@@ -805,8 +941,20 @@ export async function upsertCloudPublicShare(params: {
       : null;
 
   try {
-    const snap = await getDoc(ref);
-    if (snap.exists()) {
+    let docExists = false;
+    try {
+      const snap = await getDoc(ref);
+      docExists = snap.exists();
+    } catch (getErr) {
+      // Firestore `publicShares` get rule inspects existing().ownerId/active, so a missing
+      // document yields permission-denied on getDoc; treat that as non-existent and create it.
+      if (!isRecoverableMissingThreadError(getErr)) {
+        throw getErr;
+      }
+      docExists = false;
+    }
+
+    if (docExists) {
       await updateDoc(ref, {
         title: clampString(params.title || 'Shared Conversation', 160),
         authorName: clampString(params.authorName || 'Ultron User', 80),

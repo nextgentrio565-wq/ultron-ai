@@ -12,7 +12,7 @@ import {
   type UltronWorkloadKind,
   resolveEffectiveCapability,
   resolveEffectiveCapabilityMatrix,
-} from './types';
+} from './types.ts';
 
 export type ModelSpeedClass = 'ultra_fast' | 'fast' | 'balanced' | 'deep' | 'async_batch';
 export type ModelQualityClass = 'frontier' | 'high' | 'standard' | 'lightweight';

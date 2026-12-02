@@ -2,11 +2,11 @@ import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import {
   budgetAttachments,
   budgetConversationHistory,
-  ContextBudgetReport,
+  type ContextBudgetReport,
   escapeUntrustedBoundary,
   estimateTokens,
   extractSafeCitationsFromChunks,
-  GroundedCitation,
+  type GroundedCitation,
   selectRelevantMemoriesWithBudget,
   selectSkillExcerptsWithBudget,
 } from './contextBudget.ts';
@@ -28,7 +28,7 @@ import {
   filterVisibleMemories,
   MEMORY_CONSOLIDATION_TARGET,
   MEMORY_CONSOLIDATION_THRESHOLD,
-  MemoryReflectionResult,
+  type MemoryReflectionResult,
 } from '../src/lib/evolutionLoop.ts';
 import {
   isPinnedMemory,

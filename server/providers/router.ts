@@ -1,11 +1,11 @@
-import { createDefaultAdapters } from './adapters';
+import { createDefaultAdapters } from './adapters.ts';
 import {
   type ModelRegistry,
   type ModelRegistryEntry,
   buildCapabilityMatrix,
   defaultModelRegistry,
   getTaskCapabilityRequirements,
-} from './modelRegistry';
+} from './modelRegistry.ts';
 import {
   type CapabilityKey,
   type ExecutionTelemetryRecord,
@@ -25,7 +25,7 @@ import {
   type UltronWorkloadKind,
   type UnifiedChatRequest,
   resolveEffectiveCapability,
-} from './types';
+} from './types.ts';
 
 export interface RouteCandidate {
   provider: ProviderId;

@@ -3,7 +3,7 @@ import type {
   GroundedCitation,
   HistoryItem,
   SkillPayload,
-} from '../contextBudget';
+} from '../contextBudget.ts';
 
 export type { GroundedCitation };
 

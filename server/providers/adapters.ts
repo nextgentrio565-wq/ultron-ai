@@ -7,7 +7,7 @@ import {
   formatMessagesForOpenAI,
   type GroundedCitation,
   mergeUniqueCitations,
-} from '../contextBudget';
+} from '../contextBudget.ts';
 import {
   type AdapterCapabilities,
   type FetchLike,
@@ -18,7 +18,7 @@ import {
   type ProviderStreamCallbacks,
   type ProviderStreamResult,
   type UnifiedChatRequest,
-} from './types';
+} from './types.ts';
 
 function sanitizeDeltaChunk(chunk: string): string {
   return chunk.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '');

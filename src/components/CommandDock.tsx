@@ -23,6 +23,7 @@ import {
   Radio,
   Scale,
   SlidersHorizontal,
+  Sparkles,
   SpellCheck,
   Square,
   Undo2,
@@ -137,7 +138,7 @@ interface SpeechRecognitionLike {
   abort?: () => void;
 }
 
-type DockModeId = 'normal' | 'debate' | 'image' | 'video';
+type DockModeId = 'normal' | 'fast' | 'debate' | 'image' | 'video';
 
 const DOCK_MODES: {
   id: DockModeId;
@@ -145,7 +146,8 @@ const DOCK_MODES: {
   tint: string;
   icon: React.ReactNode;
 }[] = [
-  { id: 'normal', label: 'Normal', tint: 'var(--accent-primary)', icon: <Zap className="w-3.5 h-3.5" /> },
+  { id: 'normal', label: 'Normal', tint: 'var(--accent-primary)', icon: <Sparkles className="w-3.5 h-3.5" /> },
+  { id: 'fast', label: 'Fast', tint: '#06B6D4', icon: <Zap className="w-3.5 h-3.5" /> },
   { id: 'debate', label: 'Debate', tint: '#A855F7', icon: <Scale className="w-3.5 h-3.5" /> },
   { id: 'image', label: 'Image', tint: '#10B981', icon: <ImageIcon className="w-3.5 h-3.5" /> },
   { id: 'video', label: 'Video', tint: '#F59E0B', icon: <Film className="w-3.5 h-3.5" /> },
@@ -572,7 +574,9 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
         ? 'video'
         : mode === 'debate'
           ? 'debate'
-          : 'normal';
+          : mode === 'fast'
+            ? 'fast'
+            : 'normal';
 
   const handleSelectDockMode = useCallback(
     (next: DockModeId) => {
@@ -585,6 +589,9 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
       } else if (next === 'debate') {
         onOutputTypeChange('chat');
         onModeChange('debate');
+      } else if (next === 'fast') {
+        onOutputTypeChange('chat');
+        onModeChange('fast');
       } else {
         onOutputTypeChange('chat');
         onModeChange('normal');
@@ -1163,14 +1170,16 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
 
   const placeholderText =
     outputType === 'video'
-      ? 'AI Video — coming soon…'
+      ? 'Describe a video concept…'
       : outputType === 'image'
         ? imageStyle === 'diagram' || preferSvgDiagram
           ? 'Describe an SVG diagram…'
-          : 'HD Image — coming soon…'
+          : 'Describe an image…'
         : mode === 'debate'
           ? 'Ask the Debate council…'
-          : 'Ask Ultron anything…';
+          : mode === 'fast'
+            ? 'Quick answer…'
+            : 'Ask Ultron anything…';
 
   const modeTintColor =
     activeDockMode === 'image'
@@ -1179,7 +1188,9 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
         ? '#F59E0B'
         : activeDockMode === 'debate'
           ? '#A855F7'
-          : 'var(--accent-primary)';
+          : activeDockMode === 'fast'
+            ? '#06B6D4'
+            : 'var(--accent-primary)';
 
   const dockBorderColor = isFocused
     ? activeDockMode === 'image'
@@ -1188,7 +1199,9 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
         ? 'rgba(245, 158, 11, 0.58)'
         : activeDockMode === 'debate'
           ? 'rgba(168, 85, 247, 0.6)'
-          : 'var(--accent-border)'
+          : activeDockMode === 'fast'
+            ? 'rgba(6, 182, 212, 0.58)'
+            : 'var(--accent-border)'
     : 'var(--border-subtle)';
 
   const dockUnderGlow =
@@ -1198,7 +1211,9 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
         ? 'rgba(245, 158, 11, 0.22)'
         : activeDockMode === 'debate'
           ? 'rgba(168, 85, 247, 0.24)'
-          : 'var(--ambient-glow-1)';
+          : activeDockMode === 'fast'
+            ? 'rgba(6, 182, 212, 0.22)'
+            : 'var(--ambient-glow-1)';
 
   const sendButtonGlow =
     activeDockMode === 'image'
@@ -1207,7 +1222,9 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
         ? 'rgba(245, 158, 11, 0.45)'
         : activeDockMode === 'debate'
           ? 'rgba(168, 85, 247, 0.48)'
-          : 'var(--accent-border)';
+          : activeDockMode === 'fast'
+            ? 'rgba(6, 182, 212, 0.45)'
+            : 'var(--accent-border)';
 
   const showKeyboardDismiss = Boolean(isKeyboardOpen || (isFocused && isCompactViewport));
 

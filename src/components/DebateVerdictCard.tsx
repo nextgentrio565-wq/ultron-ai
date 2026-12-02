@@ -91,6 +91,7 @@ interface DebateVerdictCardProps {
   onRate?: (kind: 'sharp' | 'missed') => void;
   animateFooter?: boolean;
   reducedMotion?: boolean;
+  showMentorCards?: boolean;
 }
 
 const FOOTER_CONTAINER_VARIANTS = {
@@ -141,6 +142,7 @@ export const DebateVerdictCard: React.FC<DebateVerdictCardProps> = React.memo(
     onRate,
     animateFooter = false,
     reducedMotion = false,
+    showMentorCards = true,
   }) => {
     const [activeTab, setActiveTab] = useState<DebateTab>('synthesis');
     const [highlightedRound, setHighlightedRound] = useState<'r1' | 'r2' | null>(null);
@@ -487,6 +489,7 @@ export const DebateVerdictCard: React.FC<DebateVerdictCardProps> = React.memo(
                     isStreaming={isStreaming}
                     justFinished={animateFooter}
                     reducedMotion={effectiveReducedMotion}
+                    showMentorCards={showMentorCards}
                   />
                   <GroundedCitationsBar citations={message.citations} />
                 </>

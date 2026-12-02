@@ -1,53 +1,64 @@
-import React, { useMemo } from 'react';
-import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ArrowUpRight,
+  AnimatePresence,
+  LayoutGroup,
+  motion,
+  useMotionValue,
+  useReducedMotion,
+  useSpring,
+  useTransform,
+} from 'motion/react';
+import {
+  AlertCircle,
   BookOpen,
-  Brain,
+  Box,
+  ChevronDown,
   Code2,
-  Compass,
-  Cpu,
-  FolderGit2,
+  Film,
   GitBranch,
-  HardDrive,
   Image as ImageIcon,
   Layers,
-  Mic,
-  PenTool,
+  LayoutGrid,
+  Orbit,
   Scale,
-  ShieldCheck,
+  ShieldAlert,
+  SlidersHorizontal,
   Sparkles,
-  UserCheck,
-  Video,
+  Volume2,
+  Wand2,
+  Waves,
   Zap,
 } from 'lucide-react';
-import type { ChatMode, OutputType, ThemeId } from '../types/ultron';
-import { UltronEmblem } from './UltronEmblem';
 import {
-  EASE_OUT_EXPO,
-  EASE_PANEL,
-  TAB_SPRING,
-  TACTILE_TAP,
-  TACTILE_TRANSITION,
-} from '../lib/motionPresets';
+  THEMES,
+  type ChatMode,
+  type OutputType,
+  type ThemeId,
+} from '../types/ultron';
+import { UltronEmblem } from './UltronEmblem';
+import { EASE_OUT_EXPO } from '../lib/motionPresets';
 
-export type VisualFrontMode = 'normal' | 'debate' | 'image' | 'video';
+export type VisualFrontMode = 'normal' | 'fast' | 'debate' | 'image' | 'video';
 
 export interface FrontQuickActionPayload {
   action:
-    | 'ask'
+    | 'study'
     | 'analyze'
     | 'code'
-    | 'study'
     | 'voice'
-    | 'audit'
     | 'diagram'
     | 'flowchart'
     | 'concept'
     | 'isometric'
     | 'video-orbit'
     | 'video-waves'
-    | 'video-network';
+    | 'video-network'
+    | 'audit';
+}
+
+export interface ThemeOriginPoint {
+  x: number;
+  y: number;
 }
 
 interface InteractiveFrontPageProps {
@@ -55,639 +66,969 @@ interface InteractiveFrontPageProps {
   outputType: OutputType;
   coreGlowColor: string;
   themeId: ThemeId;
-  authError?: string;
+  authError: string;
+  autoFixOnSend: boolean;
+  voiceEnabled: boolean;
+  cardsEnabled: boolean;
   onSelectMode: (next: VisualFrontMode) => void;
+  onSelectTheme: (themeId: ThemeId, origin?: ThemeOriginPoint) => void;
+  onToggleAutoFix: (val: boolean) => void;
+  onToggleVoice: (val: boolean) => void;
+  onToggleCards: (val: boolean) => void;
   onQuickAction: (action: FrontQuickActionPayload['action']) => void;
-  activeRoleName?: string;
-  memoriesCount?: number;
-  enabledSkillsCount?: number;
-  driveConnected?: boolean;
-  onOpenDrawer?: (drawer: 'roles' | 'skills' | 'connectors' | 'drive') => void;
-  onOpenMemoryInspector?: () => void;
 }
 
-interface ModeLensMeta {
+interface EnergyPulse {
+  id: number;
+  tint: string;
+}
+
+interface StarterChipDef {
+  id: string;
+  label: string;
+  action: FrontQuickActionPayload['action'];
+  icon: React.ReactNode;
+}
+
+const MODE_OPTIONS: Array<{
   id: VisualFrontMode;
   label: string;
-  shortLabel: string;
-  tagline: string;
-  routingSummary: string;
-  accentColor: string;
-  softBg: string;
-  borderTint: string;
+  tint: string;
   icon: React.ReactNode;
-}
-
-interface MissionBlueprint {
-  id: FrontQuickActionPayload['action'];
-  title: string;
-  category: string;
-  description: string;
-  meta: string;
-  icon: React.ReactNode;
-  accent: string;
-}
-
-const MODE_LENSES: Record<VisualFrontMode, ModeLensMeta> = {
-  normal: {
+}> = [
+  {
     id: 'normal',
-    label: 'Direct Synthesis',
-    shortLabel: 'Direct',
-    tagline: 'Adaptive low-latency reasoning, grounded web synthesis, and live interactive code',
-    routingSummary: 'Multi-Provider Adaptive Router · Live Grounding · Interactive Canvas',
-    accentColor: '#38bdf8',
-    softBg: 'rgba(56, 189, 248, 0.11)',
-    borderTint: 'rgba(56, 189, 248, 0.34)',
-    icon: <Zap className="w-4 h-4" />,
+    label: 'Normal',
+    tint: 'var(--accent-primary)',
+    icon: <Sparkles className="w-3.5 h-3.5" />,
   },
-  debate: {
+  {
+    id: 'fast',
+    label: 'Fast',
+    tint: '#06B6D4',
+    icon: <Zap className="w-3.5 h-3.5" />,
+  },
+  {
     id: 'debate',
-    label: 'Strong Council Debate',
-    shortLabel: 'Debate',
-    tagline: '2-round multi-model deliberation across Proposer, Challenger, Analyst, and Final Verdict',
-    routingSummary: '4-Role Specialist Council · Cross-Talk Rebuttals · Consensus Graph',
-    accentColor: '#c084fc',
-    softBg: 'rgba(192, 132, 252, 0.12)',
-    borderTint: 'rgba(192, 132, 252, 0.36)',
-    icon: <Scale className="w-4 h-4" />,
+    label: 'Debate',
+    tint: '#A855F7',
+    icon: <Scale className="w-3.5 h-3.5" />,
   },
-  image: {
+  {
     id: 'image',
-    label: 'Visual & Vector Studio',
-    shortLabel: 'Image & SVG',
-    tagline: 'Precision SVG architecture blueprints, system topology diagrams, and visual concepts',
-    routingSummary: 'Vector Blueprint Engine · Clean SVG Export · Interactive Zoom',
-    accentColor: '#34d399',
-    softBg: 'rgba(52, 211, 153, 0.11)',
-    borderTint: 'rgba(52, 211, 153, 0.34)',
-    icon: <ImageIcon className="w-4 h-4" />,
+    label: 'Image',
+    tint: '#10B981',
+    icon: <ImageIcon className="w-3.5 h-3.5" />,
   },
-  video: {
+  {
     id: 'video',
-    label: 'Motion & Storyboard Studio',
-    shortLabel: 'Motion',
-    tagline: 'Cinematic motion sequences, camera choreography presets, and visual storyboards',
-    routingSummary: 'Camera Motion Presets · Prompt Enhancement · Storyboard Fallback',
-    accentColor: '#fbbf24',
-    softBg: 'rgba(251, 191, 36, 0.11)',
-    borderTint: 'rgba(251, 191, 36, 0.34)',
-    icon: <Video className="w-4 h-4" />,
+    label: 'Video',
+    tint: '#F59E0B',
+    icon: <Film className="w-3.5 h-3.5" />,
   },
-};
+];
 
-const MISSIONS_BY_MODE: Record<VisualFrontMode, MissionBlueprint[]> = {
+const STARTER_CHIPS_BY_MODE: Record<VisualFrontMode, StarterChipDef[]> = {
   normal: [
     {
-      id: 'ask',
-      title: 'Grounded Research & Synthesis',
-      category: 'Research',
-      description: 'Investigate complex technical, scientific, or strategic topics with verified citations.',
-      meta: 'Web Grounding · Executive Brief',
-      icon: <Compass className="w-4 h-4" />,
-      accent: '#38bdf8',
+      id: 'compare',
+      label: 'Compare architectures',
+      action: 'analyze',
+      icon: <Layers className="w-3.5 h-3.5" />,
     },
     {
-      id: 'code',
-      title: 'Production System & Code Studio',
-      category: 'Engineering',
-      description: 'Design resilient TypeScript, Python, SQL, or full-stack modules with live HTML/JS preview.',
-      meta: 'Code + Live Sandbox Preview',
-      icon: <Code2 className="w-4 h-4" />,
-      accent: '#34d399',
+      id: 'widget',
+      label: 'Build live widget',
+      action: 'code',
+      icon: <Code2 className="w-3.5 h-3.5" />,
     },
     {
       id: 'study',
-      title: 'Structured Study Pack Studio',
-      category: 'Learning',
-      description: 'Generate executive summaries, mental models, formulas, and practice MCQs with PDF export.',
-      meta: 'Interactive Quiz · A4 PDF Export',
-      icon: <BookOpen className="w-4 h-4" />,
-      accent: '#f59e0b',
+      label: 'Draft study pack',
+      action: 'study',
+      icon: <BookOpen className="w-3.5 h-3.5" />,
+    },
+  ],
+  fast: [
+    {
+      id: 'quick-code',
+      label: 'Build live widget',
+      action: 'code',
+      icon: <Code2 className="w-3.5 h-3.5" />,
     },
     {
-      id: 'voice',
-      title: 'Live Voice Companion Session',
-      category: 'Conversational',
-      description: 'Launch hands-free voice dialogue with real-time sentence streaming and instant interruption.',
-      meta: 'Streaming Voice · Hands-Free Orb',
-      icon: <Mic className="w-4 h-4" />,
-      accent: '#f43f5e',
+      id: 'quick-compare',
+      label: 'Compare architectures',
+      action: 'analyze',
+      icon: <Layers className="w-3.5 h-3.5" />,
+    },
+    {
+      id: 'quick-study',
+      label: 'Draft study pack',
+      action: 'study',
+      icon: <BookOpen className="w-3.5 h-3.5" />,
     },
   ],
   debate: [
     {
-      id: 'analyze',
-      title: 'Multi-Model Strategic Decision Audit',
-      category: 'Council Deliberation',
-      description: 'Stress-test an architectural, product, or investment decision across 3 independent specialists.',
-      meta: 'Round 1 Positions · Round 2 Cross-Talk',
-      icon: <Scale className="w-4 h-4" />,
-      accent: '#c084fc',
-    },
-    {
       id: 'audit',
-      title: 'Adversarial Security & Scale Review',
-      category: 'Red-Team Council',
-      description: 'Expose hidden latency, auth, and database bottlenecks in a high-traffic SaaS architecture.',
-      meta: 'Proposer vs Challenger vs Analyst',
-      icon: <ShieldCheck className="w-4 h-4" />,
-      accent: '#10b981',
+      label: 'Audit API security',
+      action: 'audit',
+      icon: <ShieldAlert className="w-3.5 h-3.5" />,
     },
     {
-      id: 'code',
-      title: 'Architecture Trade-Off Verdict',
-      category: 'System Design',
-      description: 'Compare competing technical stacks under real production constraints before committing code.',
-      meta: 'Consensus Graph · Final Analyzer',
-      icon: <Cpu className="w-4 h-4" />,
-      accent: '#38bdf8',
+      id: 'tradeoffs',
+      label: 'Compare architectures',
+      action: 'analyze',
+      icon: <Layers className="w-3.5 h-3.5" />,
     },
     {
-      id: 'study',
-      title: 'Synthesize Debate into Study Pack',
-      category: 'Knowledge Capture',
-      description: 'Distill multi-perspective arguments and caveats into a structured briefing and quiz.',
-      meta: 'Structured Notes · PDF Export',
-      icon: <BookOpen className="w-4 h-4" />,
-      accent: '#f59e0b',
+      id: 'study-debate',
+      label: 'Draft study pack',
+      action: 'study',
+      icon: <BookOpen className="w-3.5 h-3.5" />,
     },
   ],
   image: [
     {
-      id: 'diagram',
-      title: 'System Architecture SVG Blueprint',
-      category: 'Vector Diagram',
-      description: 'Render a crisp, zoomable SVG technical architecture diagram with labeled nodes and data flows.',
-      meta: 'Free Vector SVG · Instant Render',
-      icon: <Layers className="w-4 h-4" />,
-      accent: '#34d399',
+      id: 'arch-svg',
+      label: 'System architecture',
+      action: 'diagram',
+      icon: <Layers className="w-3.5 h-3.5" />,
     },
     {
-      id: 'flowchart',
-      title: 'Decision Tree & Process Flowchart',
-      category: 'Workflow Map',
-      description: 'Map complex orchestration logic, state machines, or execution pipelines into clean vector geometry.',
-      meta: 'Free Vector SVG · High Contrast',
-      icon: <GitBranch className="w-4 h-4" />,
-      accent: '#38bdf8',
+      id: 'flow-svg',
+      label: 'Flowchart layout',
+      action: 'flowchart',
+      icon: <GitBranch className="w-3.5 h-3.5" />,
     },
     {
-      id: 'concept',
-      title: 'Editorial Concept Visualization',
-      category: 'Visual Studio',
-      description: 'Compose a high-contrast visual concept or switch to vector diagram mode in one click.',
-      meta: '16:9 / 1:1 · Vector Fallback Ready',
-      icon: <PenTool className="w-4 h-4" />,
-      accent: '#a855f7',
-    },
-    {
-      id: 'isometric',
-      title: '3D Isometric Topology Blueprint',
-      category: 'Spatial Diagram',
-      description: 'Visualize multi-tier cloud infrastructure and service meshes with spatial clarity.',
-      meta: 'Spatial Layout · Clean Labels',
-      icon: <Sparkles className="w-4 h-4" />,
-      accent: '#f59e0b',
+      id: 'iso-concept',
+      label: 'Isometric studio',
+      action: 'isometric',
+      icon: <Box className="w-3.5 h-3.5" />,
     },
   ],
   video: [
     {
-      id: 'video-orbit',
-      title: 'Orbital Camera Choreography',
-      category: 'Motion Preset',
-      description: 'Prepare a 360° orbital camera sequence with volumetric lighting and storyboard fallback.',
-      meta: 'Cinematic Orbit · 16:9 Widescreen',
-      icon: <Video className="w-4 h-4" />,
-      accent: '#fbbf24',
+      id: 'vid-orbit',
+      label: 'Orbital motion',
+      action: 'video-orbit',
+      icon: <Orbit className="w-3.5 h-3.5" />,
     },
     {
-      id: 'video-waves',
-      title: 'Macro Fluid & Light Dynamics',
-      category: 'Motion Preset',
-      description: 'Design slow-motion macro physics and optical light refraction sequences.',
-      meta: 'Slow-Motion · Prompt Enhancer',
-      icon: <Sparkles className="w-4 h-4" />,
-      accent: '#38bdf8',
+      id: 'vid-waves',
+      label: 'Fluid waves',
+      action: 'video-waves',
+      icon: <Waves className="w-3.5 h-3.5" />,
     },
     {
-      id: 'video-network',
-      title: 'Neural Data-Flow Dolly Shot',
-      category: 'Motion Preset',
-      description: 'Traverse an illuminated fiber-optic neural topology with depth-of-field tracking.',
-      meta: 'Drone Reveal · Storyboard Ready',
-      icon: <Cpu className="w-4 h-4" />,
-      accent: '#c084fc',
-    },
-    {
-      id: 'diagram',
-      title: 'Switch to Free Vector SVG Blueprint',
-      category: 'Instant Alternative',
-      description: 'Generate an immediate, high-precision interactive SVG technical diagram at zero key cost.',
-      meta: 'Always Free · Instant Output',
-      icon: <Layers className="w-4 h-4" />,
-      accent: '#34d399',
+      id: 'vid-network',
+      label: 'Neural network',
+      action: 'video-network',
+      icon: <GitBranch className="w-3.5 h-3.5" />,
     },
   ],
 };
 
-export const InteractiveFrontPage: React.FC<InteractiveFrontPageProps> = React.memo(
-  ({
-    mode,
-    outputType,
-    coreGlowColor,
-    authError,
-    onSelectMode,
-    onQuickAction,
-    activeRoleName = 'Default Assistant',
-    memoriesCount = 0,
-    enabledSkillsCount = 0,
-    driveConnected = false,
-    onOpenDrawer,
-    onOpenMemoryInspector,
-  }) => {
-    const prefersReducedMotion = Boolean(useReducedMotion());
+const STAGE_CONTAINER_VARIANTS = {
+  hidden: { opacity: 0 },
+  visible: {
+    opacity: 1,
+    transition: {
+      staggerChildren: 0.045,
+      delayChildren: 0.015,
+    },
+  },
+  exit: {
+    opacity: 0,
+    scale: 0.97,
+    y: -10,
+    transition: { duration: 0.2, ease: EASE_OUT_EXPO },
+  },
+};
 
-    const activeVisualMode: VisualFrontMode = useMemo(() => {
-      if (outputType === 'image') return 'image';
-      if (outputType === 'video') return 'video';
-      if (mode === 'debate') return 'debate';
-      return 'normal';
-    }, [mode, outputType]);
+const BEAT_VARIANTS = {
+  hidden: { opacity: 0, y: 12, scale: 0.98 },
+  visible: {
+    opacity: 1,
+    y: 0,
+    scale: 1,
+    transition: { duration: 0.34, ease: EASE_OUT_EXPO },
+  },
+};
 
-    const currentLens = MODE_LENSES[activeVisualMode];
-    const currentMissions = MISSIONS_BY_MODE[activeVisualMode];
+const REDUCED_BEAT_VARIANTS = {
+  hidden: { opacity: 0 },
+  visible: {
+    opacity: 1,
+    transition: { duration: 0.14 },
+  },
+};
 
-    const handleCycleCoreMode = () => {
-      const order: VisualFrontMode[] = ['normal', 'debate', 'image', 'video'];
-      const nextIdx = (order.indexOf(activeVisualMode) + 1) % order.length;
-      onSelectMode(order[nextIdx]);
+const THUMB_SPRING = {
+  type: 'spring' as const,
+  stiffness: 500,
+  damping: 30,
+  mass: 0.7,
+};
+
+const CAPSULE_SPRING = {
+  type: 'spring' as const,
+  stiffness: 420,
+  damping: 32,
+  mass: 0.75,
+};
+
+const POINTER_SPRING = {
+  stiffness: 180,
+  damping: 26,
+  mass: 0.65,
+};
+
+interface TactileSwitchProps {
+  label: string;
+  icon: React.ReactNode;
+  checked: boolean;
+  accentColor: string;
+  reducedMotion: boolean;
+  onToggle: (next: boolean) => void;
+}
+
+const TactileSwitch: React.FC<TactileSwitchProps> = React.memo(
+  ({ label, icon, checked, accentColor, reducedMotion, onToggle }) => {
+    const [glowFlash, setGlowFlash] = useState(false);
+    const timerRef = useRef<number | null>(null);
+
+    useEffect(() => {
+      return () => {
+        if (timerRef.current) window.clearTimeout(timerRef.current);
+      };
+    }, []);
+
+    const handleClick = () => {
+      const next = !checked;
+      onToggle(next);
+      if (next && !reducedMotion) {
+        setGlowFlash(true);
+        if (timerRef.current) window.clearTimeout(timerRef.current);
+        timerRef.current = window.setTimeout(() => setGlowFlash(false), 460);
+      }
     };
 
     return (
-      <div className="min-h-full w-full flex flex-col justify-between px-3.5 sm:px-6 lg:px-8 pt-3 sm:pt-6 pb-5 sm:pb-8 select-none">
-        <div className="w-full max-w-[920px] mx-auto my-auto space-y-5 sm:space-y-6">
-          {/* 1. ULTRON ORBITAL CORE COMMAND STAGE (Original Spatial Instrument Header) */}
-          <motion.section
-            initial={prefersReducedMotion ? false : { opacity: 0, y: 12 }}
-            animate={{ opacity: 1, y: 0 }}
-            transition={{ duration: 0.32, ease: EASE_OUT_EXPO }}
-            aria-label="Ultron Intelligence Core and Mode Stage"
-            className="ultron-studio-card ultron-orbital-horizon relative overflow-hidden p-4 sm:p-6"
-          >
-            {/* Subtle mode-reactive orbital coordinate grid accent */}
-            <div
-              aria-hidden="true"
-              className="pointer-events-none absolute -top-24 left-1/2 -translate-x-1/2 w-[460px] h-[220px] rounded-full blur-3xl transition-colors duration-500"
-              style={{ backgroundColor: currentLens.softBg }}
-            />
-
-            <div className="relative z-10 flex flex-col md:flex-row md:items-center justify-between gap-4 sm:gap-6">
-              {/* Left: Interactive State-Aware Ultron Core & Identity */}
-              <div className="flex items-start sm:items-center gap-3.5 sm:gap-4 min-w-0">
-                <motion.button
-                  type="button"
-                  onClick={handleCycleCoreMode}
-                  whileHover={prefersReducedMotion ? undefined : { scale: 1.04 }}
-                  whileTap={prefersReducedMotion ? undefined : TACTILE_TAP}
-                  transition={TACTILE_TRANSITION}
-                  title="Click Ultron Core to cycle active intelligence lens"
-                  aria-label={`Ultron Core (${currentLens.label}). Click to cycle intelligence lens.`}
-                  className="relative group shrink-0 rounded-full p-1.5 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2"
-                  style={{
-                    backgroundColor: 'var(--bg-canvas)',
-                    border: `1px solid ${currentLens.borderTint}`,
-                    boxShadow: `0 0 28px -8px ${currentLens.accentColor}44`,
-                  }}
-                >
-                  <UltronEmblem
-                    size="lg"
-                    glowColor={
-                      activeVisualMode === 'normal' ? coreGlowColor : currentLens.accentColor
-                    }
-                  />
-                </motion.button>
-
-                <div className="min-w-0 space-y-1">
-                  <div className="flex flex-wrap items-center gap-2 text-xs font-mono">
-                    <span
-                      className="font-semibold uppercase tracking-wider"
-                      style={{ color: currentLens.accentColor }}
-                    >
-                      ULTRON ORBITAL STUDIO
-                    </span>
-                    <span aria-hidden="true" style={{ color: 'var(--text-muted)' }}>
-                      ·
-                    </span>
-                    <span className="tabular-nums" style={{ color: 'var(--text-secondary)' }}>
-                      {currentLens.label}
-                    </span>
-                  </div>
-
-                  <h1
-                    className="font-display text-xl sm:text-2xl lg:text-[26px] font-bold tracking-tight leading-snug"
-                    style={{ color: 'var(--text-primary)' }}
-                  >
-                    What shall we engineer, debate, or synthesize?
-                  </h1>
-
-                  <AnimatePresence mode="wait" initial={false}>
-                    <motion.p
-                      key={activeVisualMode}
-                      initial={prefersReducedMotion ? false : { opacity: 0, y: 3 }}
-                      animate={{ opacity: 1, y: 0 }}
-                      exit={prefersReducedMotion ? undefined : { opacity: 0, y: -3 }}
-                      transition={{ duration: 0.18, ease: EASE_PANEL }}
-                      className="text-[13.5px] sm:text-sm leading-relaxed max-w-[64ch]"
-                      style={{ color: 'var(--text-secondary)' }}
-                    >
-                      {currentLens.tagline}
-                    </motion.p>
-                  </AnimatePresence>
-                </div>
-              </div>
-
-              {/* Right: Live Hands-Free Voice Companion Quick Trigger */}
-              <div className="flex items-center gap-2 self-start md:self-center shrink-0">
-                <motion.button
-                  type="button"
-                  whileHover={prefersReducedMotion ? undefined : { y: -1 }}
-                  whileTap={prefersReducedMotion ? undefined : TACTILE_TAP}
-                  transition={TACTILE_TRANSITION}
-                  onClick={() => onQuickAction('voice')}
-                  className="min-h-[42px] px-3.5 py-2 rounded-xl border text-[13px] font-medium inline-flex items-center gap-2 cursor-pointer touch-manipulation"
-                  style={{
-                    backgroundColor: 'var(--bg-elevated)',
-                    borderColor: 'var(--accent-border)',
-                    color: 'var(--text-primary)',
-                  }}
-                  title="Open hands-free Live Voice Orb"
-                >
-                  <Mic className="w-4 h-4 shrink-0" style={{ color: 'var(--accent-primary)' }} />
-                  <span>Voice Orb</span>
-                </motion.button>
-
-                <motion.button
-                  type="button"
-                  whileHover={prefersReducedMotion ? undefined : { y: -1 }}
-                  whileTap={prefersReducedMotion ? undefined : TACTILE_TAP}
-                  transition={TACTILE_TRANSITION}
-                  onClick={() => onQuickAction('study')}
-                  className="min-h-[42px] px-3.5 py-2 rounded-xl border text-[13px] font-medium inline-flex items-center gap-2 cursor-pointer touch-manipulation"
-                  style={{
-                    backgroundColor: 'var(--bg-elevated)',
-                    borderColor: 'var(--border-subtle)',
-                    color: 'var(--text-secondary)',
-                  }}
-                  title="Open Study Pack & PDF Studio"
-                >
-                  <BookOpen className="w-4 h-4 shrink-0" style={{ color: currentLens.accentColor }} />
-                  <span>Study Pack</span>
-                </motion.button>
-              </div>
-            </div>
-
-            {/* 2. FOUR-LENS CAPABILITY SWITCHER (Ergonomic 44px Touch Targets) */}
-            <div className="relative z-10 mt-5 pt-4 border-t" style={{ borderColor: 'var(--border-subtle)' }}>
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                <div
-                  role="tablist"
-                  aria-label="Ultron Intelligence Mode Lenses"
-                  className="grid grid-cols-2 sm:inline-flex items-center gap-1.5 p-1 rounded-xl border"
-                  style={{
-                    backgroundColor: 'var(--bg-canvas)',
-                    borderColor: 'var(--border-subtle)',
-                  }}
-                >
-                  {(['normal', 'debate', 'image', 'video'] as const).map((lensId) => {
-                    const lens = MODE_LENSES[lensId];
-                    const isActive = activeVisualMode === lensId;
-                    return (
-                      <button
-                        key={lensId}
-                        type="button"
-                        role="tab"
-                        aria-selected={isActive}
-                        onClick={() => onSelectMode(lensId)}
-                        className="relative min-h-[40px] sm:min-h-[38px] px-3 sm:px-3.5 py-1.5 rounded-lg text-[13px] font-medium flex items-center justify-center sm:justify-start gap-2 transition-colors cursor-pointer touch-manipulation"
-                        style={{
-                          color: isActive ? 'var(--text-primary)' : 'var(--text-secondary)',
-                        }}
-                      >
-                        {isActive && (
-                          <motion.span
-                            layoutId="ultron-home-lens-pill"
-                            transition={prefersReducedMotion ? { duration: 0.05 } : TAB_SPRING}
-                            className="absolute inset-0 rounded-lg border"
-                            style={{
-                              backgroundColor: lens.softBg,
-                              borderColor: lens.borderTint,
-                            }}
-                          />
-                        )}
-                        <span
-                          className="relative z-10 shrink-0"
-                          style={{ color: isActive ? lens.accentColor : 'var(--text-muted)' }}
-                        >
-                          {lens.icon}
-                        </span>
-                        <span className="relative z-10 truncate">{lens.shortLabel}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-
-                {/* Authentic Routing Telemetry Strip (Zero-Pill Unboxed Metadata) */}
-                <div
-                  className="text-xs font-mono tabular-nums truncate px-1"
-                  style={{ color: 'var(--text-muted)' }}
-                >
-                  {currentLens.routingSummary}
-                </div>
-              </div>
-            </div>
-          </motion.section>
-
-          {/* Optional Auth Notice */}
-          {authError && (
-            <div
-              className="px-4 py-3 rounded-xl border text-xs leading-relaxed"
-              style={{
-                backgroundColor: 'rgba(244, 63, 94, 0.1)',
-                borderColor: 'rgba(244, 63, 94, 0.35)',
-                color: '#fda4af',
-              }}
-            >
-              {authError}
-            </div>
-          )}
-
-          {/* 3. CURATED MISSION BLUEPRINTS (2-Column Editorial Workflow Cards) */}
-          <AnimatePresence mode="wait" initial={false}>
-            <motion.section
-              key={activeVisualMode}
-              initial={prefersReducedMotion ? false : { opacity: 0, y: 8 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={prefersReducedMotion ? undefined : { opacity: 0, y: -6 }}
-              transition={{ duration: 0.22, ease: EASE_PANEL }}
-              aria-label={`${currentLens.label} workflows`}
-              className="grid grid-cols-1 sm:grid-cols-2 gap-3 sm:gap-3.5"
-            >
-              {currentMissions.map((mission) => (
-                <motion.button
-                  key={mission.id}
-                  type="button"
-                  whileHover={prefersReducedMotion ? undefined : { y: -2 }}
-                  whileTap={prefersReducedMotion ? undefined : TACTILE_TAP}
-                  transition={TACTILE_TRANSITION}
-                  onClick={() => onQuickAction(mission.id)}
-                  className="ultron-studio-card ultron-studio-card-interactive group text-left p-4 sm:p-4.5 flex flex-col justify-between gap-3 min-h-[124px] cursor-pointer touch-manipulation"
-                >
-                  <div className="space-y-1.5 min-w-0">
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-2 min-w-0">
-                        <span
-                          className="w-8 h-8 rounded-lg border flex items-center justify-center shrink-0 transition-transform duration-200 group-hover:scale-105"
-                          style={{
-                            backgroundColor: 'var(--bg-elevated)',
-                            borderColor: 'var(--border-subtle)',
-                            color: mission.accent,
-                          }}
-                        >
-                          {mission.icon}
-                        </span>
-                        <span
-                          className="text-xs font-mono uppercase tracking-wider truncate"
-                          style={{ color: 'var(--text-muted)' }}
-                        >
-                          {mission.category}
-                        </span>
-                      </div>
-                      <ArrowUpRight
-                        className="w-4 h-4 shrink-0 transition-transform duration-200 group-hover:translate-x-0.5 group-hover:-translate-y-0.5"
-                        style={{ color: 'var(--text-muted)' }}
-                      />
-                    </div>
-
-                    <h2
-                      className="font-display text-[15px] sm:text-base font-semibold tracking-tight pt-0.5"
-                      style={{ color: 'var(--text-primary)' }}
-                    >
-                      {mission.title}
-                    </h2>
-
-                    <p
-                      className="text-[13px] leading-relaxed line-clamp-2"
-                      style={{ color: 'var(--text-secondary)' }}
-                    >
-                      {mission.description}
-                    </p>
-                  </div>
-
-                  <div
-                    className="pt-2 border-t flex items-center justify-between gap-2 text-[11.5px] font-mono tabular-nums"
-                    style={{
-                      borderColor: 'var(--border-subtle)',
-                      color: 'var(--text-muted)',
-                    }}
-                  >
-                    <span className="truncate">{mission.meta}</span>
-                    <span
-                      className="font-medium shrink-0 transition-colors"
-                      style={{ color: currentLens.accentColor }}
-                    >
-                      Launch →
-                    </span>
-                  </div>
-                </motion.button>
-              ))}
-            </motion.section>
-          </AnimatePresence>
-
-          {/* 4. ACTIVE WORKSPACE & PERSONAL INTELLIGENCE CONTEXT BAR */}
-          <motion.section
-            initial={prefersReducedMotion ? false : { opacity: 0, y: 8 }}
-            animate={{ opacity: 1, y: 0 }}
-            transition={{ duration: 0.28, delay: 0.08, ease: EASE_OUT_EXPO }}
-            aria-label="Active workspace intelligence context"
-            className="rounded-2xl border px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5"
-            style={{
-              backgroundColor: 'var(--bg-surface)',
-              borderColor: 'var(--border-subtle)',
-            }}
-          >
-            <div className="flex items-center gap-2 text-xs font-mono" style={{ color: 'var(--text-muted)' }}>
-              <span className="font-semibold uppercase tracking-wider" style={{ color: 'var(--text-secondary)' }}>
-                Active Context
-              </span>
-              <span aria-hidden="true">·</span>
-              <span>Click any module to configure</span>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
-              <button
-                type="button"
-                onClick={() => onOpenDrawer?.('roles')}
-                className="min-h-[36px] px-2.5 py-1 rounded-lg border text-xs font-medium inline-flex items-center gap-1.5 transition-colors hover:bg-white/5 cursor-pointer touch-manipulation"
-                style={{
-                  backgroundColor: 'var(--bg-elevated)',
-                  borderColor: 'var(--border-subtle)',
-                  color: 'var(--text-primary)',
-                }}
-                title="Switch active AI persona or custom system rules"
-              >
-                <UserCheck className="w-3.5 h-3.5" style={{ color: 'var(--accent-primary)' }} />
-                <span className="truncate max-w-[140px]">{activeRoleName}</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => onOpenMemoryInspector?.()}
-                className="min-h-[36px] px-2.5 py-1 rounded-lg border text-xs font-medium inline-flex items-center gap-1.5 tabular-nums transition-colors hover:bg-white/5 cursor-pointer touch-manipulation"
-                style={{
-                  backgroundColor: 'var(--bg-elevated)',
-                  borderColor: 'var(--border-subtle)',
-                  color: 'var(--text-secondary)',
-                }}
-                title="Inspect and pin personal intelligence memories"
-              >
-                <Brain className="w-3.5 h-3.5 text-purple-400" />
-                <span>{memoriesCount} Memories</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => onOpenDrawer?.('skills')}
-                className="min-h-[36px] px-2.5 py-1 rounded-lg border text-xs font-medium inline-flex items-center gap-1.5 tabular-nums transition-colors hover:bg-white/5 cursor-pointer touch-manipulation"
-                style={{
-                  backgroundColor: 'var(--bg-elevated)',
-                  borderColor: 'var(--border-subtle)',
-                  color: 'var(--text-secondary)',
-                }}
-                title="Manage active GitHub Skills"
-              >
-                <FolderGit2 className="w-3.5 h-3.5 text-emerald-400" />
-                <span>{enabledSkillsCount} Skills</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => onOpenDrawer?.('drive')}
-                className="min-h-[36px] px-2.5 py-1 rounded-lg border text-xs font-medium inline-flex items-center gap-1.5 transition-colors hover:bg-white/5 cursor-pointer touch-manipulation"
-                style={{
-                  backgroundColor: driveConnected ? 'rgba(16, 185, 129, 0.1)' : 'var(--bg-elevated)',
-                  borderColor: driveConnected ? 'rgba(16, 185, 129, 0.35)' : 'var(--border-subtle)',
-                  color: driveConnected ? '#34d399' : 'var(--text-secondary)',
-                }}
-                title="Import or export Google Drive documents"
-              >
-                <HardDrive className="w-3.5 h-3.5" />
-                <span>{driveConnected ? 'Drive Connected' : 'Google Drive'}</span>
-              </button>
-            </div>
-          </motion.section>
-        </div>
-      </div>
+      <motion.button
+        type="button"
+        role="switch"
+        aria-checked={checked}
+        onClick={handleClick}
+        whileHover={reducedMotion ? undefined : { y: -1, scale: 1.015 }}
+        whileTap={reducedMotion ? undefined : { scale: 0.96 }}
+        transition={{ duration: 0.14, ease: EASE_OUT_EXPO }}
+        className="relative inline-flex items-center gap-2 min-h-[34px] px-2.5 py-1.5 rounded-xl border text-xs font-medium cursor-pointer select-none touch-manipulation transition-colors"
+        style={{
+          backgroundColor: checked ? 'var(--accent-soft)' : 'var(--bg-input)',
+          borderColor: glowFlash
+            ? accentColor
+            : checked
+              ? 'var(--accent-border)'
+              : 'var(--border-subtle)',
+          color: checked ? 'var(--text-primary)' : 'var(--text-secondary)',
+          boxShadow: glowFlash
+            ? `0 0 0 1px ${accentColor}, 0 0 18px -4px ${accentColor}`
+            : 'none',
+        }}
+      >
+        <span
+          className="shrink-0 transition-colors"
+          style={{ color: checked ? accentColor : 'var(--text-muted)' }}
+          aria-hidden="true"
+        >
+          {icon}
+        </span>
+        <span className="whitespace-nowrap">{label}</span>
+        <span
+          aria-hidden="true"
+          className="relative inline-flex items-center w-7 h-4 rounded-full p-0.5 shrink-0 transition-colors"
+          style={{
+            backgroundColor: checked ? accentColor : 'var(--border-strong)',
+          }}
+        >
+          <motion.span
+            animate={{ x: checked ? 12 : 0 }}
+            transition={reducedMotion ? { duration: 0.08 } : THUMB_SPRING}
+            className="block w-3 h-3 rounded-full bg-white shadow-sm"
+            style={{ willChange: 'transform' }}
+          />
+        </span>
+      </motion.button>
     );
   },
 );
+TactileSwitch.displayName = 'TactileSwitch';
+
+interface MagneticChipProps {
+  chip: StarterChipDef;
+  accentColor: string;
+  reducedMotion: boolean;
+  onSelect: (action: FrontQuickActionPayload['action']) => void;
+}
+
+const MagneticChip: React.FC<MagneticChipProps> = React.memo(
+  ({ chip, accentColor, reducedMotion, onSelect }) => {
+    const [hovered, setHovered] = useState(false);
+
+    return (
+      <motion.button
+        type="button"
+        onClick={() => onSelect(chip.action)}
+        onHoverStart={() => setHovered(true)}
+        onHoverEnd={() => setHovered(false)}
+        whileHover={reducedMotion ? undefined : { y: -2, scale: 1.02 }}
+        whileTap={reducedMotion ? undefined : { scale: 0.96 }}
+        transition={{ type: 'spring', stiffness: 440, damping: 28 }}
+        className="group relative overflow-hidden inline-flex items-center gap-2 min-h-[38px] px-3.5 py-2 rounded-full border text-xs sm:text-[13px] font-medium cursor-pointer select-none touch-manipulation"
+        style={{
+          backgroundColor: 'var(--bg-elevated)',
+          borderColor: hovered ? 'var(--accent-border)' : 'var(--border-subtle)',
+          color: 'var(--text-primary)',
+          boxShadow: hovered
+            ? `0 10px 24px -14px ${accentColor}`
+            : '0 2px 10px -8px rgba(0,0,0,0.45)',
+          willChange: 'transform, opacity',
+        }}
+      >
+        {/* GPU-composited shimmering border highlight sweep on hover */}
+        {!reducedMotion && (
+          <motion.span
+            aria-hidden="true"
+            initial={false}
+            animate={
+              hovered
+                ? { x: ['-120%', '135%'], opacity: [0, 0.85, 0] }
+                : { x: '-120%', opacity: 0 }
+            }
+            transition={{ duration: 0.68, ease: EASE_OUT_EXPO }}
+            className="pointer-events-none absolute inset-y-0 left-0 w-1/2"
+            style={{
+              background: `linear-gradient(100deg, transparent 0%, ${accentColor}38 50%, transparent 100%)`,
+              willChange: 'transform, opacity',
+            }}
+          />
+        )}
+        <span
+          className="relative z-10 shrink-0 transition-transform duration-150 group-hover:scale-110"
+          style={{ color: accentColor }}
+          aria-hidden="true"
+        >
+          {chip.icon}
+        </span>
+        <span className="relative z-10 whitespace-nowrap tracking-[-0.01em]">{chip.label}</span>
+      </motion.button>
+    );
+  },
+);
+MagneticChip.displayName = 'MagneticChip';
+
+export const InteractiveFrontPage = React.forwardRef<HTMLDivElement, InteractiveFrontPageProps>(
+  (
+    {
+      mode,
+      outputType,
+      coreGlowColor,
+      themeId,
+      authError,
+      autoFixOnSend,
+      voiceEnabled,
+      cardsEnabled,
+      onSelectMode,
+      onSelectTheme,
+      onToggleAutoFix,
+      onToggleVoice,
+      onToggleCards,
+      onQuickAction,
+    },
+    forwardedRef,
+  ) => {
+    const prefersReducedMotion = Boolean(useReducedMotion());
+    const stageRef = useRef<HTMLDivElement | null>(null);
+    const pulseIdRef = useRef(0);
+    const [pulses, setPulses] = useState<EnergyPulse[]>([]);
+    const [panelOpen, setPanelOpen] = useState<boolean>(() =>
+      typeof window !== 'undefined' ? window.innerHeight >= 620 : true,
+    );
+    const [modeTiltKey, setModeTiltKey] = useState(0);
+
+    const activeVisualMode: VisualFrontMode =
+      outputType === 'image'
+        ? 'image'
+        : outputType === 'video'
+          ? 'video'
+          : mode === 'debate'
+            ? 'debate'
+            : mode === 'fast'
+              ? 'fast'
+              : 'normal';
+
+    const activeThemeMeta = useMemo(
+      () => THEMES.find((t) => t.id === themeId) || THEMES[0],
+      [themeId],
+    );
+
+    const activeAccentHex = useMemo(() => {
+      if (activeVisualMode === 'fast') return '#06B6D4';
+      if (activeVisualMode === 'debate') return '#A855F7';
+      if (activeVisualMode === 'image') return '#10B981';
+      if (activeVisualMode === 'video') return '#F59E0B';
+      return coreGlowColor || activeThemeMeta.defaultGlow;
+    }, [activeVisualMode, coreGlowColor, activeThemeMeta.defaultGlow]);
+
+    const starterChips = useMemo(
+      () => STARTER_CHIPS_BY_MODE[activeVisualMode].slice(0, 3),
+      [activeVisualMode],
+    );
+
+    // Zero-rerender pointer-reactive spring values
+    const rawPointerX = useMotionValue(0);
+    const rawPointerY = useMotionValue(0);
+    const rawNormX = useMotionValue(0);
+    const rawNormY = useMotionValue(0);
+    const rawSpotlightOpacity = useMotionValue(0);
+
+    const springPointerX = useSpring(rawPointerX, POINTER_SPRING);
+    const springPointerY = useSpring(rawPointerY, POINTER_SPRING);
+    const springNormX = useSpring(rawNormX, POINTER_SPRING);
+    const springNormY = useSpring(rawNormY, POINTER_SPRING);
+    const springSpotlightOpacity = useSpring(rawSpotlightOpacity, {
+      stiffness: 160,
+      damping: 26,
+    });
+
+    // Multi-ring ambient core parallax (GPU transform only)
+    const outerRingX = useTransform(springNormX, [-1, 1], [-14, 14]);
+    const outerRingY = useTransform(springNormY, [-1, 1], [-12, 12]);
+    const innerRingX = useTransform(springNormX, [-1, 1], [-7, 7]);
+    const innerRingY = useTransform(springNormY, [-1, 1], [-6, 6]);
+    const coreParallaxX = useTransform(springNormX, [-1, 1], [-4, 4]);
+    const coreParallaxY = useTransform(springNormY, [-1, 1], [-4, 4]);
+
+    const setMergedRef = useCallback(
+      (node: HTMLDivElement | null) => {
+        stageRef.current = node;
+        if (typeof forwardedRef === 'function') {
+          forwardedRef(node);
+        } else if (forwardedRef) {
+          forwardedRef.current = node;
+        }
+      },
+      [forwardedRef],
+    );
+
+    const handleStagePointerMove = useCallback(
+      (e: React.PointerEvent<HTMLDivElement>) => {
+        if (prefersReducedMotion) return;
+        const el = stageRef.current;
+        if (!el) return;
+        const rect = el.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return;
+
+        const relX = e.clientX - rect.left;
+        const relY = e.clientY - rect.top;
+        // Center spotlight on pointer (spotlight element is 440x440 anchored at top-left)
+        rawPointerX.set(relX - 220);
+        rawPointerY.set(relY - 220);
+        rawNormX.set(Math.max(-1, Math.min(1, (relX / rect.width - 0.5) * 2)));
+        rawNormY.set(Math.max(-1, Math.min(1, (relY / rect.height - 0.5) * 2)));
+        rawSpotlightOpacity.set(1);
+      },
+      [prefersReducedMotion, rawNormX, rawNormY, rawPointerX, rawPointerY, rawSpotlightOpacity],
+    );
+
+    const handleStagePointerLeave = useCallback(() => {
+      rawNormX.set(0);
+      rawNormY.set(0);
+      rawSpotlightOpacity.set(0);
+    }, [rawNormX, rawNormY, rawSpotlightOpacity]);
+
+    const triggerEnergyPulse = useCallback(() => {
+      if (prefersReducedMotion) return;
+      const nextId = ++pulseIdRef.current;
+      setPulses((prev) => [...prev.slice(-3), { id: nextId, tint: activeAccentHex }]);
+    }, [activeAccentHex, prefersReducedMotion]);
+
+    const handleRemovePulse = useCallback((id: number) => {
+      setPulses((prev) => prev.filter((p) => p.id !== id));
+    }, []);
+
+    const handleModeClick = useCallback(
+      (next: VisualFrontMode) => {
+        onSelectMode(next);
+        setModeTiltKey((k) => k + 1);
+      },
+      [onSelectMode],
+    );
+
+    const beatVariants = prefersReducedMotion ? REDUCED_BEAT_VARIANTS : BEAT_VARIANTS;
+
+    return (
+      <motion.div
+        ref={setMergedRef}
+        variants={STAGE_CONTAINER_VARIANTS}
+        initial="hidden"
+        animate="visible"
+        exit={prefersReducedMotion ? { opacity: 0, transition: { duration: 0.12 } } : 'exit'}
+        onPointerMove={handleStagePointerMove}
+        onPointerLeave={handleStagePointerLeave}
+        className="relative w-full min-h-full flex flex-col items-center justify-between px-3 sm:px-6 pt-3 sm:pt-5 pb-3 sm:pb-5 overflow-hidden select-none"
+        style={{ willChange: 'transform, opacity' }}
+      >
+        {/* Pointer-Reactive Radial Theme-Glow Spotlight (GPU transform & opacity only) */}
+        {!prefersReducedMotion && (
+          <motion.div
+            aria-hidden="true"
+            className="pointer-events-none absolute top-0 left-0 w-[440px] h-[440px] rounded-full z-0"
+            style={{
+              x: springPointerX,
+              y: springPointerY,
+              opacity: springSpotlightOpacity,
+              background: `radial-gradient(circle, ${activeAccentHex}24 0%, ${activeAccentHex}0d 38%, transparent 70%)`,
+              willChange: 'transform, opacity',
+            }}
+          />
+        )}
+
+        {/* Top Breathing Spacer + Optional Auth Error Only */}
+        <div className="relative z-10 w-full max-w-[680px] flex justify-center min-h-[12px]">
+          {authError && (
+            <div
+              role="alert"
+              className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl border text-xs"
+              style={{
+                backgroundColor: 'var(--bg-elevated)',
+                borderColor: 'rgba(244, 63, 94, 0.4)',
+                color: '#FB7185',
+              }}
+            >
+              <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate max-w-[320px]">{authError}</span>
+            </div>
+          )}
+        </div>
+
+        {/* Center Hero Stage: Beat 1 (Stage Aura & Rings) -> Beat 2 (Existing Ultron AI Logo) */}
+        <motion.div
+          variants={{
+            hidden: { opacity: 0 },
+            visible: {
+              opacity: 1,
+              transition: { staggerChildren: 0.045 },
+            },
+          }}
+          className="relative z-10 flex-1 flex flex-col items-center justify-center w-full py-6 sm:py-10"
+        >
+          <motion.button
+            type="button"
+            onClick={triggerEnergyPulse}
+            aria-label="Ultron AI core"
+            whileTap={prefersReducedMotion ? undefined : { scale: 0.96 }}
+            transition={{ type: 'spring', stiffness: 460, damping: 28 }}
+            className="group relative flex flex-col items-center justify-center cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-offset-2 rounded-full p-5 sm:p-7 touch-manipulation"
+            style={{
+              // @ts-expect-error CSS custom focus ring
+              '--tw-ring-color': activeAccentHex,
+            }}
+          >
+            {/* Beat 1: Stage Aura & Multi-Ring Ambient Core */}
+            <motion.span
+              variants={beatVariants}
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-0 flex items-center justify-center"
+            >
+              {/* Ambient Radial Core Glow */}
+              <motion.span
+                className="absolute w-56 h-56 sm:w-72 sm:h-72 rounded-full"
+                style={{
+                  x: prefersReducedMotion ? 0 : outerRingX,
+                  y: prefersReducedMotion ? 0 : outerRingY,
+                  background: `radial-gradient(circle, ${activeAccentHex}22 0%, ${activeAccentHex}0a 46%, transparent 72%)`,
+                  willChange: 'transform, opacity',
+                }}
+                animate={
+                  prefersReducedMotion
+                    ? { opacity: 0.7 }
+                    : { scale: [0.96, 1.05, 0.96], opacity: [0.65, 0.95, 0.65] }
+                }
+                transition={
+                  prefersReducedMotion
+                    ? { duration: 0.01 }
+                    : { duration: 5.5, repeat: Infinity, ease: 'easeInOut' }
+                }
+              />
+
+              {/* Outer Ambient Orbital Ring */}
+              <motion.span
+                className="absolute w-44 h-44 sm:w-56 sm:h-56 rounded-full border"
+                style={{
+                  x: prefersReducedMotion ? 0 : outerRingX,
+                  y: prefersReducedMotion ? 0 : outerRingY,
+                  borderColor: `${activeAccentHex}2a`,
+                  willChange: 'transform, opacity',
+                }}
+                animate={
+                  prefersReducedMotion
+                    ? undefined
+                    : { scale: [0.985, 1.025, 0.985], opacity: [0.35, 0.68, 0.35] }
+                }
+                transition={
+                  prefersReducedMotion
+                    ? undefined
+                    : { duration: 4.8, repeat: Infinity, ease: 'easeInOut' }
+                }
+              />
+
+              {/* Inner Ambient Orbital Ring */}
+              <motion.span
+                className="absolute w-28 h-28 sm:w-36 sm:h-36 rounded-full border"
+                style={{
+                  x: prefersReducedMotion ? 0 : innerRingX,
+                  y: prefersReducedMotion ? 0 : innerRingY,
+                  borderColor: `${activeAccentHex}44`,
+                  willChange: 'transform, opacity',
+                }}
+                animate={
+                  prefersReducedMotion
+                    ? undefined
+                    : { scale: [1, 1.04, 1], opacity: [0.45, 0.82, 0.45] }
+                }
+                transition={
+                  prefersReducedMotion
+                    ? undefined
+                    : { duration: 3.6, repeat: Infinity, ease: 'easeInOut' }
+                }
+              />
+            </motion.span>
+
+            {/* Click/Tap Expanding Concentric Energy Pulse Rings */}
+            <AnimatePresence>
+              {pulses.map((pulse) => (
+                <React.Fragment key={pulse.id}>
+                  <motion.span
+                    aria-hidden="true"
+                    initial={{ scale: 0.42, opacity: 0.85 }}
+                    animate={{ scale: 2.35, opacity: 0 }}
+                    exit={{ opacity: 0 }}
+                    transition={{ duration: 0.82, ease: EASE_OUT_EXPO }}
+                    onAnimationComplete={() => handleRemovePulse(pulse.id)}
+                    className="pointer-events-none absolute w-36 h-36 sm:w-44 sm:h-44 rounded-full border-2"
+                    style={{
+                      borderColor: pulse.tint,
+                      willChange: 'transform, opacity',
+                    }}
+                  />
+                  <motion.span
+                    aria-hidden="true"
+                    initial={{ scale: 0.36, opacity: 0.55 }}
+                    animate={{ scale: 1.8, opacity: 0 }}
+                    exit={{ opacity: 0 }}
+                    transition={{ duration: 0.72, delay: 0.08, ease: EASE_OUT_EXPO }}
+                    className="pointer-events-none absolute w-36 h-36 sm:w-44 sm:h-44 rounded-full border"
+                    style={{
+                      borderColor: pulse.tint,
+                      willChange: 'transform, opacity',
+                    }}
+                  />
+                </React.Fragment>
+              ))}
+            </AnimatePresence>
+
+            {/* Beat 2: Existing Ultron AI Logo (Completely Untouched) */}
+            <motion.div
+              variants={beatVariants}
+              style={{
+                x: prefersReducedMotion ? 0 : coreParallaxX,
+                y: prefersReducedMotion ? 0 : coreParallaxY,
+                willChange: 'transform',
+              }}
+              className="relative z-10 flex flex-col items-center gap-3.5"
+            >
+              <UltronEmblem size="lg" glowColor={activeAccentHex} />
+              <h1
+                className="text-xl sm:text-2xl font-semibold tracking-tight"
+                style={{ color: 'var(--text-primary)' }}
+              >
+                Ultron AI
+              </h1>
+            </motion.div>
+          </motion.button>
+        </motion.div>
+
+        {/* Bottom Docked Stage Stack: Beat 3 (Interactive Control Panel) + Beat 4 (3 Magnetic Starter Chips) */}
+        <div className="relative z-10 w-full max-w-[740px] flex flex-col items-center gap-3.5 sm:gap-4">
+          {/* Beat 3: Collapsible Glassmorphic Interactive Control Panel */}
+          <motion.div variants={beatVariants} className="w-full flex flex-col items-center">
+            <LayoutGroup id="front-control-panel">
+              <div className="flex items-center justify-center mb-2">
+                <motion.button
+                  type="button"
+                  onClick={() => setPanelOpen((prev) => !prev)}
+                  aria-expanded={panelOpen}
+                  aria-controls="ultron-front-controls"
+                  whileHover={prefersReducedMotion ? undefined : { y: -1, scale: 1.02 }}
+                  whileTap={prefersReducedMotion ? undefined : { scale: 0.96 }}
+                  transition={{ duration: 0.14 }}
+                  className="inline-flex items-center gap-1.5 min-h-[30px] px-3 py-1 rounded-full border text-[11px] font-medium cursor-pointer touch-manipulation transition-colors"
+                  style={{
+                    backgroundColor: 'var(--bg-elevated)',
+                    borderColor: panelOpen ? 'var(--accent-border)' : 'var(--border-subtle)',
+                    color: panelOpen ? 'var(--text-primary)' : 'var(--text-muted)',
+                  }}
+                >
+                  <SlidersHorizontal
+                    className="w-3 h-3"
+                    style={{ color: activeAccentHex }}
+                    aria-hidden="true"
+                  />
+                  <span>Controls</span>
+                  <motion.span
+                    animate={{ rotate: panelOpen ? 180 : 0 }}
+                    transition={prefersReducedMotion ? { duration: 0.08 } : { duration: 0.2 }}
+                    className="inline-flex"
+                    aria-hidden="true"
+                  >
+                    <ChevronDown className="w-3 h-3" />
+                  </motion.span>
+                </motion.button>
+              </div>
+
+              <AnimatePresence initial={false}>
+                {panelOpen && (
+                  <motion.section
+                    id="ultron-front-controls"
+                    key="control-panel-body"
+                    aria-label="Ultron quick controls"
+                    initial={
+                      prefersReducedMotion
+                        ? { opacity: 0 }
+                        : { opacity: 0, y: 10, scale: 0.97 }
+                    }
+                    animate={{ opacity: 1, y: 0, scale: 1 }}
+                    exit={
+                      prefersReducedMotion
+                        ? { opacity: 0 }
+                        : { opacity: 0, y: 8, scale: 0.97 }
+                    }
+                    transition={
+                      prefersReducedMotion
+                        ? { duration: 0.12 }
+                        : { duration: 0.24, ease: EASE_OUT_EXPO }
+                    }
+                    className="w-full rounded-2xl border p-2.5 sm:p-3 backdrop-blur-xl shadow-lg"
+                    style={{
+                      backgroundColor: 'var(--bg-surface)',
+                      borderColor: 'var(--border-subtle)',
+                      boxShadow: `0 16px 38px -22px ${activeAccentHex}44, 0 8px 24px -16px rgba(0,0,0,0.55)`,
+                      willChange: 'transform, opacity',
+                    }}
+                  >
+                    <div className="flex flex-col gap-2.5">
+                      {/* Row 1: Mode Pill Bar (Normal, Fast, Debate, Image, Video) + 5 Theme Switcher Orbs */}
+                      <div className="flex flex-wrap items-center justify-between gap-2.5">
+                        {/* Mode Pill Bar */}
+                        <div
+                          role="tablist"
+                          aria-label="Mode"
+                          className="flex items-center gap-0.5 p-1 rounded-full border overflow-x-auto no-scrollbar max-w-full"
+                          style={{
+                            backgroundColor: 'var(--bg-input)',
+                            borderColor: 'var(--border-subtle)',
+                          }}
+                        >
+                          {MODE_OPTIONS.map((opt) => {
+                            const isActive = activeVisualMode === opt.id;
+                            return (
+                              <motion.button
+                                key={opt.id}
+                                type="button"
+                                role="tab"
+                                aria-selected={isActive}
+                                onClick={() => handleModeClick(opt.id)}
+                                whileHover={
+                                  prefersReducedMotion ? undefined : { scale: 1.03 }
+                                }
+                                whileTap={
+                                  prefersReducedMotion ? undefined : { scale: 0.96 }
+                                }
+                                className="relative min-h-[32px] px-2.5 sm:px-3 py-1 rounded-full text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer touch-manipulation transition-colors"
+                                style={{
+                                  color: isActive
+                                    ? 'var(--text-primary)'
+                                    : 'var(--text-muted)',
+                                }}
+                              >
+                                {isActive && (
+                                  <motion.span
+                                    layoutId="activeModePill"
+                                    transition={
+                                      prefersReducedMotion ? { duration: 0.1 } : CAPSULE_SPRING
+                                    }
+                                    className="absolute inset-0 rounded-full border"
+                                    style={{
+                                      backgroundColor: 'var(--bg-elevated)',
+                                      borderColor:
+                                        opt.id === 'normal'
+                                          ? 'var(--accent-border)'
+                                          : `${opt.tint}70`,
+                                      boxShadow: `0 4px 14px -6px ${
+                                        opt.id === 'normal' ? activeAccentHex : opt.tint
+                                      }`,
+                                    }}
+                                  />
+                                )}
+                                <motion.span
+                                  key={isActive ? `${opt.id}-${modeTiltKey}` : opt.id}
+                                  initial={
+                                    isActive && !prefersReducedMotion
+                                      ? { rotate: -14, scale: 0.9 }
+                                      : false
+                                  }
+                                  animate={{ rotate: 0, scale: 1 }}
+                                  transition={{
+                                    type: 'spring',
+                                    stiffness: 480,
+                                    damping: 22,
+                                  }}
+                                  className="relative z-10 inline-flex"
+                                  style={{ color: isActive ? opt.tint : undefined }}
+                                  aria-hidden="true"
+                                >
+                                  {opt.icon}
+                                </motion.span>
+                                <span className="relative z-10">{opt.label}</span>
+                              </motion.button>
+                            );
+                          })}
+                        </div>
+
+                        {/* 5 Live Theme Switcher Orbs */}
+                        <div
+                          role="radiogroup"
+                          aria-label="Theme"
+                          className="flex items-center gap-1.5 px-2 py-1 rounded-full border shrink-0"
+                          style={{
+                            backgroundColor: 'var(--bg-input)',
+                            borderColor: 'var(--border-subtle)',
+                          }}
+                        >
+                          {THEMES.map((theme) => {
+                            const selected = theme.id === themeId;
+                            return (
+                              <motion.button
+                                key={theme.id}
+                                type="button"
+                                role="radio"
+                                aria-checked={selected}
+                                aria-label={theme.name}
+                                title={theme.name}
+                                onClick={(e) => {
+                                  const rect = e.currentTarget.getBoundingClientRect();
+                                  onSelectTheme(theme.id, {
+                                    x: rect.left + rect.width / 2,
+                                    y: rect.top + rect.height / 2,
+                                  });
+                                }}
+                                whileHover={
+                                  prefersReducedMotion ? undefined : { scale: 1.15 }
+                                }
+                                whileTap={
+                                  prefersReducedMotion ? undefined : { scale: 0.92 }
+                                }
+                                transition={{
+                                  type: 'spring',
+                                  stiffness: 460,
+                                  damping: 24,
+                                }}
+                                className="relative w-7 h-7 rounded-full flex items-center justify-center cursor-pointer touch-manipulation focus:outline-none"
+                              >
+                                {selected && (
+                                  <motion.span
+                                    layoutId="activeThemeRing"
+                                    transition={
+                                      prefersReducedMotion ? { duration: 0.1 } : CAPSULE_SPRING
+                                    }
+                                    className="absolute inset-0 rounded-full border-2"
+                                    style={{
+                                      borderColor: theme.defaultGlow,
+                                      boxShadow: `0 0 12px -2px ${theme.defaultGlow}`,
+                                    }}
+                                  />
+                                )}
+                                <span
+                                  className="w-4 h-4 rounded-full border border-white/20 shadow-inner"
+                                  style={{
+                                    background: `radial-gradient(circle at 30% 30%, ${theme.swatches[2]}, ${theme.swatches[1]} 58%, ${theme.swatches[0]})`,
+                                  }}
+                                />
+                              </motion.button>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      {/* Row 2: Tactile Behaviour Switches (Auto-Fix, Voice, Cards) */}
+                      <div className="flex flex-wrap items-center justify-center sm:justify-between gap-2 pt-0.5">
+                        <div className="flex flex-wrap items-center justify-center gap-2">
+                          <TactileSwitch
+                            label="Auto-Fix"
+                            icon={<Wand2 className="w-3.5 h-3.5" />}
+                            checked={autoFixOnSend}
+                            accentColor={activeAccentHex}
+                            reducedMotion={prefersReducedMotion}
+                            onToggle={onToggleAutoFix}
+                          />
+                          <TactileSwitch
+                            label="Voice"
+                            icon={<Volume2 className="w-3.5 h-3.5" />}
+                            checked={voiceEnabled}
+                            accentColor={activeAccentHex}
+                            reducedMotion={prefersReducedMotion}
+                            onToggle={onToggleVoice}
+                          />
+                          <TactileSwitch
+                            label="Cards"
+                            icon={<LayoutGrid className="w-3.5 h-3.5" />}
+                            checked={cardsEnabled}
+                            accentColor={activeAccentHex}
+                            reducedMotion={prefersReducedMotion}
+                            onToggle={onToggleCards}
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  </motion.section>
+                )}
+              </AnimatePresence>
+            </LayoutGroup>
+          </motion.div>
+
+          {/* Beat 4: Up to 3 Ultra-Short Magnetic Starter Chips */}
+          <motion.div
+            variants={beatVariants}
+            className="flex flex-wrap items-center justify-center gap-2 sm:gap-2.5"
+          >
+            {starterChips.map((chip) => (
+              <MagneticChip
+                key={`${activeVisualMode}-${chip.id}`}
+                chip={chip}
+                accentColor={activeAccentHex}
+                reducedMotion={prefersReducedMotion}
+                onSelect={onQuickAction}
+              />
+            ))}
+          </motion.div>
+        </div>
+      </motion.div>
+    );
+  },
+);
+
 InteractiveFrontPage.displayName = 'InteractiveFrontPage';

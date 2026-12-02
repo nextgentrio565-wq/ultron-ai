@@ -3,12 +3,11 @@ import express from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createServer as createViteServer } from 'vite';
 import {
   ALLOWED_HUMAN_VOICES,
   ALLOWED_VOICE_STYLES,
-  ChatRequestPayload,
-  CouncilMemberId,
+  type ChatRequestPayload,
+  type CouncilMemberId,
   distillTrainingRule,
   generateStudioImage,
   generateStudioVideo,
@@ -16,12 +15,12 @@ import {
   getDefaultModelRegistry,
   getDefaultModelRouter,
   getProvidersHealthMap,
-  HumanVoiceName,
-  ImageAspectRatio,
-  ImageStylePreset,
+  type HumanVoiceName,
+  type ImageAspectRatio,
+  type ImageStylePreset,
   MediaStudioError,
-  PersonalIntelligenceContext,
-  PolishPromptMode,
+  type PersonalIntelligenceContext,
+  type PolishPromptMode,
   polishUserPrompt,
   reflectAndEvolveMemory,
   runNormalMode,
@@ -29,14 +28,14 @@ import {
   sanitizeFriendlyError,
   synthesizeHumanSpeech,
   transcribeAudioBuffer,
-  VideoAspectRatio,
-  VideoMotionPreset,
-  VoiceStylePreset,
+  type VideoAspectRatio,
+  type VideoMotionPreset,
+  type VoiceStylePreset,
 } from './server/aiEngine.ts';
 import {
-  CallerVerificationOptions,
+  type CallerVerificationOptions,
   consumeEndpointRateLimit,
-  RateCheckResult,
+  type RateCheckResult,
   redactSensitiveSecrets,
 } from './server/ledger.ts';
 import { resolveMediaAssetPath } from './server/mediaStore.ts';
@@ -49,7 +48,7 @@ import {
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 
 const ALLOWED_AUDIO_MIMES = new Set([
   'audio/webm',
@@ -1252,6 +1251,7 @@ async function startServer() {
 
   const isProd = process.env.NODE_ENV === 'production';
   if (!isProd) {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true, allowedHosts: true },
       appType: 'spa',

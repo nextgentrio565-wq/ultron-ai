@@ -34,6 +34,7 @@ interface MarkdownRendererProps {
   justFinished?: boolean;
   reducedMotion?: boolean;
   showSectionPills?: boolean;
+  showMentorCards?: boolean;
   allowTables?: boolean;
   onSubmitClarification?: (followUpPrompt: string) => void;
   clarificationDisabled?: boolean;
@@ -811,6 +812,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(
     justFinished = false,
     reducedMotion = false,
     showSectionPills = true,
+    showMentorCards = true,
     allowTables = true,
     onSubmitClarification,
     clarificationDisabled = false,
@@ -934,6 +936,21 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(
           <div className="space-y-3.5 min-w-0 max-w-full">
             {parsedMentor.segments.map((segment, idx) => {
               if (segment.type === 'goal-card') {
+                if (!showMentorCards) {
+                  const fallbackLines = [
+                    segment.data.headline ? `**${segment.data.headline}**` : '',
+                    segment.data.summary || '',
+                  ].filter(Boolean);
+                  if (fallbackLines.length === 0) return null;
+                  return (
+                    <MarkdownSegment
+                      key={segment.key}
+                      content={fallbackLines.join('\n\n')}
+                      shouldStabilize={false}
+                      streamClass=""
+                    />
+                  );
+                }
                 return (
                   <GoalHighlightCard
                     key={segment.key}
@@ -943,6 +960,25 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(
                 );
               }
               if (segment.type === 'clarify-card') {
+                if (!showMentorCards) {
+                  const fallbackLines = [
+                    segment.data.title ? `**${segment.data.title}**` : '',
+                    segment.data.subtitle || '',
+                    ...segment.data.questions.flatMap((q) => [
+                      q.question ? `- ${q.question}` : '',
+                      ...q.options.map((opt) => `  - ${opt}`),
+                    ]),
+                  ].filter(Boolean);
+                  if (fallbackLines.length === 0) return null;
+                  return (
+                    <MarkdownSegment
+                      key={segment.key}
+                      content={fallbackLines.join('\n')}
+                      shouldStabilize={false}
+                      streamClass=""
+                    />
+                  );
+                }
                 return (
                   <InteractiveClarifyCard
                     key={segment.key}
@@ -968,7 +1004,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(
               );
             })}
 
-            {isStreaming && parsedMentor.pendingBlock && (
+            {isStreaming && showMentorCards && parsedMentor.pendingBlock && (
               <PendingMentorCardPlaceholder kind={parsedMentor.pendingBlock} />
             )}
           </div>
