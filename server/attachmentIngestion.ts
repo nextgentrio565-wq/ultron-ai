@@ -397,8 +397,42 @@ export function parseDataUrlOrBase64(
 }
 
 // ============================================================================
-// IMAGE SIGNATURE & DIMENSION VALIDATION (NEVER TRUST CLIENT MIME)
+// SHARED IEEE 802.3 CRC32 (ZERO EXTERNAL DEPENDENCIES)
 // ============================================================================
+
+const CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) {
+      c = (c >>> 1) ^ (c & 1 ? 0xedb88320 : 0);
+    }
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+
+export function computeCrc32(buf: Buffer): number {
+  const nativeCrc32 = (zlib as unknown as { crc32?: (data: Buffer) => number }).crc32;
+  if (typeof nativeCrc32 === 'function') {
+    return nativeCrc32(buf) >>> 0;
+  }
+  let crc = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    crc = (crc >>> 8) ^ CRC32_TABLE[(crc ^ buf[i]) & 0xff];
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+// ============================================================================
+// IMAGE SIGNATURE, DIMENSION & STRUCTURAL INTEGRITY VALIDATION
+// (NEVER TRUST CLIENT MIME — ZERO EXTERNAL DEPENDENCIES)
+// ============================================================================
+
+const MAX_PNG_CHUNKS = 2048;
+const MAX_PNG_INFLATE_BYTES = 48 * 1024 * 1024; // 48 MB decompressed scanline ceiling
+const MAX_WEBP_CHUNKS = 512;
+const MAX_GIF_BLOCKS = 4096;
 
 function looksLikeMarkupOrScript(buf: Buffer): boolean {
   const sample = buf
@@ -466,127 +500,606 @@ function detectImageSignature(buf: Buffer): SupportedImageMimeType | null {
   return null;
 }
 
-function parsePngDimensions(buf: Buffer): { width: number; height: number } | null {
-  // Minimum PNG header + IHDR length(4) + 'IHDR'(4) + width(4) + height(4) = 24 bytes
-  if (buf.length < 24) return null;
-  if (buf.toString('ascii', 12, 16) !== 'IHDR') return null;
-  const width = buf.readUInt32BE(16);
-  const height = buf.readUInt32BE(20);
-  if (width <= 0 || height <= 0) return null;
-  return { width, height };
+interface ParsedImageValidation {
+  width: number;
+  height: number;
+  /** Optional post-dimension-cap deep verification (e.g. PNG IDAT zlib decompression) */
+  verifyPayloadAfterDimensionCheck?: () => string | null;
 }
 
-function parseGifDimensions(buf: Buffer): { width: number; height: number } | null {
-  if (buf.length < 10) return null;
-  const width = buf.readUInt16LE(6);
-  const height = buf.readUInt16LE(8);
-  if (width <= 0 || height <= 0) return null;
-  return { width, height };
+function isValidPngBitDepth(colorType: number, bitDepth: number): boolean {
+  switch (colorType) {
+    case 0: // Grayscale
+      return bitDepth === 1 || bitDepth === 2 || bitDepth === 4 || bitDepth === 8 || bitDepth === 16;
+    case 2: // Truecolor (RGB)
+    case 4: // Grayscale + Alpha
+    case 6: // Truecolor + Alpha (RGBA)
+      return bitDepth === 8 || bitDepth === 16;
+    case 3: // Indexed-color
+      return bitDepth === 1 || bitDepth === 2 || bitDepth === 4 || bitDepth === 8;
+    default:
+      return false;
+  }
 }
 
-function parseJpegDimensions(buf: Buffer): { width: number; height: number } | null {
-  // Walk JPEG marker segments until SOF0..SOF3 / SOF5..SOF7 / SOF9..SOF11 / SOF13..SOF15
-  let offset = 2;
+function pngChannelCount(colorType: number): number {
+  switch (colorType) {
+    case 0:
+    case 3:
+      return 1;
+    case 2:
+      return 3;
+    case 4:
+      return 2;
+    case 6:
+      return 4;
+    default:
+      return 0;
+  }
+}
+
+function validatePngStructure(buf: Buffer): { ok: true; data: ParsedImageValidation } | { ok: false; reason: string } {
+  // Minimum PNG: 8-byte signature + 25-byte IHDR + 12-byte IEND = 45 bytes
+  if (buf.length < 45) {
+    return { ok: false, reason: 'PNG file is truncated (too short to contain valid chunks).' };
+  }
+
+  let offset = 8;
+  let chunkCount = 0;
+  let width = 0;
+  let height = 0;
+  let bitDepth = 0;
+  let colorType = 0;
+  let interlaceMethod = 0;
+  let sawIhdr = false;
+  let sawPlte = false;
+  let sawIend = false;
+  const idatBuffers: Buffer[] = [];
+  let totalIdatBytes = 0;
+
+  while (offset < buf.length) {
+    chunkCount += 1;
+    if (chunkCount > MAX_PNG_CHUNKS) {
+      return { ok: false, reason: 'PNG exceeds maximum safe chunk count.' };
+    }
+    if (offset + 12 > buf.length) {
+      return { ok: false, reason: 'PNG has a truncated chunk header.' };
+    }
+
+    const chunkLen = buf.readUInt32BE(offset);
+    if (chunkLen > 0x7fffffff || offset + 12 + chunkLen > buf.length) {
+      return { ok: false, reason: 'PNG chunk length extends beyond end of file.' };
+    }
+
+    const typeBytes = buf.subarray(offset + 4, offset + 8);
+    for (let i = 0; i < 4; i++) {
+      const c = typeBytes[i];
+      const isAsciiLetter = (c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a);
+      if (!isAsciiLetter) {
+        return { ok: false, reason: 'PNG contains a chunk with an invalid non-ASCII type.' };
+      }
+    }
+    const chunkType = typeBytes.toString('ascii');
+
+    // Verify chunk CRC32 over type + data
+    const expectedCrc = buf.readUInt32BE(offset + 8 + chunkLen);
+    const actualCrc = computeCrc32(buf.subarray(offset + 4, offset + 8 + chunkLen));
+    if (actualCrc !== expectedCrc) {
+      return { ok: false, reason: `PNG chunk "${chunkType}" failed CRC32 integrity verification.` };
+    }
+
+    const dataStart = offset + 8;
+    const dataEnd = dataStart + chunkLen;
+
+    if (chunkCount === 1) {
+      if (chunkType !== 'IHDR' || chunkLen !== 13) {
+        return { ok: false, reason: 'PNG must begin with a valid 13-byte IHDR chunk.' };
+      }
+      width = buf.readUInt32BE(dataStart);
+      height = buf.readUInt32BE(dataStart + 4);
+      bitDepth = buf[dataStart + 8];
+      colorType = buf[dataStart + 9];
+      const compressionMethod = buf[dataStart + 10];
+      const filterMethod = buf[dataStart + 11];
+      interlaceMethod = buf[dataStart + 12];
+
+      if (width <= 0 || height <= 0) {
+        return { ok: false, reason: 'PNG IHDR has invalid zero dimensions.' };
+      }
+      if (!isValidPngBitDepth(colorType, bitDepth)) {
+        return { ok: false, reason: 'PNG IHDR specifies an invalid colorType/bitDepth combination.' };
+      }
+      if (compressionMethod !== 0 || filterMethod !== 0 || (interlaceMethod !== 0 && interlaceMethod !== 1)) {
+        return { ok: false, reason: 'PNG IHDR specifies an unsupported compression, filter, or interlace method.' };
+      }
+      sawIhdr = true;
+    } else if (chunkType === 'IHDR') {
+      return { ok: false, reason: 'PNG contains duplicate IHDR chunks.' };
+    } else if (chunkType === 'PLTE') {
+      if (chunkLen === 0 || chunkLen % 3 !== 0 || chunkLen > 768) {
+        return { ok: false, reason: 'PNG PLTE palette chunk has an invalid length.' };
+      }
+      sawPlte = true;
+    } else if (chunkType === 'IDAT') {
+      if (chunkLen > 0) {
+        idatBuffers.push(buf.subarray(dataStart, dataEnd));
+        totalIdatBytes += chunkLen;
+      }
+    } else if (chunkType === 'IEND') {
+      if (chunkLen !== 0) {
+        return { ok: false, reason: 'PNG IEND chunk must have 0-byte payload.' };
+      }
+      sawIend = true;
+      offset = dataEnd + 4;
+      break;
+    }
+
+    offset = dataEnd + 4;
+  }
+
+  if (!sawIhdr) {
+    return { ok: false, reason: 'PNG is missing its IHDR header chunk.' };
+  }
+  if (colorType === 3 && !sawPlte) {
+    return { ok: false, reason: 'Indexed-color PNG is missing its required PLTE palette chunk.' };
+  }
+  if (totalIdatBytes === 0) {
+    return { ok: false, reason: 'PNG is missing image data (IDAT chunks).' };
+  }
+  if (!sawIend) {
+    return { ok: false, reason: 'PNG is truncated or missing its closing IEND chunk.' };
+  }
+  if (offset < buf.length) {
+    return { ok: false, reason: 'PNG contains unexpected trailing data after IEND.' };
+  }
+
+  return {
+    ok: true,
+    data: {
+      width,
+      height,
+      verifyPayloadAfterDimensionCheck: () => {
+        const channels = pngChannelCount(colorType);
+        const bytesPerRow = Math.ceil((width * channels * bitDepth) / 8);
+        const expectedNonInterlacedBytes = height * (1 + bytesPerRow);
+        if (interlaceMethod === 0 && expectedNonInterlacedBytes > MAX_PNG_INFLATE_BYTES) {
+          // Safe guard for very large high-bit-depth images within pixel cap
+          return null;
+        }
+        const combinedIdat =
+          idatBuffers.length === 1 ? idatBuffers[0] : Buffer.concat(idatBuffers, totalIdatBytes);
+        let inflated: Buffer;
+        try {
+          inflated = zlib.inflateSync(combinedIdat, {
+            maxOutputLength:
+              interlaceMethod === 0
+                ? Math.min(MAX_PNG_INFLATE_BYTES, expectedNonInterlacedBytes + 1024)
+                : MAX_PNG_INFLATE_BYTES,
+          });
+        } catch {
+          return 'PNG IDAT zlib stream is corrupted or failed decompression.';
+        }
+
+        if (interlaceMethod === 0) {
+          if (inflated.length !== expectedNonInterlacedBytes) {
+            return 'PNG decompressed IDAT scanline size does not match IHDR dimensions.';
+          }
+          const stride = 1 + bytesPerRow;
+          for (let row = 0; row < height; row++) {
+            const filterType = inflated[row * stride];
+            if (filterType > 4) {
+              return `PNG scanline ${row} uses an invalid filter type (${filterType}).`;
+            }
+          }
+        } else if (inflated.length === 0) {
+          return 'Interlaced PNG IDAT stream decompressed to empty data.';
+        }
+        return null;
+      },
+    },
+  };
+}
+
+function validateJpegStructure(buf: Buffer): { ok: true; data: ParsedImageValidation } | { ok: false; reason: string } {
+  if (buf.length < 20 || buf[0] !== 0xff || buf[1] !== 0xd8) {
+    return { ok: false, reason: 'JPEG is truncated or missing SOI marker.' };
+  }
+
   const sofMarkers = new Set([
     0xc0, 0xc1, 0xc2, 0xc3, 0xc5, 0xc6, 0xc7, 0xc9, 0xca, 0xcb, 0xcd, 0xce, 0xcf,
   ]);
 
+  let offset = 2;
   let steps = 0;
-  while (offset + 4 <= buf.length && steps < 512) {
+  let width = 0;
+  let height = 0;
+  let sawSof = false;
+  let sawSos = false;
+  let sawEoi = false;
+
+  while (offset < buf.length && steps < 1024) {
     steps += 1;
-    // Skip 0xFF fill bytes
     if (buf[offset] !== 0xff) {
-      return null;
+      return { ok: false, reason: 'JPEG contains unexpected non-marker framing bytes.' };
     }
     while (offset < buf.length && buf[offset] === 0xff) {
       offset += 1;
     }
-    if (offset >= buf.length) return null;
+    if (offset >= buf.length) {
+      return { ok: false, reason: 'JPEG ends with an incomplete marker.' };
+    }
 
     const marker = buf[offset];
     offset += 1;
 
-    // Standalone markers without length
-    if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+    // End of Image
+    if (marker === 0xd9) {
+      sawEoi = true;
+      break;
+    }
+    // Standalone markers without length (TEM, RST0..RST7)
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
       continue;
     }
-    // End of image or Start of Scan before SOF
-    if (marker === 0xd9 || marker === 0xda) {
-      return null;
+    // Nested SOI is invalid in standard single-image JPEG
+    if (marker === 0xd8) {
+      return { ok: false, reason: 'JPEG contains an unexpected nested SOI marker.' };
     }
 
-    if (offset + 2 > buf.length) return null;
+    if (offset + 2 > buf.length) {
+      return { ok: false, reason: 'JPEG marker segment is truncated before length.' };
+    }
     const segmentLength = buf.readUInt16BE(offset);
     if (segmentLength < 2 || offset + segmentLength > buf.length) {
-      return null;
+      return { ok: false, reason: 'JPEG marker segment extends beyond end of file.' };
     }
 
     if (sofMarkers.has(marker)) {
-      if (segmentLength < 7 || offset + 7 > buf.length) return null;
-      const height = buf.readUInt16BE(offset + 3);
-      const width = buf.readUInt16BE(offset + 5);
-      if (width <= 0 || height <= 0) return null;
-      return { width, height };
+      if (segmentLength < 8) {
+        return { ok: false, reason: 'JPEG SOF frame header is too short.' };
+      }
+      const precision = buf[offset + 2];
+      const frameHeight = buf.readUInt16BE(offset + 3);
+      const frameWidth = buf.readUInt16BE(offset + 5);
+      const numComponents = buf[offset + 7];
+      if (
+        (precision !== 8 && precision !== 12) ||
+        frameWidth <= 0 ||
+        frameHeight <= 0 ||
+        (numComponents !== 1 && numComponents !== 3 && numComponents !== 4) ||
+        segmentLength !== 8 + 3 * numComponents
+      ) {
+        return { ok: false, reason: 'JPEG SOF frame header parameters are malformed.' };
+      }
+      width = frameWidth;
+      height = frameHeight;
+      sawSof = true;
+      offset += segmentLength;
+      continue;
+    }
+
+    if (marker === 0xda) {
+      // Start of Scan (SOS)
+      if (!sawSof) {
+        return { ok: false, reason: 'JPEG Start of Scan (SOS) appeared before frame header (SOF).' };
+      }
+      const numScanComponents = segmentLength >= 3 ? buf[offset + 2] : 0;
+      if (numScanComponents < 1 || numScanComponents > 4 || segmentLength !== 6 + 2 * numScanComponents) {
+        return { ok: false, reason: 'JPEG Start of Scan (SOS) header is malformed.' };
+      }
+      offset += segmentLength;
+      sawSos = true;
+
+      // Scan entropy-coded data respecting byte stuffing (FF 00) and restart markers (FF D0..FF D7)
+      let scanBytes = 0;
+      let foundNextMarker = false;
+      while (offset < buf.length) {
+        if (buf[offset] !== 0xff) {
+          scanBytes += 1;
+          offset += 1;
+          continue;
+        }
+        // Skip fill 0xFF bytes
+        let nextPos = offset + 1;
+        while (nextPos < buf.length && buf[nextPos] === 0xff) {
+          nextPos += 1;
+        }
+        if (nextPos >= buf.length) {
+          return { ok: false, reason: 'JPEG entropy scan data is truncated before EOI.' };
+        }
+        const nextCode = buf[nextPos];
+        if (nextCode === 0x00 || (nextCode >= 0xd0 && nextCode <= 0xd7)) {
+          // Stuffed literal 0xFF or restart marker
+          scanBytes += 2;
+          offset = nextPos + 1;
+          continue;
+        }
+        // Real marker encountered (e.g., EOI FF D9, or next progressive scan/DHT/SOS)
+        offset = nextPos - 1;
+        foundNextMarker = true;
+        break;
+      }
+
+      if (scanBytes === 0 || !foundNextMarker) {
+        return { ok: false, reason: 'JPEG scan payload is empty or missing terminating marker.' };
+      }
+      continue;
     }
 
     offset += segmentLength;
   }
 
+  if (!sawSof || width <= 0 || height <= 0) {
+    return { ok: false, reason: 'JPEG is missing a valid Start of Frame (SOF) header.' };
+  }
+  if (!sawSos) {
+    return { ok: false, reason: 'JPEG is missing Start of Scan (SOS) image payload.' };
+  }
+  if (!sawEoi) {
+    return { ok: false, reason: 'JPEG is truncated or missing its closing EOI (FF D9) marker.' };
+  }
+
+  return { ok: true, data: { width, height } };
+}
+
+function validateWebpStructure(buf: Buffer): { ok: true; data: ParsedImageValidation } | { ok: false; reason: string } {
+  if (buf.length < 24) {
+    return { ok: false, reason: 'WebP file is truncated.' };
+  }
+
+  const riffSize = buf.readUInt32LE(4);
+  if (riffSize < 12) {
+    return { ok: false, reason: 'WebP RIFF container declares an invalid size.' };
+  }
+  const riffEnd = 8 + riffSize;
+  if (riffEnd > buf.length) {
+    return { ok: false, reason: 'WebP file is truncated relative to its declared RIFF size.' };
+  }
+  if (buf.length - riffEnd > 16) {
+    return { ok: false, reason: 'WebP contains unexpected trailing data after RIFF container.' };
+  }
+
+  let offset = 12;
+  let chunkCount = 0;
+  let width = 0;
+  let height = 0;
+  let hasVp8xHeader = false;
+  let hasImageBitstream = false;
+
+  while (offset < riffEnd) {
+    chunkCount += 1;
+    if (chunkCount > MAX_WEBP_CHUNKS) {
+      return { ok: false, reason: 'WebP exceeds maximum safe RIFF chunk count.' };
+    }
+    if (offset + 8 > riffEnd) {
+      return { ok: false, reason: 'WebP has a truncated sub-chunk header.' };
+    }
+
+    // Verify printable ASCII FourCC
+    for (let i = 0; i < 4; i++) {
+      const c = buf[offset + i];
+      if (c < 0x20 || c > 0x7e) {
+        return { ok: false, reason: 'WebP contains a sub-chunk with an invalid FourCC.' };
+      }
+    }
+    const tag = buf.toString('ascii', offset, offset + 4);
+    const chunkSize = buf.readUInt32LE(offset + 4);
+    const dataStart = offset + 8;
+    const dataEnd = dataStart + chunkSize;
+    if (dataEnd > riffEnd) {
+      return { ok: false, reason: `WebP sub-chunk "${tag}" extends past end of RIFF container.` };
+    }
+
+    if (tag === 'VP8X') {
+      if (chunkCount !== 1 || chunkSize !== 10) {
+        return { ok: false, reason: 'WebP VP8X chunk must be the first chunk with exact 10-byte payload.' };
+      }
+      const flags = buf[dataStart];
+      // Reserved bits (bits 6,7 and bit 0) must be 0 per RFC 9649
+      if ((flags & 0xc1) !== 0) {
+        return { ok: false, reason: 'WebP VP8X header sets invalid reserved flag bits.' };
+      }
+      width = 1 + (buf[dataStart + 4] | (buf[dataStart + 5] << 8) | (buf[dataStart + 6] << 16));
+      height = 1 + (buf[dataStart + 7] | (buf[dataStart + 8] << 8) | (buf[dataStart + 9] << 16));
+      hasVp8xHeader = true;
+    } else if (tag === 'VP8 ') {
+      if (chunkSize < 10) {
+        return { ok: false, reason: 'WebP VP8 lossy chunk is truncated.' };
+      }
+      // Bit 0 of frame tag must be 0 for keyframe; start code 9D 01 2A at +3..+5
+      if ((buf[dataStart] & 0x01) !== 0 || buf[dataStart + 3] !== 0x9d || buf[dataStart + 4] !== 0x01 || buf[dataStart + 5] !== 0x2a) {
+        return { ok: false, reason: 'WebP VP8 chunk is missing a valid keyframe start code.' };
+      }
+      if (!hasVp8xHeader) {
+        width = buf.readUInt16LE(dataStart + 6) & 0x3fff;
+        height = buf.readUInt16LE(dataStart + 8) & 0x3fff;
+      }
+      hasImageBitstream = true;
+    } else if (tag === 'VP8L') {
+      if (chunkSize < 5 || buf[dataStart] !== 0x2f) {
+        return { ok: false, reason: 'WebP VP8L lossless chunk is malformed or missing 0x2F signature.' };
+      }
+      const b0 = buf[dataStart + 1];
+      const b1 = buf[dataStart + 2];
+      const b2 = buf[dataStart + 3];
+      const b3 = buf[dataStart + 4];
+      const version = (b3 >> 5) & 0x07;
+      if (version !== 0) {
+        return { ok: false, reason: 'WebP VP8L header specifies an unsupported version.' };
+      }
+      if (!hasVp8xHeader) {
+        width = 1 + (b0 | ((b1 & 0x3f) << 8));
+        height = 1 + (((b1 & 0xc0) >> 6) | (b2 << 2) | ((b3 & 0x0f) << 10));
+      }
+      hasImageBitstream = true;
+    } else if (tag === 'ANMF') {
+      if (chunkSize < 16) {
+        return { ok: false, reason: 'WebP ANMF animation frame chunk is truncated.' };
+      }
+      hasImageBitstream = true;
+    }
+
+    // RIFF chunks are padded to even byte boundaries
+    const paddedSize = chunkSize + (chunkSize & 1);
+    offset = dataStart + paddedSize;
+    if (offset > riffEnd) {
+      // Allow unpadded final odd chunk if dataEnd === riffEnd
+      if (dataEnd === riffEnd) break;
+      return { ok: false, reason: `WebP sub-chunk "${tag}" padding exceeds RIFF bounds.` };
+    }
+  }
+
+  if (width <= 0 || height <= 0) {
+    return { ok: false, reason: 'WebP does not declare valid positive dimensions.' };
+  }
+  if (!hasImageBitstream) {
+    return { ok: false, reason: 'WebP container does not contain an image bitstream (VP8/VP8L/ANMF).' };
+  }
+
+  return { ok: true, data: { width, height } };
+}
+
+function skipGifSubBlocks(buf: Buffer, startOffset: number): number | null {
+  let offset = startOffset;
+  let blocks = 0;
+  while (offset < buf.length && blocks < 65_536) {
+    blocks += 1;
+    const blockLen = buf[offset];
+    offset += 1;
+    if (blockLen === 0) {
+      return offset;
+    }
+    if (offset + blockLen > buf.length) {
+      return null;
+    }
+    offset += blockLen;
+  }
   return null;
 }
 
-function parseWebpDimensions(buf: Buffer): { width: number; height: number } | null {
-  if (buf.length < 30) return null;
-  const chunkTag = buf.toString('ascii', 12, 16);
-
-  if (chunkTag === 'VP8X') {
-    // Extended format: width-1 (24-bit LE at 24..26), height-1 (24-bit LE at 27..29)
-    const width = 1 + (buf[24] | (buf[25] << 8) | (buf[26] << 16));
-    const height = 1 + (buf[27] | (buf[28] << 8) | (buf[29] << 16));
-    if (width <= 0 || height <= 0) return null;
-    return { width, height };
+function validateGifStructure(buf: Buffer): { ok: true; data: ParsedImageValidation } | { ok: false; reason: string } {
+  // Minimum GIF: 6-byte header + 7-byte Logical Screen Descriptor + image block + 0x3B trailer
+  if (buf.length < 14) {
+    return { ok: false, reason: 'GIF file is truncated.' };
   }
 
-  if (chunkTag === 'VP8 ') {
-    // Lossy bitstream: frame tag starts at offset 20, start code 9D 01 2A at 23..25
-    if (buf.length < 30) return null;
-    if (buf[23] !== 0x9d || buf[24] !== 0x01 || buf[25] !== 0x2a) return null;
-    const width = buf.readUInt16LE(26) & 0x3fff;
-    const height = buf.readUInt16LE(28) & 0x3fff;
-    if (width <= 0 || height <= 0) return null;
-    return { width, height };
+  const width = buf.readUInt16LE(6);
+  const height = buf.readUInt16LE(8);
+  if (width <= 0 || height <= 0) {
+    return { ok: false, reason: 'GIF Logical Screen Descriptor has invalid zero dimensions.' };
   }
 
-  if (chunkTag === 'VP8L') {
-    // Lossless bitstream: signature byte 0x2F at offset 20, 4 bytes packed dims at 21..24
-    if (buf.length < 25) return null;
-    if (buf[20] !== 0x2f) return null;
-    const b0 = buf[21];
-    const b1 = buf[22];
-    const b2 = buf[23];
-    const b3 = buf[24];
-    const width = 1 + (b0 | ((b1 & 0x3f) << 8));
-    const height = 1 + (((b1 & 0xc0) >> 6) | (b2 << 2) | ((b3 & 0x0f) << 10));
-    if (width <= 0 || height <= 0) return null;
-    return { width, height };
+  const packed = buf[10];
+  let offset = 13;
+  if ((packed & 0x80) !== 0) {
+    const gctEntries = 1 << ((packed & 0x07) + 1);
+    const gctBytes = gctEntries * 3;
+    if (offset + gctBytes > buf.length) {
+      return { ok: false, reason: 'GIF Global Color Table is truncated.' };
+    }
+    offset += gctBytes;
   }
 
-  return null;
+  let blockCount = 0;
+  let imageFrameCount = 0;
+  let sawTrailer = false;
+
+  while (offset < buf.length) {
+    blockCount += 1;
+    if (blockCount > MAX_GIF_BLOCKS) {
+      return { ok: false, reason: 'GIF exceeds maximum safe block count.' };
+    }
+
+    const introducer = buf[offset];
+    offset += 1;
+
+    if (introducer === 0x3b) {
+      sawTrailer = true;
+      break;
+    }
+
+    if (introducer === 0x21) {
+      // Extension block: 1-byte label + sub-blocks
+      if (offset >= buf.length) {
+        return { ok: false, reason: 'GIF extension block is truncated.' };
+      }
+      offset += 1; // skip extension label
+      const nextOffset = skipGifSubBlocks(buf, offset);
+      if (nextOffset === null) {
+        return { ok: false, reason: 'GIF extension sub-blocks are truncated or malformed.' };
+      }
+      offset = nextOffset;
+      continue;
+    }
+
+    if (introducer === 0x2c) {
+      // Image Descriptor: 9 bytes (left, top, width, height, packed)
+      if (offset + 9 > buf.length) {
+        return { ok: false, reason: 'GIF Image Descriptor is truncated.' };
+      }
+      const frameW = buf.readUInt16LE(offset + 4);
+      const frameH = buf.readUInt16LE(offset + 6);
+      const imgPacked = buf[offset + 8];
+      offset += 9;
+
+      if (frameW <= 0 || frameH <= 0) {
+        return { ok: false, reason: 'GIF frame declares invalid zero dimensions.' };
+      }
+
+      if ((imgPacked & 0x80) !== 0) {
+        const lctEntries = 1 << ((imgPacked & 0x07) + 1);
+        const lctBytes = lctEntries * 3;
+        if (offset + lctBytes > buf.length) {
+          return { ok: false, reason: 'GIF Local Color Table is truncated.' };
+        }
+        offset += lctBytes;
+      }
+
+      // LZW Minimum Code Size (valid range 2..11 per GIF89a spec)
+      if (offset >= buf.length) {
+        return { ok: false, reason: 'GIF image frame is missing LZW minimum code size.' };
+      }
+      const lzwMinCodeSize = buf[offset];
+      if (lzwMinCodeSize < 2 || lzwMinCodeSize > 11) {
+        return { ok: false, reason: `GIF image frame has an invalid LZW minimum code size (${lzwMinCodeSize}).` };
+      }
+      offset += 1;
+
+      const nextOffset = skipGifSubBlocks(buf, offset);
+      if (nextOffset === null) {
+        return { ok: false, reason: 'GIF LZW image data sub-blocks are truncated.' };
+      }
+      offset = nextOffset;
+      imageFrameCount += 1;
+      continue;
+    }
+
+    return { ok: false, reason: `GIF contains an unexpected block introducer (0x${introducer.toString(16)}).` };
+  }
+
+  if (imageFrameCount === 0) {
+    return { ok: false, reason: 'GIF contains no image frames.' };
+  }
+  if (!sawTrailer) {
+    return { ok: false, reason: 'GIF is truncated or missing its closing trailer (0x3B).' };
+  }
+
+  return { ok: true, data: { width, height } };
 }
 
-function parseImageDimensions(
+function validateImageStructure(
   buf: Buffer,
   mimeType: SupportedImageMimeType,
-): { width: number; height: number } | null {
+): { ok: true; data: ParsedImageValidation } | { ok: false; reason: string } {
   switch (mimeType) {
     case 'image/png':
-      return parsePngDimensions(buf);
+      return validatePngStructure(buf);
     case 'image/jpeg':
-      return parseJpegDimensions(buf);
+      return validateJpegStructure(buf);
     case 'image/gif':
-      return parseGifDimensions(buf);
+      return validateGifStructure(buf);
     case 'image/webp':
-      return parseWebpDimensions(buf);
+      return validateWebpStructure(buf);
   }
 }
 
@@ -655,16 +1168,17 @@ export function validateImageBuffer(
     }
   }
 
-  const dims = parseImageDimensions(buffer, detectedMime);
-  if (!dims) {
+  const structure = validateImageStructure(buffer, detectedMime);
+  if (!structure.ok) {
     throw new AttachmentIngestionError({
       code: 'corrupted_file',
-      message: `Image "${name}" (${detectedMime}) is malformed or truncated and its dimensions could not be verified.`,
+      message: `Image "${name}" (${detectedMime}) failed structural validation: ${structure.reason}`,
       httpStatus: 400,
       attachmentName: name,
     });
   }
 
+  const dims = structure.data;
   if (
     dims.width > MAX_IMAGE_DIMENSION_PX ||
     dims.height > MAX_IMAGE_DIMENSION_PX ||
@@ -676,6 +1190,18 @@ export function validateImageBuffer(
       httpStatus: 422,
       attachmentName: name,
     });
+  }
+
+  if (dims.verifyPayloadAfterDimensionCheck) {
+    const payloadError = dims.verifyPayloadAfterDimensionCheck();
+    if (payloadError) {
+      throw new AttachmentIngestionError({
+        code: 'corrupted_file',
+        message: `Image "${name}" (${detectedMime}) failed payload validation: ${payloadError}`,
+        httpStatus: 400,
+        attachmentName: name,
+      });
+    }
   }
 
   const sha256Prefix = crypto
@@ -700,7 +1226,9 @@ export function validateImageBuffer(
 
 interface ZipCentralEntry {
   name: string;
+  generalPurposeBitFlag: number;
   compressionMethod: number;
+  crc32: number;
   compressedSize: number;
   uncompressedSize: number;
   localHeaderOffset: number;
@@ -790,7 +1318,9 @@ function parseZipCentralDirectory(buf: Buffer, attachmentName: string): ZipCentr
       });
     }
 
+    const generalPurposeBitFlag = buf.readUInt16LE(cursor + 8);
     const compressionMethod = buf.readUInt16LE(cursor + 10);
+    const crc32 = buf.readUInt32LE(cursor + 16);
     const compressedSize = buf.readUInt32LE(cursor + 20);
     const uncompressedSize = buf.readUInt32LE(cursor + 24);
     const fileNameLength = buf.readUInt16LE(cursor + 28);
@@ -817,7 +1347,9 @@ function parseZipCentralDirectory(buf: Buffer, attachmentName: string): ZipCentr
 
     entries.push({
       name,
+      generalPurposeBitFlag,
       compressionMethod,
+      crc32,
       compressedSize,
       uncompressedSize,
       localHeaderOffset,
@@ -834,6 +1366,15 @@ function readZipEntryBuffer(
   entry: ZipCentralEntry,
   attachmentName: string,
 ): Buffer {
+  if ((entry.generalPurposeBitFlag & 0x0001) !== 0) {
+    throw new AttachmentIngestionError({
+      code: 'encrypted_document',
+      message: `Document "${attachmentName}" contains encrypted ZIP entry "${entry.name}" and cannot be extracted.`,
+      httpStatus: 422,
+      attachmentName,
+    });
+  }
+
   if (entry.uncompressedSize > MAX_DOCX_XML_DECOMPRESSED_BYTES) {
     throw new AttachmentIngestionError({
       code: 'security_rejected',
@@ -862,12 +1403,17 @@ function readZipEntryBuffer(
     });
   }
 
+  const localFlags = buf.readUInt16LE(off + 6);
+  const localMethod = buf.readUInt16LE(off + 8);
+  const localCrc32 = buf.readUInt32LE(off + 14);
+  const localCompressedSize = buf.readUInt32LE(off + 18);
+  const localUncompressedSize = buf.readUInt32LE(off + 22);
   const localNameLen = buf.readUInt16LE(off + 26);
   const localExtraLen = buf.readUInt16LE(off + 28);
   const dataStart = off + 30 + localNameLen + localExtraLen;
   const dataEnd = dataStart + entry.compressedSize;
 
-  if (dataEnd > buf.length) {
+  if (off + 30 + localNameLen > buf.length || dataEnd > buf.length) {
     throw new AttachmentIngestionError({
       code: 'corrupted_file',
       message: `Document "${attachmentName}" entry "${entry.name}" is truncated.`,
@@ -875,7 +1421,54 @@ function readZipEntryBuffer(
     });
   }
 
+  if ((localFlags & 0x0001) !== 0) {
+    throw new AttachmentIngestionError({
+      code: 'encrypted_document',
+      message: `Document "${attachmentName}" contains encrypted ZIP entry "${entry.name}" and cannot be extracted.`,
+      httpStatus: 422,
+      attachmentName,
+    });
+  }
+
+  // Verify local header metadata agrees with Central Directory (blocks dual-interpretation archive spoofing)
+  const localName = buf.toString('utf8', off + 30, off + 30 + localNameLen);
+  if (localName !== entry.name) {
+    throw new AttachmentIngestionError({
+      code: 'corrupted_file',
+      message: `Document "${attachmentName}" has mismatched ZIP entry headers for "${entry.name}".`,
+      attachmentName,
+    });
+  }
+  if (localMethod !== entry.compressionMethod) {
+    throw new AttachmentIngestionError({
+      code: 'corrupted_file',
+      message: `Document "${attachmentName}" has mismatched compression metadata for "${entry.name}".`,
+      attachmentName,
+    });
+  }
+  const hasDataDescriptor = (localFlags & 0x0008) !== 0;
+  if (!hasDataDescriptor) {
+    if (localCrc32 !== entry.crc32) {
+      throw new AttachmentIngestionError({
+        code: 'corrupted_file',
+        message: `Document "${attachmentName}" entry "${entry.name}" has mismatched local/central CRC32 headers.`,
+        attachmentName,
+      });
+    }
+    if (
+      localCompressedSize !== entry.compressedSize ||
+      localUncompressedSize !== entry.uncompressedSize
+    ) {
+      throw new AttachmentIngestionError({
+        code: 'corrupted_file',
+        message: `Document "${attachmentName}" entry "${entry.name}" has mismatched local/central size headers.`,
+        attachmentName,
+      });
+    }
+  }
+
   const compressedSlice = buf.subarray(dataStart, dataEnd);
+  let extracted: Buffer;
 
   if (entry.compressionMethod === 0) {
     if (compressedSlice.length > MAX_DOCX_XML_DECOMPRESSED_BYTES) {
@@ -885,10 +1478,8 @@ function readZipEntryBuffer(
         attachmentName,
       });
     }
-    return compressedSlice;
-  }
-
-  if (entry.compressionMethod === 8) {
+    extracted = compressedSlice;
+  } else if (entry.compressionMethod === 8) {
     try {
       const inflated = zlib.inflateRawSync(compressedSlice, {
         maxOutputLength: MAX_DOCX_XML_DECOMPRESSED_BYTES,
@@ -903,7 +1494,7 @@ function readZipEntryBuffer(
           attachmentName,
         });
       }
-      return inflated;
+      extracted = inflated;
     } catch (err) {
       if (err instanceof AttachmentIngestionError) throw err;
       throw new AttachmentIngestionError({
@@ -912,13 +1503,33 @@ function readZipEntryBuffer(
         attachmentName,
       });
     }
+  } else {
+    throw new AttachmentIngestionError({
+      code: 'unsupported_format',
+      message: `Document "${attachmentName}" uses an unsupported ZIP compression method (${entry.compressionMethod}).`,
+      attachmentName,
+    });
   }
 
-  throw new AttachmentIngestionError({
-    code: 'unsupported_format',
-    message: `Document "${attachmentName}" uses an unsupported ZIP compression method (${entry.compressionMethod}).`,
-    attachmentName,
-  });
+  // Verify decompressed byte length and CRC32 checksum before allowing XML extraction
+  if (extracted.length !== entry.uncompressedSize) {
+    throw new AttachmentIngestionError({
+      code: 'corrupted_file',
+      message: `Document "${attachmentName}" entry "${entry.name}" decompressed size (${extracted.length}) does not match expected size (${entry.uncompressedSize}).`,
+      attachmentName,
+    });
+  }
+
+  const actualCrc = computeCrc32(extracted);
+  if (actualCrc !== entry.crc32) {
+    throw new AttachmentIngestionError({
+      code: 'corrupted_file',
+      message: `Document "${attachmentName}" entry "${entry.name}" failed CRC32 integrity verification.`,
+      attachmentName,
+    });
+  }
+
+  return extracted;
 }
 
 function decodeXmlEntities(raw: string): string {
@@ -1072,7 +1683,12 @@ export function extractTextFromDocxBuffer(
         extraParts.push(`[${label}] ${parsedAux.text}`);
       }
     } catch (err) {
-      if (err instanceof AttachmentIngestionError && err.code === 'security_rejected') {
+      if (
+        err instanceof AttachmentIngestionError &&
+        (err.code === 'security_rejected' ||
+          err.code === 'corrupted_file' ||
+          err.code === 'encrypted_document')
+      ) {
         throw err;
       }
       warnings.push(`Skipped unreadable auxiliary part ${aux.name}.`);

@@ -80,9 +80,11 @@ function createValidPng(width = 4, height = 4, rgb: [number, number, number] = [
   ihdr[11] = 0;
   ihdr[12] = 0;
 
-  // For huge dimension bomb tests we only need valid IHDR + minimal IDAT
-  const pixelRows = Math.min(height, 8);
-  const pixelCols = Math.min(width, 8);
+  // For huge dimension-bomb tests (>8192px, which fail dimensions_exceeded before IDAT inflate),
+  // avoid allocating gigabytes of scanlines; for all normal test dimensions emit exact scanlines.
+  const isDimensionBomb = width > 8192 || height > 8192 || width * height > 36_000_000;
+  const pixelRows = isDimensionBomb ? Math.min(height, 8) : height;
+  const pixelCols = isDimensionBomb ? Math.min(width, 8) : width;
   const rawScanlines = Buffer.alloc(pixelRows * (1 + pixelCols * 3));
   for (let y = 0; y < pixelRows; y++) {
     const rowStart = y * (1 + pixelCols * 3);
@@ -103,42 +105,129 @@ function createValidPng(width = 4, height = 4, rgb: [number, number, number] = [
 }
 
 function createMinimalValidJpeg(width = 64, height = 48): Buffer {
-  const sof0 = Buffer.alloc(17);
+  // SOF0 with 1 component: segment length = 8 + 3 * 1 = 11
+  const sof0 = Buffer.alloc(13);
   sof0[0] = 0xff;
   sof0[1] = 0xc0; // SOF0
-  sof0.writeUInt16BE(15, 2);
+  sof0.writeUInt16BE(11, 2);
   sof0[4] = 8; // precision
   sof0.writeUInt16BE(height, 5);
   sof0.writeUInt16BE(width, 7);
   sof0[9] = 1; // 1 component
-  return Buffer.concat([Buffer.from([0xff, 0xd8]), sof0, Buffer.from([0xff, 0xd9])]);
+  sof0[10] = 1; // component id
+  sof0[11] = 0x11; // sampling factors
+  sof0[12] = 0; // quant table id
+
+  // SOS with 1 component: segment length = 6 + 2 * 1 = 8
+  const sos = Buffer.from([
+    0xff, 0xda, // SOS marker
+    0x00, 0x08, // length = 8
+    0x01, // 1 scan component
+    0x01, 0x00, // component id + huffman table
+    0x00, 0x3f, 0x00, // spectral selection & approx
+  ]);
+
+  // Entropy-coded scan data (including a byte-stuffed literal 0xFF 0x00)
+  const scanData = Buffer.from([0x7f, 0xff, 0x00, 0x2a, 0x15]);
+
+  return Buffer.concat([
+    Buffer.from([0xff, 0xd8]), // SOI
+    sof0,
+    sos,
+    scanData,
+    Buffer.from([0xff, 0xd9]), // EOI
+  ]);
 }
 
 function createMinimalValidGif(width = 32, height = 16): Buffer {
-  const buf = Buffer.alloc(14);
-  buf.write('GIF89a', 0, 'ascii');
-  buf.writeUInt16LE(width, 6);
-  buf.writeUInt16LE(height, 8);
-  buf[13] = 0x3b; // trailer
-  return buf;
+  const headerAndLsd = Buffer.alloc(13);
+  headerAndLsd.write('GIF89a', 0, 'ascii');
+  headerAndLsd.writeUInt16LE(width, 6);
+  headerAndLsd.writeUInt16LE(height, 8);
+  headerAndLsd[10] = 0x80; // GCT flag=1, size=0 -> 2 colors (6 bytes)
+  const gct = Buffer.from([0xff, 0x00, 0x00, 0x00, 0xff, 0x00]); // 2 RGB entries
+
+  // Graphic Control Extension (0x21 0xF9) + 4-byte sub-block + 0x00 terminator
+  const gce = Buffer.from([0x21, 0xf9, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00]);
+
+  // Image Descriptor (0x2C) + LZW min code size (2) + 1 sub-block + 0x00 terminator
+  const imgDesc = Buffer.alloc(10);
+  imgDesc[0] = 0x2c;
+  imgDesc.writeUInt16LE(0, 1); // left
+  imgDesc.writeUInt16LE(0, 3); // top
+  imgDesc.writeUInt16LE(width, 5);
+  imgDesc.writeUInt16LE(height, 7);
+  imgDesc[9] = 0x00; // no LCT
+
+  const lzwData = Buffer.from([
+    0x02, // LZW minimum code size = 2
+    0x02, 0x4c, 0x01, // 2-byte sub-block
+    0x00, // sub-block terminator
+    0x3b, // GIF trailer
+  ]);
+
+  return Buffer.concat([headerAndLsd, gct, gce, imgDesc, lzwData]);
+}
+
+function createVp8lChunk(width: number, height: number): Buffer {
+  const wM1 = width - 1;
+  const hM1 = height - 1;
+  const payload = Buffer.alloc(8);
+  payload[0] = 0x2f; // VP8L signature
+  payload[1] = wM1 & 0xff;
+  payload[2] = ((wM1 >> 8) & 0x3f) | ((hM1 & 0x03) << 6);
+  payload[3] = (hM1 >> 2) & 0xff;
+  payload[4] = (hM1 >> 10) & 0x0f; // alpha=0, version=0
+  payload[5] = 0x00;
+  payload[6] = 0x10;
+  payload[7] = 0x00;
+
+  const header = Buffer.alloc(8);
+  header.write('VP8L', 0, 'ascii');
+  header.writeUInt32LE(payload.length, 4);
+  return Buffer.concat([header, payload]);
 }
 
 function createMinimalValidWebpVP8X(width = 120, height = 80): Buffer {
-  const buf = Buffer.alloc(30);
-  buf.write('RIFF', 0, 'ascii');
-  buf.writeUInt32LE(22, 4);
-  buf.write('WEBP', 8, 'ascii');
-  buf.write('VP8X', 12, 'ascii');
-  buf.writeUInt32LE(10, 16);
+  const vp8x = Buffer.alloc(18);
+  vp8x.write('VP8X', 0, 'ascii');
+  vp8x.writeUInt32LE(10, 4);
+  vp8x[8] = 0x00; // valid flags (reserved bits 0)
   const wMinus1 = width - 1;
   const hMinus1 = height - 1;
-  buf[24] = wMinus1 & 0xff;
-  buf[25] = (wMinus1 >> 8) & 0xff;
-  buf[26] = (wMinus1 >> 16) & 0xff;
-  buf[27] = hMinus1 & 0xff;
-  buf[28] = (hMinus1 >> 8) & 0xff;
-  buf[29] = (hMinus1 >> 16) & 0xff;
-  return buf;
+  vp8x[12] = wMinus1 & 0xff;
+  vp8x[13] = (wMinus1 >> 8) & 0xff;
+  vp8x[14] = (wMinus1 >> 16) & 0xff;
+  vp8x[15] = hMinus1 & 0xff;
+  vp8x[16] = (hMinus1 >> 8) & 0xff;
+  vp8x[17] = (hMinus1 >> 16) & 0xff;
+
+  const vp8l = createVp8lChunk(width, height);
+  const riffBody = Buffer.concat([Buffer.from('WEBP', 'ascii'), vp8x, vp8l]);
+  const riffHeader = Buffer.alloc(8);
+  riffHeader.write('RIFF', 0, 'ascii');
+  riffHeader.writeUInt32LE(riffBody.length, 4);
+  return Buffer.concat([riffHeader, riffBody]);
+}
+
+function createMinimalValidWebpVP8Lossy(width = 64, height = 40): Buffer {
+  const payload = Buffer.alloc(12);
+  payload[0] = 0x30; // keyframe (bit 0 = 0)
+  payload[1] = 0x01;
+  payload[2] = 0x00;
+  payload[3] = 0x9d;
+  payload[4] = 0x01;
+  payload[5] = 0x2a;
+  payload.writeUInt16LE(width & 0x3fff, 6);
+  payload.writeUInt16LE(height & 0x3fff, 8);
+  const chunkHeader = Buffer.alloc(8);
+  chunkHeader.write('VP8 ', 0, 'ascii');
+  chunkHeader.writeUInt32LE(payload.length, 4);
+  const riffBody = Buffer.concat([Buffer.from('WEBP', 'ascii'), chunkHeader, payload]);
+  const riffHeader = Buffer.alloc(8);
+  riffHeader.write('RIFF', 0, 'ascii');
+  riffHeader.writeUInt32LE(riffBody.length, 4);
+  return Buffer.concat([riffHeader, riffBody]);
 }
 
 function createZipArchive(
@@ -1080,12 +1169,408 @@ test('HTTP Endpoints', 'extracts PNG/PDF/DOCX via /api/attachments/extract, enfo
     assert.equal(spoofChatRes.status, 400);
     const spoofJson = (await spoofChatRes.json()) as { code?: string; error?: string };
     assert.equal(spoofJson.code, 'security_rejected');
+    // 6. Phase 4.1: CRC-corrupted DOCX and malformed PNG return clean JSON 400 (corrupted_file)
+    const validDocxForTamper = createZipArchive([
+      {
+        name: 'word/document.xml',
+        content: Buffer.from(
+          '<w:document><w:body><w:p><w:r><w:t>Untampered text</w:t></w:r></w:p></w:body></w:document>',
+          'utf8',
+        ),
+        compress: false,
+      },
+    ]);
+    // Flip a character inside the stored XML payload so CRC32 mismatches
+    const tamperOffset = validDocxForTamper.indexOf(Buffer.from('Untampered', 'utf8'));
+    assert.ok(tamperOffset > 0);
+    validDocxForTamper[tamperOffset] ^= 0x01;
+
+    const badDocxRes = await fetch(`${baseUrl}/api/attachments/extract`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer valid.alice.token',
+      },
+      body: JSON.stringify({
+        name: 'corrupt.docx',
+        content: `data:application/vnd.openxmlformats-officedocument.wordprocessingml.document;base64,${validDocxForTamper.toString('base64')}`,
+      }),
+    });
+    assert.equal(badDocxRes.status, 400);
+    const badDocxJson = (await badDocxRes.json()) as { code?: string };
+    assert.equal(badDocxJson.code, 'corrupted_file');
+
+    const badPng = Buffer.from(createValidPng(8, 8));
+    // Corrupt last byte of IEND CRC
+    badPng[badPng.length - 1] ^= 0xff;
+    const badPngRes = await fetch(`${baseUrl}/api/attachments/extract`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer valid.alice.token',
+      },
+      body: JSON.stringify({
+        name: 'corrupt.png',
+        content: `data:image/png;base64,${badPng.toString('base64')}`,
+        isImage: true,
+      }),
+    });
+    assert.equal(badPngRes.status, 400);
+    const badPngJson = (await badPngRes.json()) as { code?: string };
+    assert.equal(badPngJson.code, 'corrupted_file');
   } finally {
     ephemeralAttachmentStore.clearForTesting();
     await new Promise<void>((resolve, reject) =>
       server.close((err) => (err ? reject(err) : resolve())),
     );
   }
+});
+
+// ============================================================================
+// SUITE 7: PHASE 4.1 ATTACHMENT SECURITY HARDENING (DOCX CRC32 & IMAGE PAYLOADS)
+// ============================================================================
+
+test('Phase 4.1 DOCX Integrity', 'enforces CRC32, local/central header consistency, size integrity, and encryption rejection on DOCX entries', () => {
+  const validXml = Buffer.from(
+    '<w:document><w:body><w:p><w:r><w:t>Verified DOCX Content</w:t></w:r></w:p></w:body></w:document>',
+    'utf8',
+  );
+  const validHeaderXml = Buffer.from(
+    '<w:hdr><w:p><w:r><w:t>Verified Header</w:t></w:r></w:p></w:hdr>',
+    'utf8',
+  );
+
+  // 1. Both stored (method 0) and deflated (method 8) valid DOCX entries pass CRC32 verification
+  const storedDocx = createZipArchive([
+    { name: 'word/document.xml', content: validXml, compress: false },
+    { name: 'word/header1.xml', content: validHeaderXml, compress: false },
+  ]);
+  const storedRes = extractTextFromDocxBuffer(storedDocx, 'stored.docx');
+  assert.match(storedRes.text, /Verified DOCX Content/);
+  assert.match(storedRes.text, /\[Header\] Verified Header/);
+
+  // 2. Stored word/document.xml with tampered byte (CRC32 mismatch) -> rejected
+  const tamperedStored = Buffer.from(storedDocx);
+  const pos = tamperedStored.indexOf(Buffer.from('Verified DOCX', 'utf8'));
+  assert.ok(pos > 0);
+  tamperedStored[pos] ^= 0x20;
+  assert.throws(
+    () => extractTextFromDocxBuffer(tamperedStored, 'bad-crc-stored.docx'),
+    (err: unknown) =>
+      err instanceof AttachmentIngestionError &&
+      err.code === 'corrupted_file' &&
+      err.httpStatus === 400 &&
+      /CRC32/i.test(err.message),
+  );
+
+  // 3. Deflated word/document.xml where CRC32 in both headers is wrong -> rejected after inflate
+  const deflatedDocx = createZipArchive([
+    { name: 'word/document.xml', content: validXml, compress: true },
+  ]);
+  const tamperedDeflateCrc = Buffer.from(deflatedDocx);
+  // Corrupt CRC in local header (offset 14) and central directory header (offset eocd->cd + 16)
+  const localCrcVal = tamperedDeflateCrc.readUInt32LE(14);
+  const badCrcVal = (localCrcVal ^ 0xdeadbeef) >>> 0;
+  tamperedDeflateCrc.writeUInt32LE(badCrcVal, 14);
+  const cdOffset = tamperedDeflateCrc.readUInt32LE(tamperedDeflateCrc.length - 6);
+  tamperedDeflateCrc.writeUInt32LE(badCrcVal, cdOffset + 16);
+  assert.throws(
+    () => extractTextFromDocxBuffer(tamperedDeflateCrc, 'bad-crc-deflate.docx'),
+    (err: unknown) =>
+      err instanceof AttachmentIngestionError &&
+      err.code === 'corrupted_file' &&
+      /CRC32/i.test(err.message),
+  );
+
+  // 4. Corrupted auxiliary entry word/header1.xml (CRC mismatch) must FAIL (not silently skip!)
+  const tamperedHeaderDocx = Buffer.from(storedDocx);
+  const hdrPos = tamperedHeaderDocx.indexOf(Buffer.from('Verified Header', 'utf8'));
+  assert.ok(hdrPos > 0);
+  tamperedHeaderDocx[hdrPos] ^= 0x04;
+  assert.throws(
+    () => extractTextFromDocxBuffer(tamperedHeaderDocx, 'bad-header-crc.docx'),
+    (err: unknown) =>
+      err instanceof AttachmentIngestionError &&
+      err.code === 'corrupted_file' &&
+      /CRC32/i.test(err.message),
+  );
+
+  // 5. Dual-interpretation ZIP spoofing: local CRC32 differs from central directory CRC32
+  const mismatchedLocalCrc = Buffer.from(deflatedDocx);
+  mismatchedLocalCrc.writeUInt32LE((localCrcVal ^ 0x12345678) >>> 0, 14);
+  assert.throws(
+    () => extractTextFromDocxBuffer(mismatchedLocalCrc, 'spoofed-local-crc.docx'),
+    (err: unknown) =>
+      err instanceof AttachmentIngestionError &&
+      err.code === 'corrupted_file' &&
+      /mismatched local\/central CRC32/i.test(err.message),
+  );
+
+  // 6. Dual-interpretation ZIP spoofing: local filename differs from central directory filename
+  const mismatchedName = Buffer.from(deflatedDocx);
+  const localNamePos = 30;
+  assert.equal(mismatchedName.toString('utf8', localNamePos, localNamePos + 4), 'word');
+  mismatchedName.write('evil', localNamePos, 'utf8');
+  assert.throws(
+    () => extractTextFromDocxBuffer(mismatchedName, 'spoofed-local-name.docx'),
+    (err: unknown) =>
+      err instanceof AttachmentIngestionError &&
+      err.code === 'corrupted_file' &&
+      /mismatched ZIP entry headers/i.test(err.message),
+  );
+
+  // 7. Declared uncompressed size mismatch (both local & central set wrong) -> rejected
+  const mismatchedUncompSize = Buffer.from(deflatedDocx);
+  const cdOff = mismatchedUncompSize.readUInt32LE(mismatchedUncompSize.length - 6);
+  mismatchedUncompSize.writeUInt32LE(validXml.length + 5, 22);
+  mismatchedUncompSize.writeUInt32LE(validXml.length + 5, cdOff + 24);
+  assert.throws(
+    () => extractTextFromDocxBuffer(mismatchedUncompSize, 'bad-uncomp-size.docx'),
+    (err: unknown) =>
+      err instanceof AttachmentIngestionError &&
+      err.code === 'corrupted_file' &&
+      /decompressed size/i.test(err.message),
+  );
+
+  // 8. Encrypted DOCX entry (general purpose bit flag 0x0001) -> rejected with encrypted_document (422)
+  const encryptedDocx = Buffer.from(deflatedDocx);
+  const encCdOff = encryptedDocx.readUInt32LE(encryptedDocx.length - 6);
+  encryptedDocx.writeUInt16LE(0x0001, 6);
+  encryptedDocx.writeUInt16LE(0x0001, encCdOff + 8);
+  assert.throws(
+    () => extractTextFromDocxBuffer(encryptedDocx, 'encrypted.docx'),
+    (err: unknown) =>
+      err instanceof AttachmentIngestionError &&
+      err.code === 'encrypted_document' &&
+      err.httpStatus === 422,
+  );
+});
+
+test('Phase 4.1 Image Hardening', 'rejects malformed/corrupt PNG, JPEG, WebP, and GIF payloads while accepting all valid format variants', () => {
+  // Valid additional format variants (WebP VP8 lossy + indexed PNG with PLTE)
+  const webpLossy = validateImageBuffer(createMinimalValidWebpVP8Lossy(80, 50), {
+    attachmentName: 'lossy.webp',
+  });
+  assert.equal(webpLossy.mimeType, 'image/webp');
+  assert.equal(webpLossy.width, 80);
+  assert.equal(webpLossy.height, 50);
+
+  // Indexed PNG (colorType=3, bitDepth=8) WITH valid PLTE chunk passes
+  const pngSig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const indexedIhdr = Buffer.alloc(13);
+  indexedIhdr.writeUInt32BE(4, 0);
+  indexedIhdr.writeUInt32BE(2, 4);
+  indexedIhdr[8] = 8; // bit depth
+  indexedIhdr[9] = 3; // indexed color
+  const indexedScanlines = Buffer.from([0, 0, 1, 0, 1, 0, 1, 0, 1, 0]); // 2 rows * (1 filter + 4 idx)
+  const validIndexedPng = Buffer.concat([
+    pngSig,
+    makePngChunk('IHDR', indexedIhdr),
+    makePngChunk('PLTE', Buffer.from([255, 0, 0, 0, 255, 0])),
+    makePngChunk('IDAT', zlib.deflateSync(indexedScanlines)),
+    makePngChunk('IEND', Buffer.alloc(0)),
+  ]);
+  const idxInfo = validateImageBuffer(validIndexedPng, { attachmentName: 'palette.png' });
+  assert.equal(idxInfo.width, 4);
+  assert.equal(idxInfo.height, 2);
+
+  // 1. PNG with corrupted chunk CRC32 (flipped byte inside IDAT payload)
+  const corruptPngCrc = Buffer.from(createValidPng(8, 8));
+  corruptPngCrc[40] ^= 0x01;
+  assert.throws(
+    () => validateImageBuffer(corruptPngCrc, { attachmentName: 'bad-crc.png' }),
+    (err: unknown) =>
+      err instanceof AttachmentIngestionError &&
+      err.code === 'corrupted_file' &&
+      /CRC32/i.test(err.message),
+  );
+
+  // 2. PNG with valid chunk CRC32s but corrupted zlib stream inside IDAT
+  const badZlibPng = Buffer.concat([
+    pngSig,
+    makePngChunk('IHDR', createValidPng(4, 4).subarray(16, 29)),
+    makePngChunk('IDAT', Buffer.from([0x78, 0x9c, 0xff, 0xfe, 0x00, 0x01, 0x02])),
+    makePngChunk('IEND', Buffer.alloc(0)),
+  ]);
+  assert.throws(
+    () => validateImageBuffer(badZlibPng, { attachmentName: 'bad-zlib.png' }),
+    (err: unknown) =>
+      err instanceof AttachmentIngestionError &&
+      err.code === 'corrupted_file' &&
+      /zlib/i.test(err.message),
+  );
+
+  // 3. PNG with valid CRCs and valid zlib but truncated scanline size (mismatch with IHDR 8x8)
+  const ihdr8x8 = Buffer.alloc(13);
+  ihdr8x8.writeUInt32BE(8, 0);
+  ihdr8x8.writeUInt32BE(8, 4);
+  ihdr8x8[8] = 8;
+  ihdr8x8[9] = 2;
+  const shortScanlinePng = Buffer.concat([
+    pngSig,
+    makePngChunk('IHDR', ihdr8x8),
+    makePngChunk('IDAT', zlib.deflateSync(Buffer.alloc(10))),
+    makePngChunk('IEND', Buffer.alloc(0)),
+  ]);
+  assert.throws(
+    () => validateImageBuffer(shortScanlinePng, { attachmentName: 'short-scanlines.png' }),
+    (err: unknown) =>
+      err instanceof AttachmentIngestionError &&
+      err.code === 'corrupted_file' &&
+      /scanline size/i.test(err.message),
+  );
+
+  // 4. PNG with invalid scanline filter byte (> 4)
+  const badFilterScanlines = Buffer.alloc(2 * (1 + 4 * 3));
+  badFilterScanlines[0] = 9; // invalid PNG filter method
+  const ihdr4x2 = Buffer.alloc(13);
+  ihdr4x2.writeUInt32BE(4, 0);
+  ihdr4x2.writeUInt32BE(2, 4);
+  ihdr4x2[8] = 8;
+  ihdr4x2[9] = 2;
+  const badFilterPng = Buffer.concat([
+    pngSig,
+    makePngChunk('IHDR', ihdr4x2),
+    makePngChunk('IDAT', zlib.deflateSync(badFilterScanlines)),
+    makePngChunk('IEND', Buffer.alloc(0)),
+  ]);
+  assert.throws(
+    () => validateImageBuffer(badFilterPng, { attachmentName: 'bad-filter.png' }),
+    (err: unknown) =>
+      err instanceof AttachmentIngestionError &&
+      err.code === 'corrupted_file' &&
+      /invalid filter type/i.test(err.message),
+  );
+
+  // 5. PNG missing IEND chunk & PNG with trailing polyglot garbage after IEND
+  const validPng4x4 = createValidPng(4, 4);
+  const pngWithoutIend = validPng4x4.subarray(0, validPng4x4.length - 12);
+  assert.throws(
+    () => validateImageBuffer(pngWithoutIend, { attachmentName: 'no-iend.png' }),
+    (err: unknown) =>
+      err instanceof AttachmentIngestionError && err.code === 'corrupted_file',
+  );
+  const pngTrailingPolyglot = Buffer.concat([validPng4x4, Buffer.from('<script>evil()</script>')]);
+  assert.throws(
+    () => validateImageBuffer(pngTrailingPolyglot, { attachmentName: 'polyglot.png' }),
+    (err: unknown) =>
+      err instanceof AttachmentIngestionError &&
+      err.code === 'corrupted_file' &&
+      /trailing data/i.test(err.message),
+  );
+
+  // 6. Indexed PNG (colorType=3) missing required PLTE chunk
+  const indexedNoPlte = Buffer.concat([
+    pngSig,
+    makePngChunk('IHDR', indexedIhdr),
+    makePngChunk('IDAT', zlib.deflateSync(indexedScanlines)),
+    makePngChunk('IEND', Buffer.alloc(0)),
+  ]);
+  assert.throws(
+    () => validateImageBuffer(indexedNoPlte, { attachmentName: 'no-plte.png' }),
+    (err: unknown) =>
+      err instanceof AttachmentIngestionError &&
+      err.code === 'corrupted_file' &&
+      /PLTE/i.test(err.message),
+  );
+
+  // 7. JPEG missing SOS (header-only SOI + SOF0 + EOI)
+  const validJpg = createMinimalValidJpeg(32, 32);
+  const headerOnlyJpg = Buffer.concat([
+    validJpg.subarray(0, 15), // SOI + SOF0
+    Buffer.from([0xff, 0xd9]), // EOI without SOS
+  ]);
+  assert.throws(
+    () => validateImageBuffer(headerOnlyJpg, { attachmentName: 'no-sos.jpg' }),
+    (err: unknown) =>
+      err instanceof AttachmentIngestionError &&
+      err.code === 'corrupted_file' &&
+      /SOS/i.test(err.message),
+  );
+
+  // 8. JPEG missing closing EOI marker (truncated scan)
+  const truncatedJpg = validJpg.subarray(0, validJpg.length - 2);
+  assert.throws(
+    () => validateImageBuffer(truncatedJpg, { attachmentName: 'no-eoi.jpg' }),
+    (err: unknown) =>
+      err instanceof AttachmentIngestionError && err.code === 'corrupted_file',
+  );
+
+  // 9. WebP VP8X-only shell without VP8/VP8L/ANMF image bitstream
+  const vp8xOnly = Buffer.alloc(30);
+  vp8xOnly.write('RIFF', 0, 'ascii');
+  vp8xOnly.writeUInt32LE(22, 4);
+  vp8xOnly.write('WEBP', 8, 'ascii');
+  vp8xOnly.write('VP8X', 12, 'ascii');
+  vp8xOnly.writeUInt32LE(10, 16);
+  vp8xOnly[24] = 99;
+  vp8xOnly[27] = 99;
+  assert.throws(
+    () => validateImageBuffer(vp8xOnly, { attachmentName: 'shell.webp' }),
+    (err: unknown) =>
+      err instanceof AttachmentIngestionError &&
+      err.code === 'corrupted_file' &&
+      /bitstream/i.test(err.message),
+  );
+
+  // 10. WebP truncated relative to declared RIFF container size
+  const validWebp = createMinimalValidWebpVP8X(64, 64);
+  const truncatedWebp = validWebp.subarray(0, validWebp.length - 4);
+  assert.throws(
+    () => validateImageBuffer(truncatedWebp, { attachmentName: 'trunc.webp' }),
+    (err: unknown) =>
+      err instanceof AttachmentIngestionError &&
+      err.code === 'corrupted_file' &&
+      /truncated/i.test(err.message),
+  );
+
+  // 11. WebP VP8 lossy with invalid keyframe start code
+  const badVp8Lossy = Buffer.from(createMinimalValidWebpVP8Lossy(64, 40));
+  badVp8Lossy[23] = 0x00; // corrupt 0x9D start code
+  assert.throws(
+    () => validateImageBuffer(badVp8Lossy, { attachmentName: 'bad-vp8.webp' }),
+    (err: unknown) =>
+      err instanceof AttachmentIngestionError &&
+      err.code === 'corrupted_file' &&
+      /start code/i.test(err.message),
+  );
+
+  // 12. GIF with zero image frames (header + LSD + 0x3B only)
+  const emptyGif = Buffer.alloc(14);
+  emptyGif.write('GIF89a', 0, 'ascii');
+  emptyGif.writeUInt16LE(16, 6);
+  emptyGif.writeUInt16LE(16, 8);
+  emptyGif[13] = 0x3b;
+  assert.throws(
+    () => validateImageBuffer(emptyGif, { attachmentName: 'empty.gif' }),
+    (err: unknown) =>
+      err instanceof AttachmentIngestionError &&
+      err.code === 'corrupted_file' &&
+      /no image frames/i.test(err.message),
+  );
+
+  // 13. GIF missing closing trailer 0x3B
+  const validGif = createMinimalValidGif(16, 16);
+  const noTrailerGif = validGif.subarray(0, validGif.length - 1);
+  assert.throws(
+    () => validateImageBuffer(noTrailerGif, { attachmentName: 'no-trailer.gif' }),
+    (err: unknown) =>
+      err instanceof AttachmentIngestionError &&
+      err.code === 'corrupted_file' &&
+      /trailer/i.test(err.message),
+  );
+
+  // 14. GIF with invalid LZW minimum code size (> 11)
+  const badLzwGif = Buffer.from(validGif);
+  // LZW min code size sits 6 bytes before the end of our minimal fixture ([lzwMin, 0x02, 0x4c, 0x01, 0x00, 0x3b])
+  badLzwGif[badLzwGif.length - 6] = 15;
+  assert.throws(
+    () => validateImageBuffer(badLzwGif, { attachmentName: 'bad-lzw.gif' }),
+    (err: unknown) =>
+      err instanceof AttachmentIngestionError &&
+      err.code === 'corrupted_file' &&
+      /LZW minimum code size/i.test(err.message),
+  );
 });
 
 // ============================================================================
