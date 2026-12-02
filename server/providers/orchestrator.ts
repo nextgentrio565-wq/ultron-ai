@@ -585,7 +585,7 @@ export class IntelligenceOrchestrator {
         groundingRequested &&
           actuallyEnableWebSearch &&
           adapterSupportsGrounding &&
-          (exec.result.searchExecuted === true || citations.length > 0),
+          exec.result.searchExecuted === true,
       );
 
       let researchStatus: ResearchGroundingReport['status'];
@@ -608,13 +608,20 @@ export class IntelligenceOrchestrator {
         groundingUnavailable = true;
         groundingNotice =
           'Live web search grounding was unavailable for this response — answered using an ungrounded fallback model. Verify time-sensitive facts independently.';
+      } else if (!searchExecuted) {
+        researchStatus = citations.length === 0 ? 'grounded_no_sources' : 'unavailable';
+        groundingUsed = false;
+        groundingUnavailable = citations.length > 0;
+        groundingNotice =
+          citations.length > 0
+            ? 'Live web search did not execute for this response, so the answer is not labeled as web-grounded. Returned citation links are preserved for reference; verify time-sensitive facts independently.'
+            : 'Live web search was enabled on a grounded model, but no external web search results were retrieved for this answer. Treat factual claims as model-generated and verify independently.';
       } else if (citations.length === 0) {
         researchStatus = 'grounded_no_sources';
         groundingUsed = false;
         groundingUnavailable = false;
-        groundingNotice = searchExecuted
-          ? 'Live web search executed, but no verifiable public sources were returned after URL safety filtering. Treat factual claims cautiously and verify independently.'
-          : 'Live web search was enabled on a grounded model, but no external web search results were retrieved for this answer. Treat factual claims as model-generated and verify independently.';
+        groundingNotice =
+          'Live web search executed, but no verifiable public sources were returned after URL safety filtering. Treat factual claims cautiously and verify independently.';
       } else {
         researchStatus = 'grounded';
         groundingUsed = true;
@@ -673,7 +680,7 @@ export class IntelligenceOrchestrator {
           ? '⚡ Fast Mode'
           : canvasPayload
             ? '⚡ Interactive Canvas'
-            : groundingUsed && citations.length > 0
+            : groundingUsed && searchExecuted && citations.length > 0
               ? '🌐 Grounded Research'
               : '⚡ Quick Answer';
 
@@ -687,7 +694,7 @@ export class IntelligenceOrchestrator {
               ? 'Fast Responder'
               : canvasPayload
                 ? 'Interactive Canvas Architect'
-                : groundingUsed && citations.length > 0
+                : groundingUsed && searchExecuted && citations.length > 0
                   ? 'Grounded Research Synthesizer'
                   : 'Primary Synthesizer',
           model: exec.label,
@@ -695,13 +702,15 @@ export class IntelligenceOrchestrator {
           requestedModel: exec.requestedModel,
           actualModel: exec.actualModel,
           summary:
-            groundingUsed && citations.length > 0
+            groundingUsed && searchExecuted && citations.length > 0
               ? `Synthesized web-grounded response via ${exec.label} (${citations.length} verified ${citations.length === 1 ? 'source' : 'sources'}${claimSupports.length > 0 ? `, ${claimSupports.length} claim-backed segments` : ''}).`
-              : researchStatus === 'grounded_no_sources'
-                ? `Live web search was enabled via ${exec.label}, but no verifiable external sources were retrieved.`
-                : groundingUnavailable
-                  ? `Live web search grounding unavailable — synthesized ungrounded response via ${exec.label}.`
-                  : `Synthesized response via ${exec.label}.`,
+              : groundingRequested && !searchExecuted && citations.length > 0
+                ? `Live web search did not execute via ${exec.label} (${citations.length} reference ${citations.length === 1 ? 'citation' : 'citations'} preserved; answer not labeled as web-grounded).`
+                : researchStatus === 'grounded_no_sources'
+                  ? `Live web search was enabled via ${exec.label}, but no verifiable external sources were retrieved.`
+                  : groundingUnavailable
+                    ? `Live web search grounding unavailable — synthesized ungrounded response via ${exec.label}.`
+                    : `Synthesized response via ${exec.label}.`,
           fallbackUsed,
           ...(citations.length > 0 ? { citations } : {}),
         },
@@ -1291,15 +1300,18 @@ export class IntelligenceOrchestrator {
       const judgeSearchExecuted = Boolean(
         groundingRequested &&
           judgeGroundingSupported &&
-          (judgeExec.result.searchExecuted === true || judgeExec.result.citations.length > 0),
+          judgeExec.result.searchExecuted === true,
       );
       const verifierSearchExecuted =
         groundingRequested &&
-        verifierSeats.some(
-          (s) =>
-            !s.failed &&
-            (s.searchExecuted === true || s.citations.length > 0),
-        );
+        verifierSeats.some((s) => {
+          if (s.failed || !s.provider) return false;
+          const adapter = this.router.getAdapter(s.provider);
+          const supports = Boolean(
+            adapter?.supportsWebSearch || adapter?.supportsWebGrounding,
+          );
+          return supports && s.searchExecuted === true;
+        });
       const searchExecuted = judgeSearchExecuted || verifierSearchExecuted;
       const searchQueries = groundingRequested
         ? mergeUniqueStrings([
@@ -1335,15 +1347,23 @@ export class IntelligenceOrchestrator {
         judgeGroundingUnavailable = true;
         groundingNotice =
           'Live web search grounding was unavailable during Strong Debate synthesis — final verdict was produced using ungrounded fallback models. Verify time-sensitive facts independently.';
+      } else if (!searchExecuted) {
+        researchStatus = allCitations.length === 0 ? 'grounded_no_sources' : 'unavailable';
+        groundingUsed = false;
+        groundingUnavailable = allCitations.length > 0;
+        judgeGroundingUnavailable = !judgeGroundingSupported || allCitations.length > 0;
+        groundingNotice =
+          allCitations.length > 0
+            ? 'Live web search did not execute during Strong Debate, so the final verdict is not labeled as web-grounded. Returned citation links are preserved for reference; verify time-sensitive facts independently.'
+            : 'Live web search was enabled during Strong Debate, but no external web sources were retrieved. Treat factual claims as model-generated and verify independently.';
       } else if (allCitations.length === 0) {
         researchStatus = 'grounded_no_sources';
         groundingUsed = false;
         groundingUnavailable = false;
         judgeGroundingUnavailable = !judgeGroundingSupported;
-        groundingNotice = searchExecuted
-          ? 'Live web search executed during Strong Debate, but no verifiable public sources were returned after URL safety filtering. Verify factual claims independently.'
-          : 'Live web search was enabled during Strong Debate, but no external web sources were retrieved. Treat factual claims as model-generated and verify independently.';
-      } else if (!judgeGroundingSupported && verifierGroundingSupported) {
+        groundingNotice =
+          'Live web search executed during Strong Debate, but no verifiable public sources were returned after URL safety filtering. Verify factual claims independently.';
+      } else if (!judgeGroundingSupported && verifierSearchExecuted) {
         researchStatus = 'partial';
         groundingUsed = true;
         groundingUnavailable = false;
@@ -1390,13 +1410,16 @@ export class IntelligenceOrchestrator {
         });
       }
 
-      const judgeSummary = groundingUnavailable
-        ? `Synthesized final verdict across ${activeSeatCount} verified council turns (live web grounding unavailable on fallback model).`
-        : researchStatus === 'grounded_no_sources'
-          ? `Synthesized final verdict across ${activeSeatCount} verified council turns (web search enabled, but 0 verifiable sources retrieved).`
-          : judgeGroundingUnavailable
-            ? `Synthesized final verdict across ${activeSeatCount} verified council turns (Final Judge ran on ungrounded fallback; Verifier citations remained grounded).`
-            : `Synthesized final verdict across ${activeSeatCount} verified council turns.`;
+      const judgeSummary =
+        groundingRequested && !searchExecuted && allCitations.length > 0
+          ? `Synthesized final verdict across ${activeSeatCount} verified council turns (live web search did not execute; ${allCitations.length} reference ${allCitations.length === 1 ? 'citation' : 'citations'} preserved).`
+          : groundingUnavailable
+            ? `Synthesized final verdict across ${activeSeatCount} verified council turns (live web grounding unavailable on fallback model).`
+            : researchStatus === 'grounded_no_sources'
+              ? `Synthesized final verdict across ${activeSeatCount} verified council turns (web search enabled, but 0 verifiable sources retrieved).`
+              : judgeGroundingUnavailable
+                ? `Synthesized final verdict across ${activeSeatCount} verified council turns (Final Judge ran on ungrounded fallback; Verifier citations remained grounded).`
+                : `Synthesized final verdict across ${activeSeatCount} verified council turns.`;
 
       safeSend('model_done', {
         turnId: 'judge-verdict',

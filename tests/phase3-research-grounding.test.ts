@@ -846,6 +846,127 @@ async function main() {
     assert.match(String(errEv.data.message || ''), /timed out/i);
   });
 
+  // 9. Explicit searchExecuted=false with present citations keeps facts separate and preserves citations
+  await test('9. Citations with searchExecuted=false never claim live search executed or grounded status while preserving legitimate citations', async () => {
+    const referenceCitations: GroundedCitation[] = [
+      {
+        title: 'Node.js Release Schedule',
+        uri: 'https://nodejs.org/en/about/previous-releases',
+        domain: 'nodejs.org',
+      },
+      {
+        title: 'TypeScript 5.8 Notes',
+        uri: 'https://devblogs.microsoft.com/typescript/announcing-typescript-5-8/',
+        domain: 'devblogs.microsoft.com',
+      },
+    ];
+
+    const geminiCitationsWithoutSearch = makeFakeAdapter('gemini', {
+      configured: true,
+      supportsWebSearch: true,
+      onStream: async (req, cb) => {
+        if (req.useWebSearch) {
+          cb?.onCitations?.(referenceCitations);
+        }
+        return {
+          text: 'Summary accompanied by provider-supplied citations, without confirmed live search execution.',
+          citations: req.useWebSearch ? referenceCitations : [],
+          searchExecuted: false,
+          searchQueries: [],
+        };
+      },
+    });
+    const groq = makeFakeAdapter('groq', {
+      configured: true,
+      supportsWebSearch: false,
+      onStream: async (req) => ({ text: `Groq reply (${req.model})`, citations: [] }),
+    });
+
+    const orch = new IntelligenceOrchestrator({
+      router: new ModelRouter({
+        adapters: buildV1Adapters({ gemini: geminiCitationsWithoutSearch, groq }),
+      }),
+    });
+
+    // 9a. Normal Mode: citations present, searchExecuted === false
+    const capNormal = createMemoryWriter();
+    await orch.runNormalMode(
+      {
+        prompt: 'What is the latest Node.js LTS release?',
+        history: [],
+        mode: 'normal',
+        useWebSearch: true,
+      },
+      capNormal.writer,
+    );
+
+    const normalDone = capNormal.events.find((e) => e.event === 'done')?.data;
+    const normalGs = capNormal.events.find((e) => e.event === 'grounding_status')?.data;
+    const normalCiteEvents = capNormal.events.filter((e) => e.event === 'citations');
+    const normalReport = normalDone?.researchReport as ResearchGroundingReport;
+    const normalSteps = (normalDone?.thinkingSteps ?? []) as Array<{
+      role?: string;
+      citations?: GroundedCitation[];
+    }>;
+
+    assert.equal(normalReport.searchExecuted, false, 'Must NOT infer searchExecuted=true from citations');
+    assert.equal(normalDone?.groundingUsed, false, 'Must NOT claim answer is web-grounded');
+    assert.equal(normalDone?.groundingUnavailable, true);
+    assert.equal(normalReport.status, 'unavailable');
+    assert.notEqual(normalReport.status, 'grounded');
+    assert.notEqual(normalDone?.thinkingLabel, '🌐 Grounded Research');
+    assert.equal(normalDone?.thinkingLabel, '⚡ Quick Answer');
+    assert.equal(normalGs?.searchExecuted, false);
+    assert.equal(normalGs?.used, false);
+    assert.equal(normalGs?.status, 'unavailable');
+    assert.match(String(normalDone?.groundingNotice || ''), /did not execute/i);
+
+    // Legitimate citations MUST remain available and not be silently discarded
+    const normalDoneCitations = (normalDone?.citations ?? []) as GroundedCitation[];
+    assert.equal(normalDoneCitations.length, 2);
+    assert.equal(normalReport.verifiedSourceCount, 2);
+    assert.deepEqual(normalReport.retrievedEvidenceDomains, [
+      'nodejs.org',
+      'devblogs.microsoft.com',
+    ]);
+    assert.ok(normalCiteEvents.length >= 1, 'Expected citations SSE event to preserve returned citations');
+    assert.equal(normalSteps[0]?.citations?.length, 2);
+
+    // 9b. Strong Debate: citations present, searchExecuted === false
+    const capDebate = createMemoryWriter();
+    await orch.runStrongDebateMode(
+      {
+        prompt: 'What is the latest Node.js LTS release?',
+        history: [],
+        mode: 'debate',
+        useWebSearch: true,
+      },
+      capDebate.writer,
+    );
+
+    const debateDone = capDebate.events.find((e) => e.event === 'done')?.data;
+    const debateGs = capDebate.events.find((e) => e.event === 'grounding_status')?.data;
+    const debateReport = debateDone?.researchReport as ResearchGroundingReport;
+    const debateDoneCitations = (debateDone?.citations ?? []) as GroundedCitation[];
+
+    assert.equal(debateReport.searchExecuted, false, 'Debate must NOT infer searchExecuted=true from citations');
+    assert.equal(debateDone?.groundingUsed, false, 'Debate must NOT claim verdict is web-grounded');
+    assert.equal(debateDone?.groundingUnavailable, true);
+    assert.equal(debateReport.status, 'unavailable');
+    assert.equal(debateGs?.searchExecuted, false);
+    assert.equal(debateGs?.used, false);
+    assert.equal(debateGs?.status, 'unavailable');
+    assert.match(String(debateDone?.groundingNotice || ''), /did not execute/i);
+
+    // Legitimate citations MUST remain available in Strong Debate as well
+    assert.equal(debateDoneCitations.length, 2);
+    assert.equal(debateReport.verifiedSourceCount, 2);
+    assert.ok(
+      capDebate.events.some((e) => e.event === 'citations'),
+      'Expected Debate citations SSE event to preserve returned citations',
+    );
+  });
+
   console.log(`\nPhase 3 Results: ${passed} passed, ${failed} failed\n`);
   if (failed > 0) process.exit(1);
 }

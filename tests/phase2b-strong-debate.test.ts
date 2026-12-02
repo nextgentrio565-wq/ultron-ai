@@ -82,6 +82,7 @@ function createFakeAdapter(
         requestedModel: model,
         actualModel: model,
         citations,
+        ...(options.supportsWebSearch && req.useWebSearch ? { searchExecuted: true } : {}),
         latencyMs: 5,
       };
     },
