@@ -125,6 +125,8 @@ interface CommandDockProps {
   emphasizeChips?: Array<{ label: string; focus: string }>;
   onSelectEmphasizeChip?: (chip: { label: string; focus: string }) => void;
   onDismissEmphasizeChips?: () => void;
+  enableTaskPlanning?: boolean;
+  onToggleTaskPlanning?: (val: boolean) => void;
   isFrontPage?: boolean;
   user?: User | null;
 }
@@ -580,6 +582,8 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
   emphasizeChips = [],
   onSelectEmphasizeChip,
   onDismissEmphasizeChips,
+  enableTaskPlanning = false,
+  onToggleTaskPlanning,
   isFrontPage = false,
   user = null,
 }) => {
@@ -2141,6 +2145,31 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
                             </span>
                           </button>
 
+                          {onToggleTaskPlanning && outputType === 'chat' && (
+                            <button
+                              type="button"
+                              role="menuitem"
+                              onClick={() => onToggleTaskPlanning(!enableTaskPlanning)}
+                              title="Adaptive Task Planning & Bounded Execution"
+                              className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl text-xs transition-colors hover:bg-white/10 cursor-pointer text-left"
+                              style={{ color: 'var(--text-secondary)' }}
+                            >
+                              <span className="inline-flex items-center gap-2.5">
+                                <Sparkles
+                                  className="w-3.5 h-3.5 shrink-0"
+                                  style={{ color: enableTaskPlanning ? modeTintColor : 'var(--text-muted)' }}
+                                />
+                                <span>Task Plan</span>
+                              </span>
+                              <span
+                                className="text-[11px]"
+                                style={{ color: enableTaskPlanning ? modeTintColor : 'var(--text-muted)' }}
+                              >
+                                {enableTaskPlanning ? 'On' : 'Off'}
+                              </span>
+                            </button>
+                          )}
+
                           <button
                             type="button"
                             role="menuitem"
@@ -2201,6 +2230,36 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
                       }}
                     />
                     <span>Web: {webSearchShortLabel[webSearchMode]}</span>
+                  </motion.button>
+                )}
+
+                {/* Adaptive Task Planning Toggle on Desktop */}
+                {onToggleTaskPlanning && outputType === 'chat' && mode === 'normal' && (
+                  <motion.button
+                    type="button"
+                    data-testid="task-planning-toggle"
+                    whileHover={prefersReducedMotion ? undefined : TACTILE_HOVER}
+                    whileTap={prefersReducedMotion ? undefined : TACTILE_TAP}
+                    transition={TACTILE_TRANSITION}
+                    onClick={() => onToggleTaskPlanning(!enableTaskPlanning)}
+                    title={
+                      enableTaskPlanning
+                        ? 'Adaptive Task Planning: On (decomposes multi-step tasks with checkpoints & approval gates)'
+                        : 'Adaptive Task Planning: Off (click to enable multi-step task planning & execution)'
+                    }
+                    aria-pressed={enableTaskPlanning}
+                    className="hidden sm:inline-flex items-center gap-1.5 h-9 px-2.5 rounded-xl border text-xs font-medium transition-colors hover:bg-white/10 cursor-pointer"
+                    style={{
+                      backgroundColor: enableTaskPlanning ? 'var(--accent-soft)' : 'var(--bg-input)',
+                      borderColor: enableTaskPlanning ? 'var(--accent-border)' : 'var(--border-subtle)',
+                      color: enableTaskPlanning ? modeTintColor : 'var(--text-secondary)',
+                    }}
+                  >
+                    <Sparkles
+                      className="w-3.5 h-3.5 shrink-0"
+                      style={{ color: enableTaskPlanning ? modeTintColor : 'var(--text-muted)' }}
+                    />
+                    <span>Plan: {enableTaskPlanning ? 'On' : 'Off'}</span>
                   </motion.button>
                 )}
 

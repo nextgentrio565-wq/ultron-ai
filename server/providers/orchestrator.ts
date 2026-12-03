@@ -102,6 +102,7 @@ export interface OrchestratorChatPayload {
   enableTaskPlanning?: boolean;
   rawTaskSteps?: RawTaskStepInput[];
   taskId?: string;
+  stepExecutor?: (step: TaskStep, signal: AbortSignal) => Promise<string>;
 }
 
 export interface SSEWriter {
@@ -994,9 +995,7 @@ export class IntelligenceOrchestrator {
           callerKey: effectiveCallerKey,
           writer,
           parentSignal: normalGuard.signal,
-          stepExecutor: async (step) => {
-            return `Completed ${step.title} via ${exec.label}`;
-          },
+          stepExecutor: normalizedPayload.stepExecutor,
         });
       }
 

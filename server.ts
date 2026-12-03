@@ -16,19 +16,25 @@ import {
   generateStudyPack,
   getDefaultModelRegistry,
   getDefaultModelRouter,
+  getDefaultOrchestrator,
   getProvidersHealthMap,
+  getTaskPlan,
   type HumanVoiceName,
   type ImageAspectRatio,
   type ImageStylePreset,
+  listThreadTaskPlans,
   MediaStudioError,
   type PersonalIntelligenceContext,
   type PolishPromptMode,
   polishUserPrompt,
+  type RawTaskStepInput,
   reflectAndEvolveMemory,
   runNormalMode,
   runStrongDebateMode,
   sanitizeFriendlyError,
   synthesizeHumanSpeech,
+  type TaskStep,
+  TaskValidationError,
   transcribeAudioBuffer,
   type VideoAspectRatio,
   type VideoMotionPreset,
@@ -530,6 +536,15 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
         sseWriteFailed || res.writableEnded || res.destroyed || guard.signal.aborted,
     };
 
+    const rawTaskSteps: RawTaskStepInput[] | undefined = Array.isArray(body.rawTaskSteps)
+      ? body.rawTaskSteps
+          .filter(
+            (s): s is RawTaskStepInput =>
+              Boolean(s && typeof s === 'object' && typeof (s as RawTaskStepInput).title === 'string'),
+          )
+          .slice(0, 16)
+      : undefined;
+
     const payload: ChatRequestPayload = {
       prompt,
       history,
@@ -540,6 +555,11 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
       attachments,
       personalIntelligence,
       useWebSearch: typeof body.useWebSearch === 'boolean' ? body.useWebSearch : undefined,
+      threadId: typeof body.threadId === 'string' && body.threadId.trim() ? body.threadId.trim().slice(0, 128) : undefined,
+      callerKey: gate.caller.key,
+      enableTaskPlanning: body.enableTaskPlanning === true,
+      rawTaskSteps,
+      taskId: typeof body.taskId === 'string' && body.taskId.trim() ? body.taskId.trim().slice(0, 128) : undefined,
     };
 
     try {
@@ -1509,6 +1529,413 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
       res.status(400).json({ error: message });
     } finally {
       guard.cleanup();
+    }
+  }));
+
+  // ==========================================================================
+  // PHASE 11: CAPABILITY INTELLIGENCE & ADAPTIVE TASK EXECUTION ENDPOINTS
+  // ==========================================================================
+
+  function handleTaskApiError(res: express.Response, err: unknown): void {
+    if (res.headersSent) return;
+    if (err instanceof TaskValidationError) {
+      res.status(err.httpStatus).json({
+        error: err.message,
+        code: err.code,
+      });
+      return;
+    }
+    res.status(500).json({
+      error: sanitizeFriendlyError(err),
+    });
+  }
+
+  // Create a task plan and optionally execute initial safe steps
+  app.post('/api/tasks/plan', jsonSmall, asyncHandler(async (req, res) => {
+    const gate = await enforceEndpointGate(
+      req,
+      res,
+      'tasks',
+      30,
+      'Task execution rate limit reached. Please wait a moment.',
+    );
+    if (!gate) return;
+
+    const threadId =
+      typeof req.body?.threadId === 'string' && req.body.threadId.trim()
+        ? req.body.threadId.trim().slice(0, 128)
+        : 'default_thread';
+    const goal = typeof req.body?.goal === 'string' ? req.body.goal.trim().slice(0, 10_000) : '';
+    const steps: RawTaskStepInput[] | undefined = Array.isArray(req.body?.steps)
+      ? req.body.steps
+          .filter(
+            (s: unknown): s is RawTaskStepInput =>
+              Boolean(
+                s &&
+                  typeof s === 'object' &&
+                  typeof (s as RawTaskStepInput).title === 'string',
+              ),
+          )
+      : undefined;
+    const autoExecute = req.body?.autoExecute !== false;
+
+    const guard = createRequestAbortGuard(res, timeouts.chatNormalMs);
+    try {
+      const orchestrator = getDefaultOrchestrator();
+      let plan = orchestrator.planTask({
+        threadId,
+        callerKey: gate.caller.key,
+        goal,
+        steps,
+      });
+
+      if (autoExecute) {
+        plan = await orchestrator.executeTaskPlanBatch({
+          taskId: plan.taskId,
+          threadId,
+          callerKey: gate.caller.key,
+          parentSignal: guard.signal,
+        });
+      }
+
+      if (!guard.clientAborted() && !res.headersSent) {
+        res.json({ ok: true, plan, taskPlan: plan });
+      }
+    } catch (err) {
+      if (guard.clientAborted()) return;
+      handleTaskApiError(res, err);
+    } finally {
+      guard.cleanup();
+    }
+  }));
+
+  // List caller-scoped task plans for a thread
+  app.get('/api/tasks', asyncHandler(async (req, res) => {
+    const gate = await enforceEndpointGate(
+      req,
+      res,
+      'tasks',
+      60,
+      'Task query rate limit reached. Please wait a moment.',
+    );
+    if (!gate) return;
+
+    const threadId =
+      typeof req.query.threadId === 'string' && req.query.threadId.trim()
+        ? req.query.threadId.trim().slice(0, 128)
+        : 'default_thread';
+    const plans = listThreadTaskPlans(threadId, gate.caller.key);
+    res.json({ ok: true, plans, tasks: plans });
+  }));
+
+  // Retrieve a specific caller-scoped task plan
+  app.get('/api/tasks/:taskId', asyncHandler(async (req, res) => {
+    const gate = await enforceEndpointGate(
+      req,
+      res,
+      'tasks',
+      60,
+      'Task query rate limit reached. Please wait a moment.',
+    );
+    if (!gate) return;
+
+    const threadId =
+      typeof req.query.threadId === 'string' && req.query.threadId.trim()
+        ? req.query.threadId.trim().slice(0, 128)
+        : undefined;
+    const plan = getTaskPlan(req.params.taskId, threadId, gate.caller.key);
+    if (!plan) {
+      res.status(403).json({
+        error: 'Access denied: task does not belong to this caller or thread.',
+        code: 'TASK_ACCESS_DENIED',
+      });
+      return;
+    }
+    res.json({ ok: true, plan, taskPlan: plan });
+  }));
+
+  // Execute or continue a task plan batch
+  app.post('/api/tasks/:taskId/execute', jsonSmall, asyncHandler(async (req, res) => {
+    const gate = await enforceEndpointGate(
+      req,
+      res,
+      'tasks',
+      30,
+      'Task execution rate limit reached. Please wait a moment.',
+    );
+    if (!gate) return;
+
+    const threadId =
+      typeof req.body?.threadId === 'string' && req.body.threadId.trim()
+        ? req.body.threadId.trim().slice(0, 128)
+        : 'default_thread';
+
+    const guard = createRequestAbortGuard(res, timeouts.chatNormalMs);
+    try {
+      const plan = await getDefaultOrchestrator().executeTaskPlanBatch({
+        taskId: req.params.taskId,
+        threadId,
+        callerKey: gate.caller.key,
+        parentSignal: guard.signal,
+      });
+      if (!guard.clientAborted() && !res.headersSent) {
+        res.json({ ok: true, plan, taskPlan: plan });
+      }
+    } catch (err) {
+      if (guard.clientAborted()) return;
+      handleTaskApiError(res, err);
+    } finally {
+      guard.cleanup();
+    }
+  }));
+
+  // Server-authoritative consequential step approval & execution
+  app.post('/api/tasks/:taskId/approve', jsonSmall, asyncHandler(async (req, res) => {
+    const gate = await enforceEndpointGate(
+      req,
+      res,
+      'tasks',
+      30,
+      'Task approval rate limit reached. Please wait a moment.',
+    );
+    if (!gate) return;
+
+    const threadId =
+      typeof req.body?.threadId === 'string' && req.body.threadId.trim()
+        ? req.body.threadId.trim().slice(0, 128)
+        : 'default_thread';
+    const stepId = typeof req.body?.stepId === 'string' ? req.body.stepId.trim() : '';
+    const approvalToken =
+      typeof req.body?.approvalToken === 'string' ? req.body.approvalToken.trim() : '';
+    const actionType =
+      typeof req.body?.actionType === 'string' ? req.body.actionType.trim() : undefined;
+    const params =
+      req.body?.params && typeof req.body.params === 'object'
+        ? (req.body.params as Record<string, unknown>)
+        : undefined;
+    const continueBatch = req.body?.continueBatch !== false;
+
+    const guard = createRequestAbortGuard(res, timeouts.chatNormalMs);
+    try {
+      const plan = await getDefaultOrchestrator().approveAndExecuteTaskStep({
+        taskId: req.params.taskId,
+        stepId,
+        approvalToken,
+        actionType,
+        params,
+        threadId,
+        callerKey: gate.caller.key,
+        parentSignal: guard.signal,
+        continueBatch,
+      });
+      if (!guard.clientAborted() && !res.headersSent) {
+        res.json({ ok: true, plan, taskPlan: plan });
+      }
+    } catch (err) {
+      if (guard.clientAborted()) return;
+      handleTaskApiError(res, err);
+    } finally {
+      guard.cleanup();
+    }
+  }));
+
+  // Renew / refresh an expired or invalidated approval ticket
+  app.post('/api/tasks/:taskId/refresh-approval', jsonSmall, asyncHandler(async (req, res) => {
+    const gate = await enforceEndpointGate(
+      req,
+      res,
+      'tasks',
+      30,
+      'Task approval rate limit reached. Please wait a moment.',
+    );
+    if (!gate) return;
+
+    const threadId =
+      typeof req.body?.threadId === 'string' && req.body.threadId.trim()
+        ? req.body.threadId.trim().slice(0, 128)
+        : 'default_thread';
+    const stepId = typeof req.body?.stepId === 'string' ? req.body.stepId.trim() : '';
+    const actionType =
+      typeof req.body?.actionType === 'string' ? req.body.actionType.trim() : undefined;
+    const params =
+      req.body?.params && typeof req.body.params === 'object'
+        ? (req.body.params as Record<string, unknown>)
+        : undefined;
+
+    try {
+      const result = getDefaultOrchestrator().renewStepApproval({
+        taskId: req.params.taskId,
+        stepId,
+        actionType,
+        params,
+        threadId,
+        callerKey: gate.caller.key,
+      });
+      res.json({ ok: true, ...result, taskPlan: result.plan });
+    } catch (err) {
+      handleTaskApiError(res, err);
+    }
+  }));
+
+  // Modify a task plan (re-classifies step risk and invalidates prior approvals)
+  app.post('/api/tasks/:taskId/modify', jsonSmall, asyncHandler(async (req, res) => {
+    const gate = await enforceEndpointGate(
+      req,
+      res,
+      'tasks',
+      30,
+      'Task modification rate limit reached. Please wait a moment.',
+    );
+    if (!gate) return;
+
+    const threadId =
+      typeof req.body?.threadId === 'string' && req.body.threadId.trim()
+        ? req.body.threadId.trim().slice(0, 128)
+        : 'default_thread';
+    const goal = typeof req.body?.goal === 'string' ? req.body.goal.trim() : undefined;
+    const stepUpdates = Array.isArray(req.body?.stepUpdates) ? req.body.stepUpdates : undefined;
+
+    try {
+      const plan = getDefaultOrchestrator().modifyPlan({
+        taskId: req.params.taskId,
+        threadId,
+        callerKey: gate.caller.key,
+        goal,
+        stepUpdates,
+      });
+      res.json({ ok: true, plan, taskPlan: plan });
+    } catch (err) {
+      handleTaskApiError(res, err);
+    }
+  }));
+
+  // Pause an active task plan
+  app.post('/api/tasks/:taskId/pause', jsonSmall, asyncHandler(async (req, res) => {
+    const gate = await enforceEndpointGate(
+      req,
+      res,
+      'tasks',
+      30,
+      'Task control rate limit reached. Please wait a moment.',
+    );
+    if (!gate) return;
+
+    const threadId =
+      typeof req.body?.threadId === 'string' && req.body.threadId.trim()
+        ? req.body.threadId.trim().slice(0, 128)
+        : 'default_thread';
+
+    try {
+      const plan = getDefaultOrchestrator().pauseTask(req.params.taskId, {
+        threadId,
+        callerKey: gate.caller.key,
+      });
+      res.json({ ok: true, plan, taskPlan: plan });
+    } catch (err) {
+      handleTaskApiError(res, err);
+    }
+  }));
+
+  // Resume a paused task plan from its last persisted checkpoint
+  app.post('/api/tasks/:taskId/resume', jsonSmall, asyncHandler(async (req, res) => {
+    const gate = await enforceEndpointGate(
+      req,
+      res,
+      'tasks',
+      30,
+      'Task control rate limit reached. Please wait a moment.',
+    );
+    if (!gate) return;
+
+    const threadId =
+      typeof req.body?.threadId === 'string' && req.body.threadId.trim()
+        ? req.body.threadId.trim().slice(0, 128)
+        : 'default_thread';
+
+    const guard = createRequestAbortGuard(res, timeouts.chatNormalMs);
+    try {
+      const plan = await getDefaultOrchestrator().resumeTask({
+        taskId: req.params.taskId,
+        threadId,
+        callerKey: gate.caller.key,
+        parentSignal: guard.signal,
+      });
+      if (!guard.clientAborted() && !res.headersSent) {
+        res.json({ ok: true, plan, taskPlan: plan });
+      }
+    } catch (err) {
+      if (guard.clientAborted()) return;
+      handleTaskApiError(res, err);
+    } finally {
+      guard.cleanup();
+    }
+  }));
+
+  // Cancel a task plan and revoke any pending approvals
+  app.post('/api/tasks/:taskId/cancel', jsonSmall, asyncHandler(async (req, res) => {
+    const gate = await enforceEndpointGate(
+      req,
+      res,
+      'tasks',
+      30,
+      'Task control rate limit reached. Please wait a moment.',
+    );
+    if (!gate) return;
+
+    const threadId =
+      typeof req.body?.threadId === 'string' && req.body.threadId.trim()
+        ? req.body.threadId.trim().slice(0, 128)
+        : 'default_thread';
+
+    try {
+      const plan = getDefaultOrchestrator().cancelTask(req.params.taskId, {
+        threadId,
+        callerKey: gate.caller.key,
+      });
+      res.json({ ok: true, plan, taskPlan: plan });
+    } catch (err) {
+      handleTaskApiError(res, err);
+    }
+  }));
+
+  // Reconcile an interrupted consequential step in unknown_outcome state
+  // Never fabricates success without verifiable server-side execution evidence.
+  app.post('/api/tasks/:taskId/reconcile', jsonSmall, asyncHandler(async (req, res) => {
+    const gate = await enforceEndpointGate(
+      req,
+      res,
+      'tasks',
+      30,
+      'Task reconciliation rate limit reached. Please wait a moment.',
+    );
+    if (!gate) return;
+
+    const threadId =
+      typeof req.body?.threadId === 'string' && req.body.threadId.trim()
+        ? req.body.threadId.trim().slice(0, 128)
+        : 'default_thread';
+    const stepId = typeof req.body?.stepId === 'string' ? req.body.stepId.trim() : '';
+    const outcome: 'success' | 'failed' = req.body?.outcome === 'success' ? 'success' : 'failed';
+    const details =
+      typeof req.body?.details === 'string' ? req.body.details.trim().slice(0, 500) : undefined;
+    const executionReceipt =
+      typeof req.body?.executionReceipt === 'string'
+        ? req.body.executionReceipt.trim()
+        : undefined;
+
+    try {
+      const plan = getDefaultOrchestrator().reconcileTaskStep({
+        taskId: req.params.taskId,
+        stepId,
+        outcome,
+        details,
+        executionReceipt,
+        threadId,
+        callerKey: gate.caller.key,
+      });
+      res.json({ ok: true, plan, taskPlan: plan });
+    } catch (err) {
+      handleTaskApiError(res, err);
     }
   }));
 

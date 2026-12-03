@@ -87,6 +87,92 @@ export interface ThinkingStep {
   citations?: GroundedCitation[];
 }
 
+export interface CapabilityBadgeUI {
+  capability: string;
+  label: string;
+  intent?: string;
+  toolsUsed?: string[];
+  risk?: 'safe' | 'consequential';
+  active: boolean;
+  supported: boolean;
+  reason?: string;
+}
+
+export interface TaskStepUI {
+  id: string;
+  title: string;
+  description: string;
+  actionType: string;
+  capability?: string;
+  risk: 'safe' | 'consequential';
+  status:
+    | 'pending'
+    | 'running'
+    | 'waiting_approval'
+    | 'paused'
+    | 'completed'
+    | 'failed'
+    | 'cancelled'
+    | 'unknown_outcome';
+  params?: Record<string, unknown>;
+  result?: string;
+  error?: string;
+  retryCount?: number;
+  maxRetries?: number;
+  approvalToken?: string;
+  approvalExpiresAt?: number;
+  executionReceipt?: string;
+  startedAt?: number;
+  completedAt?: number;
+  updatedAt?: number;
+}
+
+export interface TaskCompletionReportUI {
+  taskId?: string;
+  goal?: string;
+  status:
+    | 'planning'
+    | 'running'
+    | 'waiting_approval'
+    | 'paused'
+    | 'completed'
+    | 'failed'
+    | 'cancelled';
+  completedSteps: number;
+  failedSteps: number;
+  unknownOutcomeSteps: number;
+  pendingSteps: number;
+  totalSteps: number;
+  summary: string;
+  accomplished?: string[];
+  outputsProduced?: string[];
+  failures?: string[];
+  remainingWork?: string[];
+  completedAt?: number;
+}
+
+export interface TaskPlanUI {
+  taskId: string;
+  threadId?: string;
+  goal: string;
+  status:
+    | 'planning'
+    | 'running'
+    | 'waiting_approval'
+    | 'paused'
+    | 'completed'
+    | 'failed'
+    | 'cancelled';
+  planVersion?: number;
+  steps: TaskStepUI[];
+  currentStepIndex: number;
+  capabilityBadges?: CapabilityBadgeUI[];
+  pauseReason?: string;
+  completionReport?: TaskCompletionReportUI;
+  createdAt?: number;
+  updatedAt?: number;
+}
+
 export interface ChatMessage {
   id: string;
   threadId: string;
@@ -105,6 +191,8 @@ export interface ChatMessage {
   groundingNotice?: string;
   researchReport?: ResearchGroundingReport;
   attachmentReport?: AttachmentContextReport;
+  capabilityBadges?: CapabilityBadgeUI[];
+  taskPlan?: TaskPlanUI;
   mediaType?: MediaType;
   mediaBadge?: string;
   mediaPayload?: string;

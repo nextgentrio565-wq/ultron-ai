@@ -40,19 +40,110 @@ import {
   normalizePinnedMemory,
   stripMemoryPin,
 } from '../src/types/ultron.ts';
-import { IntelligenceOrchestrator } from './providers/orchestrator.ts';
+import {
+  buildCapabilityBadgesForTurn,
+  classifyChatTask,
+  classifyTaskIntent,
+  decomposePromptIntoTaskSteps,
+  inferActionTypeFromStepText,
+  IntelligenceOrchestrator,
+} from './providers/orchestrator.ts';
+import {
+  type ApprovalTicket,
+  assertValidStepTransition,
+  assertValidTaskTransition,
+  buildTaskCompletionReport,
+  type CapabilityBadge,
+  classifyStepRisk,
+  configureTaskStoreDirForTesting,
+  confirmConsequentialStepExecution,
+  generateTaskPlan,
+  getTaskPlan,
+  hasConfirmedConsequentialExecution,
+  issueApprovalTicket,
+  listThreadTaskPlans,
+  mapStepToCapability,
+  MAX_SAFE_STEP_RETRIES,
+  MAX_TASK_STEPS,
+  modifyTaskPlan,
+  type OutcomeVerificationEvidence,
+  type RawTaskStepInput,
+  reconcileUnknownOutcome,
+  recordConsequentialStepDispatch,
+  reloadTaskStoreFromDisk,
+  requestFreshApproval,
+  resetTaskStoreForTesting,
+  setStepUnknownOutcome,
+  type StepRisk,
+  type SupportedUltronCapability,
+  TaskAccessDeniedError,
+  type TaskCompletionReport,
+  type TaskPlan,
+  type TaskPlanStatus,
+  TaskStateTransitionError,
+  type TaskStep,
+  type TaskStepStatus,
+  TaskValidationError,
+  updateTaskPlan,
+  verifyAndConsumeApprovalTicket,
+} from './providers/taskStore.ts';
 import { ModelRouter } from './providers/router.ts';
 import { getProvidersHealthMap, normalizeProviderError } from './providers/adapters.ts';
 import { defaultModelRegistry, ModelRegistry } from './providers/modelRegistry.ts';
 import type { CapabilityKey, ProviderId, UltronWorkloadKind } from './providers/types.ts';
 
-export type { ContextBudgetReport, GroundedCitation };
+export type {
+  ApprovalTicket,
+  CapabilityBadge,
+  ContextBudgetReport,
+  GroundedCitation,
+  OutcomeVerificationEvidence,
+  RawTaskStepInput,
+  StepRisk,
+  SupportedUltronCapability,
+  TaskCompletionReport,
+  TaskPlan,
+  TaskPlanStatus,
+  TaskStep,
+  TaskStepStatus,
+};
 export {
   getProvidersHealthMap,
   defaultModelRegistry,
   ModelRegistry,
   buildFinalFormatCheckDirective,
   stripWebGroundingSection,
+  buildCapabilityBadgesForTurn,
+  classifyChatTask,
+  classifyTaskIntent,
+  decomposePromptIntoTaskSteps,
+  inferActionTypeFromStepText,
+  assertValidStepTransition,
+  assertValidTaskTransition,
+  buildTaskCompletionReport,
+  classifyStepRisk,
+  configureTaskStoreDirForTesting,
+  confirmConsequentialStepExecution,
+  generateTaskPlan,
+  getTaskPlan,
+  hasConfirmedConsequentialExecution,
+  issueApprovalTicket,
+  listThreadTaskPlans,
+  mapStepToCapability,
+  MAX_SAFE_STEP_RETRIES,
+  MAX_TASK_STEPS,
+  modifyTaskPlan,
+  reconcileUnknownOutcome,
+  recordConsequentialStepDispatch,
+  reloadTaskStoreFromDisk,
+  requestFreshApproval,
+  resetTaskStoreForTesting,
+  setStepUnknownOutcome,
+  TaskAccessDeniedError,
+  TaskStateTransitionError,
+  TaskValidationError,
+  updateTaskPlan,
+  verifyAndConsumeApprovalTicket,
 };
 
 export interface HistoryItem {
@@ -92,6 +183,11 @@ export interface ChatRequestPayload {
   attachments?: AttachmentPayload[];
   personalIntelligence?: PersonalIntelligenceContext;
   useWebSearch?: boolean;
+  threadId?: string;
+  callerKey?: string;
+  enableTaskPlanning?: boolean;
+  rawTaskSteps?: RawTaskStepInput[];
+  taskId?: string;
 }
 
 export interface SSEWriter {

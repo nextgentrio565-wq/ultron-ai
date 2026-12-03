@@ -101,6 +101,7 @@ import {
   AutoVoiceMode,
   BUILTIN_ROLES,
   BUILTIN_SKILLS,
+  CapabilityBadgeUI,
   ChatMessage,
   ChatMode,
   ChatThread,
@@ -128,6 +129,7 @@ import {
   STARTER_CARDS,
   stripMemoryPin,
   StudyPackData,
+  TaskPlanUI,
   ThemeId,
   THEMES,
   ThinkingStep,
@@ -160,10 +162,12 @@ import { stripMentorBlocksForPlainText } from './lib/mentorBlocks';
 import {
   applyDebateSseEvent,
   createInitialDebateStreamState,
+  normalizeTaskPlan,
 } from './lib/debateSse';
 import { serializeAttachmentsForChatRequest } from './lib/attachments';
 import { Sidebar } from './components/Sidebar';
 import { CommandDock } from './components/CommandDock';
+import { TaskExecutionPanel } from './components/TaskExecutionPanel';
 import { Drawers } from './components/Drawers';
 import { UltronEmblem } from './components/UltronEmblem';
 import { ActiveTurnIndicator, ThinkingBar } from './components/ThinkingBar';
@@ -211,6 +215,8 @@ interface StreamingAssistantState {
   groundingNotice?: string;
   researchReport?: ResearchGroundingReport;
   attachmentReport?: AttachmentContextReport;
+  capabilityBadges?: CapabilityBadgeUI[];
+  taskPlan?: TaskPlanUI;
   content: string;
   mode: ChatMode;
   outputType: OutputType;
@@ -232,6 +238,8 @@ type MessageVerificationMeta = Pick<
   | 'groundingNotice'
   | 'researchReport'
   | 'attachmentReport'
+  | 'capabilityBadges'
+  | 'taskPlan'
 >;
 
 const ACTION_BAR_CONTAINER_VARIANTS = {
@@ -352,6 +360,8 @@ export default function App() {
   const [activeRoleId, setActiveRoleId] = useState<string>(BUILTIN_ROLES[0].id);
   const [attachments, setAttachments] = useState<AttachmentItem[]>([]);
   const [webSearchMode, setWebSearchMode] = useState<WebSearchPreference>('auto');
+  const [enableTaskPlanning, setEnableTaskPlanning] = useState<boolean>(false);
+  const [taskPlansById, setTaskPlansById] = useState<Record<string, TaskPlanUI>>({});
 
   // Selection toolbar, memory trace & session grounding/attachment verification metadata
   const [activeSelection, setActiveSelection] = useState<ActiveTextSelection | null>(null);
@@ -1901,6 +1911,208 @@ export default function App() {
     streamPacerRef.current?.skipToEnd();
   }, []);
 
+  const syncUpdatedTaskPlan = useCallback((updatedRaw: unknown) => {
+    const normalized = normalizeTaskPlan(updatedRaw);
+    if (!normalized) return;
+    setTaskPlansById((prev) => ({
+      ...prev,
+      [normalized.taskId]: normalized,
+    }));
+    setStreamingMsg((prev) =>
+      prev && prev.taskPlan?.taskId === normalized.taskId
+        ? { ...prev, taskPlan: normalized }
+        : prev,
+    );
+  }, []);
+
+  const resolveTaskThreadId = useCallback(
+    (taskId: string): string => {
+      const existing = taskPlansById[taskId];
+      if (existing?.threadId) return existing.threadId;
+      return activeThreadId || 'default_thread';
+    },
+    [taskPlansById, activeThreadId],
+  );
+
+  const handleApproveTaskStep = useCallback(
+    async (
+      taskId: string,
+      stepId: string,
+      actionType: string,
+      params: Record<string, unknown>,
+      approvalToken: string,
+    ) => {
+      const threadId = resolveTaskThreadId(taskId);
+      const authHeaders = await buildAuthApiHeaders(user);
+      const res = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/approve`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
+        body: JSON.stringify({
+          threadId,
+          stepId,
+          actionType,
+          params,
+          approvalToken,
+          autoResume: true,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+      if (!res.ok) {
+        if (data.taskPlan) syncUpdatedTaskPlan(data.taskPlan);
+        throw new Error(typeof data.error === 'string' ? data.error : 'Approval failed.');
+      }
+      if (data.taskPlan) syncUpdatedTaskPlan(data.taskPlan);
+    },
+    [resolveTaskThreadId, user, syncUpdatedTaskPlan],
+  );
+
+  const handleRequestFreshTaskApproval = useCallback(
+    async (
+      taskId: string,
+      stepId: string,
+      actionType: string,
+      params: Record<string, unknown>,
+    ) => {
+      const threadId = resolveTaskThreadId(taskId);
+      const authHeaders = await buildAuthApiHeaders(user);
+      const res = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/refresh-approval`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
+        body: JSON.stringify({
+          threadId,
+          stepId,
+          actionType,
+          params,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+      if (!res.ok) {
+        throw new Error(
+          typeof data.error === 'string' ? data.error : 'Could not refresh approval token.',
+        );
+      }
+      if (data.taskPlan) syncUpdatedTaskPlan(data.taskPlan);
+    },
+    [resolveTaskThreadId, user, syncUpdatedTaskPlan],
+  );
+
+  const handleReconcileTaskStep = useCallback(
+    async (
+      taskId: string,
+      stepId: string,
+      outcome: 'success' | 'failed',
+      details?: string,
+      evidence?: { executionReceipt?: string; verificationProbe?: boolean },
+    ) => {
+      const threadId = resolveTaskThreadId(taskId);
+      const authHeaders = await buildAuthApiHeaders(user);
+      const res = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/reconcile`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
+        body: JSON.stringify({
+          threadId,
+          stepId,
+          outcome,
+          details,
+          ...(evidence?.executionReceipt ? { executionReceipt: evidence.executionReceipt } : {}),
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+      if (!res.ok) {
+        throw new Error(
+          typeof data.error === 'string' ? data.error : 'Outcome reconciliation rejected.',
+        );
+      }
+      if (data.taskPlan) syncUpdatedTaskPlan(data.taskPlan);
+    },
+    [resolveTaskThreadId, user, syncUpdatedTaskPlan],
+  );
+
+  const handleCancelTask = useCallback(
+    async (taskId: string) => {
+      const threadId = resolveTaskThreadId(taskId);
+      const authHeaders = await buildAuthApiHeaders(user);
+      const res = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/cancel`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
+        body: JSON.stringify({ threadId, reason: 'Cancelled by user' }),
+      });
+      const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+      if (!res.ok) {
+        throw new Error(typeof data.error === 'string' ? data.error : 'Could not cancel task.');
+      }
+      if (data.taskPlan) syncUpdatedTaskPlan(data.taskPlan);
+    },
+    [resolveTaskThreadId, user, syncUpdatedTaskPlan],
+  );
+
+  const handlePauseTask = useCallback(
+    async (taskId: string) => {
+      const threadId = resolveTaskThreadId(taskId);
+      const authHeaders = await buildAuthApiHeaders(user);
+      const res = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/pause`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
+        body: JSON.stringify({ threadId, reason: 'Paused by user' }),
+      });
+      const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+      if (!res.ok) {
+        throw new Error(typeof data.error === 'string' ? data.error : 'Could not pause task.');
+      }
+      if (data.taskPlan) syncUpdatedTaskPlan(data.taskPlan);
+    },
+    [resolveTaskThreadId, user, syncUpdatedTaskPlan],
+  );
+
+  const handleResumeTask = useCallback(
+    async (taskId: string) => {
+      const threadId = resolveTaskThreadId(taskId);
+      const authHeaders = await buildAuthApiHeaders(user);
+      const res = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/resume`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
+        body: JSON.stringify({ threadId, autoExecute: true }),
+      });
+      const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+      if (!res.ok) {
+        throw new Error(typeof data.error === 'string' ? data.error : 'Could not resume task.');
+      }
+      if (data.taskPlan) syncUpdatedTaskPlan(data.taskPlan);
+    },
+    [resolveTaskThreadId, user, syncUpdatedTaskPlan],
+  );
+
+  const handleModifyTaskStep = useCallback(
+    async (
+      taskId: string,
+      stepId: string,
+      updates: {
+        title?: string;
+        description?: string;
+        actionType?: string;
+        params?: Record<string, unknown>;
+      },
+    ) => {
+      const threadId = resolveTaskThreadId(taskId);
+      const authHeaders = await buildAuthApiHeaders(user);
+      const res = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/modify`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
+        body: JSON.stringify({
+          threadId,
+          stepId,
+          ...updates,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+      if (!res.ok) {
+        throw new Error(typeof data.error === 'string' ? data.error : 'Could not modify step.');
+      }
+      if (data.taskPlan) syncUpdatedTaskPlan(data.taskPlan);
+    },
+    [resolveTaskThreadId, user, syncUpdatedTaskPlan],
+  );
+
   const executePrompt = useCallback(
     async (
       promptText: string,
@@ -2509,6 +2721,7 @@ export default function App() {
           signal: controller.signal,
           body: JSON.stringify({
             prompt: trimmed,
+            threadId: targetThreadId,
             history: priorHistory.slice(-10),
             mode: useMode,
             roleName: selectedRole.name,
@@ -2517,6 +2730,9 @@ export default function App() {
             attachments: serializeAttachmentsForChatRequest(currentAttachments),
             ...(typeof effectiveUseWebSearch === 'boolean'
               ? { useWebSearch: effectiveUseWebSearch }
+              : {}),
+            ...(enableTaskPlanning && useMode === 'normal'
+              ? { enableTaskPlanning: true }
               : {}),
             personalIntelligence: {
               interests: settings.interests,
@@ -2656,6 +2872,11 @@ export default function App() {
               eventName === 'model_reset' ||
               eventName === 'model_done' ||
               eventName === 'citations' ||
+              eventName === 'capability_badges' ||
+              eventName === 'task_plan_created' ||
+              eventName === 'step_status_update' ||
+              eventName === 'approval_required' ||
+              eventName === 'task_completed' ||
               eventName === 'reset' ||
               eventName === 'grounding_status' ||
               eventName === 'status' ||
@@ -2664,6 +2885,16 @@ export default function App() {
               effects.firstTokenStage
             ) {
               const snapshot = streamState;
+              if (snapshot.taskPlan) {
+                const latestPlan = {
+                  ...snapshot.taskPlan,
+                  threadId: snapshot.taskPlan.threadId || targetThreadId!,
+                };
+                setTaskPlansById((prev) => ({
+                  ...prev,
+                  [latestPlan.taskId]: latestPlan,
+                }));
+              }
               setStreamingMsg((prev) =>
                 prev
                   ? {
@@ -2685,6 +2916,13 @@ export default function App() {
                       groundingNotice: snapshot.groundingNotice,
                       researchReport: snapshot.researchReport,
                       attachmentReport: snapshot.attachmentReport,
+                      capabilityBadges: snapshot.capabilityBadges,
+                      taskPlan: snapshot.taskPlan
+                        ? {
+                            ...snapshot.taskPlan,
+                            threadId: snapshot.taskPlan.threadId || targetThreadId!,
+                          }
+                        : prev.taskPlan,
                     }
                   : prev,
               );
@@ -2708,9 +2946,16 @@ export default function App() {
         const finalGroundingNotice = streamState.groundingNotice;
         const finalResearchReport = streamState.researchReport;
         const finalAttachmentReport = streamState.attachmentReport;
+        const finalCapabilityBadges = streamState.capabilityBadges;
+        const finalTaskPlan = streamState.taskPlan
+          ? {
+              ...streamState.taskPlan,
+              threadId: streamState.taskPlan.threadId || targetThreadId!,
+            }
+          : undefined;
 
-        if (!isStaleGeneration() && finalText.trim()) {
-          if (shouldStreamAutoVoice) {
+        if (!isStaleGeneration() && (finalText.trim() || finalTaskPlan)) {
+          if (shouldStreamAutoVoice && finalText.trim()) {
             finishStreamingSpeechSession(finalText);
           }
           // Let the decoupled RAF reveal buffer finish smoothly (or flush instantly on Skip / Reduced Motion)
@@ -2719,6 +2964,13 @@ export default function App() {
 
           if (isStaleGeneration()) {
             return;
+          }
+
+          if (finalTaskPlan) {
+            setTaskPlansById((prev) => ({
+              ...prev,
+              [finalTaskPlan.taskId]: finalTaskPlan,
+            }));
           }
 
           if (finalUsedMemories.length > 0) {
@@ -2734,7 +2986,9 @@ export default function App() {
             finalJudgeGroundingUnavailable !== undefined ||
             Boolean(finalGroundingNotice) ||
             Boolean(finalResearchReport) ||
-            Boolean(finalAttachmentReport)
+            Boolean(finalAttachmentReport) ||
+            Boolean(finalCapabilityBadges) ||
+            Boolean(finalTaskPlan)
           ) {
             setMsgVerificationMetaById((prev) => ({
               ...prev,
@@ -2747,6 +3001,8 @@ export default function App() {
                 groundingNotice: finalGroundingNotice,
                 researchReport: finalResearchReport,
                 attachmentReport: finalAttachmentReport,
+                capabilityBadges: finalCapabilityBadges,
+                taskPlan: finalTaskPlan,
               },
             }));
           }
@@ -2771,6 +3027,8 @@ export default function App() {
               groundingNotice: finalGroundingNotice,
               researchReport: finalResearchReport,
               attachmentReport: finalAttachmentReport,
+              capabilityBadges: finalCapabilityBadges,
+              taskPlan: finalTaskPlan,
               mediaType: finalMediaType,
               mediaPayload: finalMediaPayload,
               mediaBadge: finalMediaBadge,
@@ -2891,6 +3149,7 @@ export default function App() {
       activeThreadId,
       attachments,
       webSearchMode,
+      enableTaskPlanning,
       messagesByThread,
       enabledSkills,
       speakMessage,
@@ -3523,20 +3782,28 @@ export default function App() {
       const isDebateReply = msg.sender === 'assistant' && msg.mode === 'debate';
       const appliedMemories = msg.usedMemories || usedMemoriesByMsgId[msg.id] || [];
       const verificationMeta = msgVerificationMetaById[msg.id];
-      const effectiveMsg: ChatMessage = verificationMeta
-        ? {
-            ...msg,
-            citations: msg.citations ?? verificationMeta.citations,
-            groundingRequested: msg.groundingRequested ?? verificationMeta.groundingRequested,
-            groundingUsed: msg.groundingUsed ?? verificationMeta.groundingUsed,
-            groundingUnavailable: msg.groundingUnavailable ?? verificationMeta.groundingUnavailable,
-            judgeGroundingUnavailable:
-              msg.judgeGroundingUnavailable ?? verificationMeta.judgeGroundingUnavailable,
-            groundingNotice: msg.groundingNotice ?? verificationMeta.groundingNotice,
-            researchReport: msg.researchReport ?? verificationMeta.researchReport,
-            attachmentReport: msg.attachmentReport ?? verificationMeta.attachmentReport,
-          }
-        : msg;
+      const baseTaskPlan = msg.taskPlan ?? verificationMeta?.taskPlan;
+      const resolvedTaskPlan = baseTaskPlan
+        ? taskPlansById[baseTaskPlan.taskId] ?? baseTaskPlan
+        : undefined;
+      const effectiveMsg: ChatMessage =
+        verificationMeta || resolvedTaskPlan
+          ? {
+              ...msg,
+              citations: msg.citations ?? verificationMeta?.citations,
+              groundingRequested: msg.groundingRequested ?? verificationMeta?.groundingRequested,
+              groundingUsed: msg.groundingUsed ?? verificationMeta?.groundingUsed,
+              groundingUnavailable:
+                msg.groundingUnavailable ?? verificationMeta?.groundingUnavailable,
+              judgeGroundingUnavailable:
+                msg.judgeGroundingUnavailable ?? verificationMeta?.judgeGroundingUnavailable,
+              groundingNotice: msg.groundingNotice ?? verificationMeta?.groundingNotice,
+              researchReport: msg.researchReport ?? verificationMeta?.researchReport,
+              attachmentReport: msg.attachmentReport ?? verificationMeta?.attachmentReport,
+              capabilityBadges: msg.capabilityBadges ?? verificationMeta?.capabilityBadges,
+              taskPlan: resolvedTaskPlan,
+            }
+          : msg;
       const prevUserPrompt =
         origIndex > 0 && activeMessages[origIndex - 1]?.sender === 'user'
           ? activeMessages[origIndex - 1].content
@@ -3838,6 +4105,19 @@ export default function App() {
                         void executePrompt(nextPrompt, { outputType: 'chat' })
                       }
                       clarificationDisabled={isBusyGenerating}
+                    />
+                  )}
+                  {effectiveMsg.taskPlan && (
+                    <TaskExecutionPanel
+                      plan={effectiveMsg.taskPlan}
+                      capabilityBadges={effectiveMsg.capabilityBadges}
+                      onApproveStep={handleApproveTaskStep}
+                      onRequestFreshApproval={handleRequestFreshTaskApproval}
+                      onReconcile={handleReconcileTaskStep}
+                      onCancelTask={handleCancelTask}
+                      onPauseTask={handlePauseTask}
+                      onResumeTask={handleResumeTask}
+                      onModifyStep={handleModifyTaskStep}
                     />
                   )}
                   <GroundedCitationsBar
@@ -4455,6 +4735,15 @@ export default function App() {
     handleApplyCoachChip,
     handleSubmitCustomTraining,
     handleOpenSettingsTab,
+    msgVerificationMetaById,
+    taskPlansById,
+    handleApproveTaskStep,
+    handleRequestFreshTaskApproval,
+    handleReconcileTaskStep,
+    handleCancelTask,
+    handlePauseTask,
+    handleResumeTask,
+    handleModifyTaskStep,
   ]);
 
   // --- READ-ONLY PUBLIC SHARE VIEW (?share=<threadId>) ---
@@ -4857,6 +5146,8 @@ export default function App() {
                   emphasizeChips={debateEmphasizeChips}
                   onSelectEmphasizeChip={handleSelectDebateEmphasizeChip}
                   onDismissEmphasizeChips={handleDismissDebateEmphasizeChips}
+                  enableTaskPlanning={enableTaskPlanning}
+                  onToggleTaskPlanning={setEnableTaskPlanning}
                 />
               }
             />
@@ -5254,6 +5545,21 @@ export default function App() {
                       </AnimatePresence>
 
                       <div className="min-h-[42px]">
+                        {streamingMsg.taskPlan && (
+                          <TaskExecutionPanel
+                            plan={
+                              taskPlansById[streamingMsg.taskPlan.taskId] ?? streamingMsg.taskPlan
+                            }
+                            capabilityBadges={streamingMsg.capabilityBadges}
+                            onApproveStep={handleApproveTaskStep}
+                            onRequestFreshApproval={handleRequestFreshTaskApproval}
+                            onReconcile={handleReconcileTaskStep}
+                            onCancelTask={handleCancelTask}
+                            onPauseTask={handlePauseTask}
+                            onResumeTask={handleResumeTask}
+                            onModifyStep={handleModifyTaskStep}
+                          />
+                        )}
                         {streamingMsg.content && (
                           <>
                             <MarkdownRenderer
@@ -5603,6 +5909,8 @@ export default function App() {
               emphasizeChips={debateEmphasizeChips}
               onSelectEmphasizeChip={handleSelectDebateEmphasizeChip}
               onDismissEmphasizeChips={handleDismissDebateEmphasizeChips}
+              enableTaskPlanning={enableTaskPlanning}
+              onToggleTaskPlanning={setEnableTaskPlanning}
             />
           </motion.div>
         )}
