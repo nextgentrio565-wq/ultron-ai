@@ -1686,3 +1686,22 @@ export function auditGroundedResponseUrls(
   return { unverifiedUrlsInText, matchedVerifiedUrls };
 }
 
+export function buildFinalFormatCheckDirective(allowTables: boolean): string {
+  return allowTables
+    ? '\nFINAL FORMAT CHECK FOR THIS TURN:\nThis request compares options or explicitly requests tabular output. Include a crisp, concise Markdown comparison table where side-by-side columns genuinely clarify the differences, paired with clear prose.'
+    : '\nFINAL FORMAT CHECK FOR THIS TURN (MANDATORY):\nThis is a non-comparison, single-topic request. Write ONLY in natural conversational prose, clear headings, and concise bullet or numbered lists (plus fenced code if coding). NEVER output any pipe-delimited Markdown grid (no `| col | col |` rows or `|---|` separators anywhere in your answer).';
+}
+
+export function stripWebGroundingSection(systemInstruction: string): string {
+  const marker = 'LIVE WEB GROUNDING & RESEARCH QUALITY PROTOCOL';
+  const idx = systemInstruction.indexOf(marker);
+  if (idx === -1) return systemInstruction;
+  const start = Math.max(0, systemInstruction.lastIndexOf('\n', idx));
+  const doubleNewlineAfter = systemInstruction.indexOf('\n\n', idx);
+  if (doubleNewlineAfter === -1) {
+    return systemInstruction.slice(0, start).trimEnd();
+  }
+  const before = systemInstruction.slice(0, start).trimEnd();
+  const after = systemInstruction.slice(doubleNewlineAfter + 2).trimStart();
+  return after ? `${before}\n\n${after}` : before;
+}

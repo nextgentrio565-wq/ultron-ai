@@ -1,8 +1,12 @@
 import type { ActiveTurnIndicator } from '../components/ThinkingBar';
 import type {
+  AttachmentContextReport,
+  AttachmentContextReportItem,
   CouncilMemberId,
   GroundedCitation,
   MediaType,
+  ResearchGroundingReport,
+  ResearchGroundingStatus,
   ThinkingStep,
 } from '../types/ultron';
 import { inferMemberId } from './voiceEngine';
@@ -20,6 +24,13 @@ export interface DebateStreamReducerState {
   mediaPayload?: string;
   mediaBadge?: string;
   fallbackUsed: boolean;
+  groundingRequested?: boolean;
+  groundingUsed?: boolean;
+  groundingUnavailable?: boolean;
+  judgeGroundingUnavailable?: boolean;
+  groundingNotice?: string;
+  researchReport?: ResearchGroundingReport;
+  attachmentReport?: AttachmentContextReport;
 }
 
 export interface StreamingCouncilVoiceCue {
@@ -148,6 +159,113 @@ export function extractTraceSteps(parsed: Record<string, unknown>): ThinkingStep
     return parsed.steps as ThinkingStep[];
   }
   return [];
+}
+
+function parseResearchStatus(raw: unknown): ResearchGroundingStatus | undefined {
+  if (
+    raw === 'grounded' ||
+    raw === 'grounded_no_sources' ||
+    raw === 'partial' ||
+    raw === 'unavailable' ||
+    raw === 'not_requested'
+  ) {
+    return raw;
+  }
+  return undefined;
+}
+
+function parseStringArray(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((item): item is string => typeof item === 'string')
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function normalizeResearchReport(raw: unknown): ResearchGroundingReport | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const obj = raw as Record<string, unknown>;
+  const status = parseResearchStatus(obj.status);
+  if (!status) return undefined;
+  return {
+    status,
+    searchExecuted: obj.searchExecuted === true,
+    searchQueries: parseStringArray(obj.searchQueries),
+    verifiedSourceCount:
+      typeof obj.verifiedSourceCount === 'number' && Number.isFinite(obj.verifiedSourceCount)
+        ? obj.verifiedSourceCount
+        : 0,
+    duplicateSourcesFiltered:
+      typeof obj.duplicateSourcesFiltered === 'number' &&
+      Number.isFinite(obj.duplicateSourcesFiltered)
+        ? obj.duplicateSourcesFiltered
+        : 0,
+    unsafeSourcesRejected:
+      typeof obj.unsafeSourcesRejected === 'number' && Number.isFinite(obj.unsafeSourcesRejected)
+        ? obj.unsafeSourcesRejected
+        : 0,
+    supportedClaimCount:
+      typeof obj.supportedClaimCount === 'number' && Number.isFinite(obj.supportedClaimCount)
+        ? obj.supportedClaimCount
+        : 0,
+    unverifiedUrlsInText: parseStringArray(obj.unverifiedUrlsInText),
+    retrievedEvidenceDomains: parseStringArray(obj.retrievedEvidenceDomains),
+    attachedUrlSources: parseStringArray(obj.attachedUrlSources),
+  };
+}
+
+function normalizeAttachmentReport(raw: unknown): AttachmentContextReport | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const obj = raw as Record<string, unknown>;
+  const rawItems = Array.isArray(obj.items) ? obj.items : [];
+  const items: AttachmentContextReportItem[] = rawItems
+    .filter((entry): entry is Record<string, unknown> => Boolean(entry && typeof entry === 'object'))
+    .map((entry) => ({
+      name: typeof entry.name === 'string' ? entry.name : 'Attachment',
+      type: entry.type === 'url' ? 'url' : 'file',
+      kind:
+        entry.kind === 'image' ||
+        entry.kind === 'image_placeholder' ||
+        entry.kind === 'pdf' ||
+        entry.kind === 'docx' ||
+        entry.kind === 'text' ||
+        entry.kind === 'code' ||
+        entry.kind === 'url'
+          ? entry.kind
+          : 'text',
+      ...(typeof entry.mimeType === 'string' ? { mimeType: entry.mimeType } : {}),
+      ...(typeof entry.width === 'number' ? { width: entry.width } : {}),
+      ...(typeof entry.height === 'number' ? { height: entry.height } : {}),
+      ...(typeof entry.pageCount === 'number' ? { pageCount: entry.pageCount } : {}),
+      ...(typeof entry.sectionCount === 'number' ? { sectionCount: entry.sectionCount } : {}),
+      originalChars: typeof entry.originalChars === 'number' ? entry.originalChars : 0,
+      includedChars: typeof entry.includedChars === 'number' ? entry.includedChars : 0,
+      omittedChars: typeof entry.omittedChars === 'number' ? entry.omittedChars : 0,
+      truncated: entry.truncated === true,
+      omittedCompletely: entry.omittedCompletely === true,
+      ...(typeof entry.imageBytesDelivered === 'boolean'
+        ? { imageBytesDelivered: entry.imageBytesDelivered }
+        : {}),
+      ...(Array.isArray(entry.warnings)
+        ? { warnings: parseStringArray(entry.warnings) }
+        : {}),
+    }));
+
+  return {
+    totalAttachments:
+      typeof obj.totalAttachments === 'number' ? obj.totalAttachments : items.length,
+    validatedImagesCount:
+      typeof obj.validatedImagesCount === 'number' ? obj.validatedImagesCount : 0,
+    placeholderImagesCount:
+      typeof obj.placeholderImagesCount === 'number' ? obj.placeholderImagesCount : 0,
+    documentsCount: typeof obj.documentsCount === 'number' ? obj.documentsCount : 0,
+    urlsCount: typeof obj.urlsCount === 'number' ? obj.urlsCount : 0,
+    truncatedCount: typeof obj.truncatedCount === 'number' ? obj.truncatedCount : 0,
+    omittedCount: typeof obj.omittedCount === 'number' ? obj.omittedCount : 0,
+    imageUnderstandingUsed: obj.imageUnderstandingUsed === true,
+    warnings: parseStringArray(obj.warnings),
+    items,
+  };
 }
 
 export function createInitialDebateStreamState(params: {
@@ -437,6 +555,65 @@ export function applyDebateSseEvent(
     };
   }
 
+  if (eventName === 'grounding_status') {
+    const parsedReport = normalizeResearchReport(parsed.researchReport);
+    const status = parseResearchStatus(parsed.status) ?? parsedReport?.status;
+    const notice =
+      typeof parsed.notice === 'string' && parsed.notice.trim()
+        ? parsed.notice.trim()
+        : typeof parsed.groundingNotice === 'string' && parsed.groundingNotice.trim()
+          ? parsed.groundingNotice.trim()
+          : prev.groundingNotice;
+    const fallbackReport: ResearchGroundingReport | undefined =
+      parsedReport ??
+      (status
+        ? {
+            status,
+            searchExecuted: parsed.searchExecuted === true,
+            searchQueries: [],
+            verifiedSourceCount:
+              typeof parsed.verifiedSourceCount === 'number' ? parsed.verifiedSourceCount : 0,
+            duplicateSourcesFiltered: 0,
+            unsafeSourcesRejected: 0,
+            supportedClaimCount: 0,
+            unverifiedUrlsInText: [],
+            retrievedEvidenceDomains: [],
+            attachedUrlSources: [],
+          }
+        : prev.researchReport);
+
+    return {
+      nextState: {
+        ...prev,
+        groundingRequested:
+          typeof parsed.requested === 'boolean'
+            ? parsed.requested
+            : typeof parsed.groundingRequested === 'boolean'
+              ? parsed.groundingRequested
+              : prev.groundingRequested,
+        groundingUsed:
+          typeof parsed.used === 'boolean'
+            ? parsed.used
+            : typeof parsed.groundingUsed === 'boolean'
+              ? parsed.groundingUsed
+              : prev.groundingUsed,
+        groundingUnavailable:
+          typeof parsed.unavailable === 'boolean'
+            ? parsed.unavailable
+            : typeof parsed.groundingUnavailable === 'boolean'
+              ? parsed.groundingUnavailable
+              : prev.groundingUnavailable,
+        judgeGroundingUnavailable:
+          typeof parsed.judgeGroundingUnavailable === 'boolean'
+            ? parsed.judgeGroundingUnavailable
+            : prev.judgeGroundingUnavailable,
+        groundingNotice: notice,
+        researchReport: fallbackReport,
+      },
+      effects,
+    };
+  }
+
   if (eventName === 'trace') {
     const steps = extractTraceSteps(parsed);
     const label =
@@ -446,6 +623,14 @@ export function applyDebateSseEvent(
     const memories = Array.isArray(parsed.usedMemories)
       ? parsed.usedMemories.filter((m): m is string => typeof m === 'string')
       : prev.usedMemories;
+    const nextResearchReport =
+      normalizeResearchReport(parsed.researchReport) ?? prev.researchReport;
+    const nextAttachmentReport =
+      normalizeAttachmentReport(parsed.attachmentReport) ?? prev.attachmentReport;
+    const nextGroundingNotice =
+      typeof parsed.groundingNotice === 'string' && parsed.groundingNotice.trim()
+        ? parsed.groundingNotice.trim()
+        : prev.groundingNotice;
 
     return {
       nextState: {
@@ -455,6 +640,25 @@ export function applyDebateSseEvent(
         usedMemories: memories,
         activeReasoningIds: [],
         activeTurns: [],
+        groundingRequested:
+          typeof parsed.groundingRequested === 'boolean'
+            ? parsed.groundingRequested
+            : prev.groundingRequested,
+        groundingUsed:
+          typeof parsed.groundingUsed === 'boolean'
+            ? parsed.groundingUsed
+            : prev.groundingUsed,
+        groundingUnavailable:
+          typeof parsed.groundingUnavailable === 'boolean'
+            ? parsed.groundingUnavailable
+            : prev.groundingUnavailable,
+        judgeGroundingUnavailable:
+          typeof parsed.judgeGroundingUnavailable === 'boolean'
+            ? parsed.judgeGroundingUnavailable
+            : prev.judgeGroundingUnavailable,
+        groundingNotice: nextGroundingNotice,
+        researchReport: nextResearchReport,
+        attachmentReport: nextAttachmentReport,
       },
       effects,
     };
@@ -528,6 +732,15 @@ export function applyDebateSseEvent(
           : 'Interactive Live Canvas';
     }
 
+    const nextResearchReport =
+      normalizeResearchReport(parsed.researchReport) ?? prev.researchReport;
+    const nextAttachmentReport =
+      normalizeAttachmentReport(parsed.attachmentReport) ?? prev.attachmentReport;
+    const nextGroundingNotice =
+      typeof parsed.groundingNotice === 'string' && parsed.groundingNotice.trim()
+        ? parsed.groundingNotice.trim()
+        : prev.groundingNotice;
+
     return {
       nextState: {
         ...prev,
@@ -540,6 +753,25 @@ export function applyDebateSseEvent(
         mediaPayload: nextMediaPayload,
         mediaBadge: nextMediaBadge,
         fallbackUsed: prev.fallbackUsed || parsed.fallbackUsed === true,
+        groundingRequested:
+          typeof parsed.groundingRequested === 'boolean'
+            ? parsed.groundingRequested
+            : prev.groundingRequested,
+        groundingUsed:
+          typeof parsed.groundingUsed === 'boolean'
+            ? parsed.groundingUsed
+            : prev.groundingUsed,
+        groundingUnavailable:
+          typeof parsed.groundingUnavailable === 'boolean'
+            ? parsed.groundingUnavailable
+            : prev.groundingUnavailable,
+        judgeGroundingUnavailable:
+          typeof parsed.judgeGroundingUnavailable === 'boolean'
+            ? parsed.judgeGroundingUnavailable
+            : prev.judgeGroundingUnavailable,
+        groundingNotice: nextGroundingNotice,
+        researchReport: nextResearchReport,
+        attachmentReport: nextAttachmentReport,
       },
       effects,
     };

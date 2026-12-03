@@ -910,34 +910,45 @@ export const Drawers: React.FC<DrawersProps> = ({
                         {attachments.map((att) => (
                           <div
                             key={att.id}
-                            className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg border"
+                            className="px-3 py-2 rounded-lg border space-y-1.5"
                             style={{
                               backgroundColor: 'var(--bg-elevated)',
-                              borderColor: 'var(--border-subtle)',
+                              borderColor:
+                                att.warnings && att.warnings.length > 0
+                                  ? 'rgba(245, 158, 11, 0.35)'
+                                  : 'var(--border-subtle)',
                             }}
                           >
-                            <div className="flex items-center gap-2 min-w-0">
-                              {att.type === 'url' ? (
-                                <Globe className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--accent-primary)' }} />
-                              ) : (
-                                <FileCode2 className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--accent-primary)' }} />
-                              )}
-                              <span
-                                className="text-xs truncate"
-                                style={{ color: 'var(--text-primary)' }}
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="flex items-center gap-2 min-w-0">
+                                {att.type === 'url' ? (
+                                  <Globe className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--accent-primary)' }} />
+                                ) : (
+                                  <FileCode2 className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--accent-primary)' }} />
+                                )}
+                                <span
+                                  className="text-xs truncate"
+                                  style={{ color: 'var(--text-primary)' }}
+                                >
+                                  {att.name}
+                                </span>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => onRemoveAttachment(att.id)}
+                                aria-label={`Remove ${att.name}`}
+                                className="p-1 hover:text-rose-400"
+                                style={{ color: 'var(--text-muted)' }}
                               >
-                                {att.name}
-                              </span>
+                                <X className="w-3.5 h-3.5" />
+                              </button>
                             </div>
-                            <button
-                              type="button"
-                              onClick={() => onRemoveAttachment(att.id)}
-                              aria-label={`Remove ${att.name}`}
-                              className="p-1 hover:text-rose-400"
-                              style={{ color: 'var(--text-muted)' }}
-                            >
-                              <X className="w-3.5 h-3.5" />
-                            </button>
+                            {att.warnings && att.warnings.length > 0 && (
+                              <div className="flex items-start gap-1.5 text-[11px] text-amber-300 leading-snug">
+                                <AlertTriangle className="w-3 h-3 shrink-0 mt-0.5" />
+                                <span>{att.warnings.join(' ')}</span>
+                              </div>
+                            )}
                           </div>
                         ))}
                       </div>

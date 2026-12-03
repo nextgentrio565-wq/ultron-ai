@@ -5,6 +5,7 @@ import {
   useReducedMotion,
 } from 'motion/react';
 import {
+  AlertTriangle,
   ArrowUp,
   AudioWaveform,
   BookOpen,
@@ -43,6 +44,7 @@ import {
   OutputType,
   VideoAspectRatio,
   VideoMotionPreset,
+  WebSearchPreference,
 } from '../types/ultron';
 import {
   classifyVoiceCaptureError,
@@ -99,6 +101,8 @@ interface CommandDockProps {
   onStop: () => void;
   autoVoiceMode: AutoVoiceMode;
   onChangeAutoVoiceMode: (mode: AutoVoiceMode) => void;
+  webSearchMode?: WebSearchPreference;
+  onChangeWebSearchMode?: (mode: WebSearchPreference) => void;
   preferredTone?: string;
   onChangePreferredTone?: (tone: string) => void;
   isSpeaking: boolean;
@@ -553,6 +557,8 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
   onStop,
   autoVoiceMode,
   onChangeAutoVoiceMode,
+  webSearchMode = 'auto',
+  onChangeWebSearchMode,
   preferredTone = 'Natural & Human',
   onChangePreferredTone,
   isSpeaking,
@@ -726,6 +732,7 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
       setAttachNotice('');
       const selectedFiles = Array.from(files);
       const errors: string[] = [];
+      const extractedWarnings: string[] = [];
       let attachedCount = 0;
       const effectiveUser = user ?? auth?.currentUser ?? null;
 
@@ -744,6 +751,9 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
             modeHint,
           });
           onAddAttachment(item);
+          if (item.warnings && item.warnings.length > 0) {
+            extractedWarnings.push(...item.warnings);
+          }
           attachedCount += 1;
         } catch (err) {
           errors.push(
@@ -756,6 +766,8 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
 
       if (errors.length > 0) {
         setAttachNotice(errors[0]);
+      } else if (extractedWarnings.length > 0) {
+        setAttachNotice(extractedWarnings[0]);
       } else {
         setAttachNotice('');
       }
@@ -1286,6 +1298,28 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
     onChangePreferredTone(getTonePreset(nextId).settingsValue);
   };
 
+  const cycleWebSearch = () => {
+    if (!onChangeWebSearchMode) return;
+    const order: WebSearchPreference[] = ['auto', 'on', 'off'];
+    const next = order[(order.indexOf(webSearchMode) + 1) % order.length];
+    onChangeWebSearchMode(next);
+  };
+
+  const webSearchShortLabel: Record<WebSearchPreference, string> = {
+    auto: 'Auto',
+    on: 'On',
+    off: 'Off',
+  };
+
+  const webSearchTooltip: Record<WebSearchPreference, string> = {
+    auto: 'Web search: Auto (runs automatically when freshness or research is needed)',
+    on:
+      mode === 'fast'
+        ? 'Web search: On (Fast Mode prioritizes ultra-low latency and skips web search; switch to Normal or Debate for live search)'
+        : 'Web search: On (explicitly enable live web search for this turn)',
+    off: 'Web search: Off (disable automatic live web search for this turn)',
+  };
+
   const isPaidMediaPaused =
     outputType === 'video' || (outputType === 'image' && imageStyle !== 'diagram' && !preferSvgDiagram);
   const canSend = Boolean(input.trim() || attachments.length > 0) && !isPaidMediaPaused;
@@ -1707,10 +1741,18 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
                         }
                         className="inline-flex items-center gap-1.5 pl-2 pr-1.5 py-1 rounded-xl border text-xs ultron-glass"
                         style={{
-                          borderColor: 'var(--border-subtle)',
+                          borderColor:
+                            att.warnings && att.warnings.length > 0
+                              ? 'rgba(245, 158, 11, 0.42)'
+                              : 'var(--border-subtle)',
                           color: 'var(--text-secondary)',
                           willChange: 'transform, opacity',
                         }}
+                        title={
+                          att.warnings && att.warnings.length > 0
+                            ? `${att.name} · ${att.warnings.join(' ')}`
+                            : att.name
+                        }
                       >
                         {att.previewUrl ? (
                           <img
@@ -1731,6 +1773,12 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
                           />
                         )}
                         <span className="truncate max-w-[160px]">{att.name}</span>
+                        {att.warnings && att.warnings.length > 0 && (
+                          <AlertTriangle
+                            className="w-3.5 h-3.5 shrink-0 text-amber-400"
+                            aria-label={att.warnings.join(' ')}
+                          />
+                        )}
                         <button
                           type="button"
                           onClick={() => onRemoveAttachment(att.id)}
@@ -1980,6 +2028,41 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
                             </button>
                           )}
 
+                          {onChangeWebSearchMode && outputType === 'chat' && (
+                            <button
+                              type="button"
+                              role="menuitem"
+                              onClick={cycleWebSearch}
+                              title={webSearchTooltip[webSearchMode]}
+                              className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl text-xs transition-colors hover:bg-white/10 cursor-pointer text-left"
+                              style={{ color: 'var(--text-secondary)' }}
+                            >
+                              <span className="inline-flex items-center gap-2.5">
+                                <Globe
+                                  className="w-3.5 h-3.5 shrink-0"
+                                  style={{
+                                    color:
+                                      webSearchMode === 'on'
+                                        ? modeTintColor
+                                        : 'var(--text-muted)',
+                                  }}
+                                />
+                                <span>Web search</span>
+                              </span>
+                              <span
+                                className="text-[11px]"
+                                style={{
+                                  color:
+                                    webSearchMode === 'on'
+                                      ? modeTintColor
+                                      : 'var(--text-muted)',
+                                }}
+                              >
+                                {webSearchShortLabel[webSearchMode]}
+                              </span>
+                            </button>
+                          )}
+
                           {onChangePreferredTone && (
                             <button
                               type="button"
@@ -2078,6 +2161,48 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
                     )}
                   </AnimatePresence>
                 </div>
+
+                {/* Explicit Web Search Preference Toggle (Auto / On / Off) */}
+                {onChangeWebSearchMode && outputType === 'chat' && (
+                  <motion.button
+                    type="button"
+                    data-testid="web-search-toggle"
+                    whileHover={prefersReducedMotion ? undefined : TACTILE_HOVER}
+                    whileTap={prefersReducedMotion ? undefined : TACTILE_TAP}
+                    transition={TACTILE_TRANSITION}
+                    onClick={cycleWebSearch}
+                    title={webSearchTooltip[webSearchMode]}
+                    aria-label={`Web search: ${webSearchShortLabel[webSearchMode]}`}
+                    className="hidden sm:inline-flex items-center gap-1.5 h-9 px-2.5 rounded-xl border text-xs font-medium transition-colors hover:bg-white/10 cursor-pointer"
+                    style={{
+                      backgroundColor:
+                        webSearchMode === 'on' ? 'var(--accent-soft)' : 'var(--bg-input)',
+                      borderColor:
+                        webSearchMode === 'on'
+                          ? 'var(--accent-border)'
+                          : 'var(--border-subtle)',
+                      color:
+                        webSearchMode === 'on'
+                          ? modeTintColor
+                          : webSearchMode === 'off'
+                            ? 'var(--text-muted)'
+                            : 'var(--text-secondary)',
+                    }}
+                  >
+                    <Globe
+                      className="w-3.5 h-3.5 shrink-0"
+                      style={{
+                        color:
+                          webSearchMode === 'on'
+                            ? modeTintColor
+                            : webSearchMode === 'off'
+                              ? 'var(--text-muted)'
+                              : modeTintColor,
+                      }}
+                    />
+                    <span>Web: {webSearchShortLabel[webSearchMode]}</span>
+                  </motion.button>
+                )}
 
                 {/* Quick Tone Preset Pill on Desktop */}
                 {onChangePreferredTone && (

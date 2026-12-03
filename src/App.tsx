@@ -96,6 +96,7 @@ import {
   upsertEvolutionInMemories,
 } from './lib/evolutionLoop';
 import {
+  AttachmentContextReport,
   AttachmentItem,
   AutoVoiceMode,
   BUILTIN_ROLES,
@@ -120,6 +121,7 @@ import {
   OutputType,
   PublicShareSnapshot,
   redactPiiText,
+  ResearchGroundingReport,
   RoleItem,
   ShareExpiryOption,
   SkillItem,
@@ -134,6 +136,7 @@ import {
   VIDEO_MOTION_PRESETS,
   VideoAspectRatio,
   VideoMotionPreset,
+  WebSearchPreference,
 } from './types/ultron';
 import {
   downloadMessageAsPdf,
@@ -201,6 +204,13 @@ interface StreamingAssistantState {
   activeReasoningIds: CouncilMemberId[];
   activeTurns: ActiveTurnIndicator[];
   citations?: GroundedCitation[];
+  groundingRequested?: boolean;
+  groundingUsed?: boolean;
+  groundingUnavailable?: boolean;
+  judgeGroundingUnavailable?: boolean;
+  groundingNotice?: string;
+  researchReport?: ResearchGroundingReport;
+  attachmentReport?: AttachmentContextReport;
   content: string;
   mode: ChatMode;
   outputType: OutputType;
@@ -211,6 +221,18 @@ interface StreamingAssistantState {
   hasSkippedReveal?: boolean;
   allowTables?: boolean;
 }
+
+type MessageVerificationMeta = Pick<
+  ChatMessage,
+  | 'citations'
+  | 'groundingRequested'
+  | 'groundingUsed'
+  | 'groundingUnavailable'
+  | 'judgeGroundingUnavailable'
+  | 'groundingNotice'
+  | 'researchReport'
+  | 'attachmentReport'
+>;
 
 const ACTION_BAR_CONTAINER_VARIANTS = {
   hidden: { opacity: 0 },
@@ -239,6 +261,7 @@ interface RetryCardState {
   roleId: string;
   message: string;
   attachments?: AttachmentItem[];
+  useWebSearch?: boolean;
   tierRestricted?: boolean;
   enhancedPrompt?: string;
   storyboardPrompt?: string;
@@ -328,10 +351,14 @@ export default function App() {
   const [autoEnhancePrompt, setAutoEnhancePrompt] = useState<boolean>(true);
   const [activeRoleId, setActiveRoleId] = useState<string>(BUILTIN_ROLES[0].id);
   const [attachments, setAttachments] = useState<AttachmentItem[]>([]);
+  const [webSearchMode, setWebSearchMode] = useState<WebSearchPreference>('auto');
 
-  // Selection toolbar & memory trace state
+  // Selection toolbar, memory trace & session grounding/attachment verification metadata
   const [activeSelection, setActiveSelection] = useState<ActiveTextSelection | null>(null);
   const [usedMemoriesByMsgId, setUsedMemoriesByMsgId] = useState<Record<string, string[]>>({});
+  const [msgVerificationMetaById, setMsgVerificationMetaById] = useState<
+    Record<string, MessageVerificationMeta>
+  >({});
   const [expandedMemoryMsgId, setExpandedMemoryMsgId] = useState<string | null>(null);
 
   // Streaming, Retry & Feedback state
@@ -1892,6 +1919,7 @@ export default function App() {
         autoFixedOriginal?: string;
         overrideMemories?: string[];
         retryAttachments?: AttachmentItem[];
+        useWebSearch?: boolean;
       },
     ) => {
       const trimmed = promptText.trim();
@@ -1907,6 +1935,14 @@ export default function App() {
       const useAutoEnhance = override?.autoEnhance ?? autoEnhancePrompt;
       const usePreferSvg =
         override?.preferSvgDiagram ?? (useImageStyle === 'diagram' || preferSvgDiagram);
+      const effectiveUseWebSearch: boolean | undefined =
+        override && 'useWebSearch' in override
+          ? override.useWebSearch
+          : webSearchMode === 'on'
+            ? true
+            : webSearchMode === 'off'
+              ? false
+              : undefined;
       const selectedRole = allRoles.find((r) => r.id === useRoleId) || activeRole;
 
       // Pause paid-key raster image & AI video generation cleanly (free SVG Diagrams remain active)
@@ -2479,6 +2515,9 @@ export default function App() {
             roleRules: selectedRole.systemRules,
             skills: enabledSkills.map((s) => ({ name: s.name, content: s.content })),
             attachments: serializeAttachmentsForChatRequest(currentAttachments),
+            ...(typeof effectiveUseWebSearch === 'boolean'
+              ? { useWebSearch: effectiveUseWebSearch }
+              : {}),
             personalIntelligence: {
               interests: settings.interests,
               learningStyle: settings.learningStyle,
@@ -2617,6 +2656,7 @@ export default function App() {
               eventName === 'model_reset' ||
               eventName === 'model_done' ||
               eventName === 'citations' ||
+              eventName === 'grounding_status' ||
               eventName === 'status' ||
               eventName === 'trace' ||
               eventName === 'done' ||
@@ -2636,6 +2676,13 @@ export default function App() {
                       activeReasoningIds: snapshot.activeReasoningIds,
                       activeTurns: snapshot.activeTurns,
                       citations: snapshot.citations,
+                      groundingRequested: snapshot.groundingRequested,
+                      groundingUsed: snapshot.groundingUsed,
+                      groundingUnavailable: snapshot.groundingUnavailable,
+                      judgeGroundingUnavailable: snapshot.judgeGroundingUnavailable,
+                      groundingNotice: snapshot.groundingNotice,
+                      researchReport: snapshot.researchReport,
+                      attachmentReport: snapshot.attachmentReport,
                     }
                   : prev,
               );
@@ -2652,6 +2699,13 @@ export default function App() {
         const finalMediaPayload = streamState.mediaPayload;
         const finalMediaBadge = streamState.mediaBadge;
         const finalFallbackUsed = streamState.fallbackUsed;
+        const finalGroundingRequested = streamState.groundingRequested;
+        const finalGroundingUsed = streamState.groundingUsed;
+        const finalGroundingUnavailable = streamState.groundingUnavailable;
+        const finalJudgeGroundingUnavailable = streamState.judgeGroundingUnavailable;
+        const finalGroundingNotice = streamState.groundingNotice;
+        const finalResearchReport = streamState.researchReport;
+        const finalAttachmentReport = streamState.attachmentReport;
 
         if (!isStaleGeneration() && finalText.trim()) {
           if (shouldStreamAutoVoice) {
@@ -2671,6 +2725,29 @@ export default function App() {
               [assistantId]: finalUsedMemories,
             }));
           }
+          if (
+            finalCitations.length > 0 ||
+            finalGroundingRequested !== undefined ||
+            finalGroundingUnavailable !== undefined ||
+            finalJudgeGroundingUnavailable !== undefined ||
+            Boolean(finalGroundingNotice) ||
+            Boolean(finalResearchReport) ||
+            Boolean(finalAttachmentReport)
+          ) {
+            setMsgVerificationMetaById((prev) => ({
+              ...prev,
+              [assistantId]: {
+                citations: finalCitations.length > 0 ? finalCitations : undefined,
+                groundingRequested: finalGroundingRequested,
+                groundingUsed: finalGroundingUsed,
+                groundingUnavailable: finalGroundingUnavailable,
+                judgeGroundingUnavailable: finalJudgeGroundingUnavailable,
+                groundingNotice: finalGroundingNotice,
+                researchReport: finalResearchReport,
+                attachmentReport: finalAttachmentReport,
+              },
+            }));
+          }
           await commitAssistantMessage(
             {
               id: assistantId,
@@ -2685,6 +2762,13 @@ export default function App() {
               citations: finalCitations.length > 0 ? finalCitations : undefined,
               usedMemories: finalUsedMemories.length > 0 ? finalUsedMemories : undefined,
               fallbackUsed: finalFallbackUsed,
+              groundingRequested: finalGroundingRequested,
+              groundingUsed: finalGroundingUsed,
+              groundingUnavailable: finalGroundingUnavailable,
+              judgeGroundingUnavailable: finalJudgeGroundingUnavailable,
+              groundingNotice: finalGroundingNotice,
+              researchReport: finalResearchReport,
+              attachmentReport: finalAttachmentReport,
               mediaType: finalMediaType,
               mediaPayload: finalMediaPayload,
               mediaBadge: finalMediaBadge,
@@ -2760,6 +2844,7 @@ export default function App() {
             outputType: useOutput,
             roleId: selectedRole.id,
             attachments: currentAttachments.length > 0 ? currentAttachments : undefined,
+            useWebSearch: effectiveUseWebSearch,
             message: sanitizeUiError(
               err,
               'All AI providers are momentarily busy. Click retry to run again cleanly.',
@@ -2803,6 +2888,7 @@ export default function App() {
       handleUpdateSettings,
       activeThreadId,
       attachments,
+      webSearchMode,
       messagesByThread,
       enabledSkills,
       speakMessage,
@@ -3392,6 +3478,21 @@ export default function App() {
       const activeSpeakerForMsg = isMsgSpeaking ? speakingMemberId : null;
       const isDebateReply = msg.sender === 'assistant' && msg.mode === 'debate';
       const appliedMemories = msg.usedMemories || usedMemoriesByMsgId[msg.id] || [];
+      const verificationMeta = msgVerificationMetaById[msg.id];
+      const effectiveMsg: ChatMessage = verificationMeta
+        ? {
+            ...msg,
+            citations: msg.citations ?? verificationMeta.citations,
+            groundingRequested: msg.groundingRequested ?? verificationMeta.groundingRequested,
+            groundingUsed: msg.groundingUsed ?? verificationMeta.groundingUsed,
+            groundingUnavailable: msg.groundingUnavailable ?? verificationMeta.groundingUnavailable,
+            judgeGroundingUnavailable:
+              msg.judgeGroundingUnavailable ?? verificationMeta.judgeGroundingUnavailable,
+            groundingNotice: msg.groundingNotice ?? verificationMeta.groundingNotice,
+            researchReport: msg.researchReport ?? verificationMeta.researchReport,
+            attachmentReport: msg.attachmentReport ?? verificationMeta.attachmentReport,
+          }
+        : msg;
       const prevUserPrompt =
         origIndex > 0 && activeMessages[origIndex - 1]?.sender === 'user'
           ? activeMessages[origIndex - 1].content
@@ -3630,7 +3731,7 @@ export default function App() {
               {isDebateReply ? (
                 <div className="mt-4">
                   <DebateVerdictCard
-                    message={msg}
+                    message={effectiveMsg}
                     isStreaming={false}
                     isCopied={copiedMsgId === msg.id}
                     isSpeakingThis={isMsgSpeaking}
@@ -3695,7 +3796,16 @@ export default function App() {
                       clarificationDisabled={isBusyGenerating}
                     />
                   )}
-                  <GroundedCitationsBar citations={msg.citations} />
+                  <GroundedCitationsBar
+                    citations={effectiveMsg.citations}
+                    groundingRequested={effectiveMsg.groundingRequested}
+                    groundingUsed={effectiveMsg.groundingUsed}
+                    groundingUnavailable={effectiveMsg.groundingUnavailable}
+                    judgeGroundingUnavailable={effectiveMsg.judgeGroundingUnavailable}
+                    groundingNotice={effectiveMsg.groundingNotice}
+                    researchReport={effectiveMsg.researchReport}
+                    attachmentReport={effectiveMsg.attachmentReport}
+                  />
 
                   {/* Clean Minimal Action Strip: staggered post-stream reveal, unobtrusive hover/focus on desktop */}
                   {msg.content && (
@@ -4679,6 +4789,8 @@ export default function App() {
                   onStop={handleStop}
                   autoVoiceMode={settings.autoVoiceMode}
                   onChangeAutoVoiceMode={handleChangeDockAutoVoiceMode}
+                  webSearchMode={webSearchMode}
+                  onChangeWebSearchMode={setWebSearchMode}
                   preferredTone={settings.preferredTone}
                   onChangePreferredTone={handleChangeDockPreferredTone}
                   isSpeaking={Boolean(speakingMessageId)}
@@ -4974,7 +5086,17 @@ export default function App() {
                                 showMentorCards={mentorCardsEnabled}
                                 allowTables={streamingMsg.allowTables ?? true}
                               />
-                              <GroundedCitationsBar citations={streamingMsg.citations} compact />
+                              <GroundedCitationsBar
+                                citations={streamingMsg.citations}
+                                groundingRequested={streamingMsg.groundingRequested}
+                                groundingUsed={streamingMsg.groundingUsed}
+                                groundingUnavailable={streamingMsg.groundingUnavailable}
+                                judgeGroundingUnavailable={streamingMsg.judgeGroundingUnavailable}
+                                groundingNotice={streamingMsg.groundingNotice}
+                                researchReport={streamingMsg.researchReport}
+                                attachmentReport={streamingMsg.attachmentReport}
+                                compact
+                              />
                             </>
                           )}
                         </div>
@@ -5097,7 +5219,17 @@ export default function App() {
                               showMentorCards={mentorCardsEnabled}
                               allowTables={streamingMsg.allowTables ?? true}
                             />
-                            <GroundedCitationsBar citations={streamingMsg.citations} compact />
+                            <GroundedCitationsBar
+                              citations={streamingMsg.citations}
+                              groundingRequested={streamingMsg.groundingRequested}
+                              groundingUsed={streamingMsg.groundingUsed}
+                              groundingUnavailable={streamingMsg.groundingUnavailable}
+                              judgeGroundingUnavailable={streamingMsg.judgeGroundingUnavailable}
+                              groundingNotice={streamingMsg.groundingNotice}
+                              researchReport={streamingMsg.researchReport}
+                              attachmentReport={streamingMsg.attachmentReport}
+                              compact
+                            />
                           </>
                         )}
                       </div>
@@ -5243,6 +5375,9 @@ export default function App() {
                               roleId: payload.roleId,
                               isRetry: true,
                               retryAttachments: payload.attachments,
+                              ...(typeof payload.useWebSearch === 'boolean'
+                                ? { useWebSearch: payload.useWebSearch }
+                                : {}),
                             });
                           }}
                           className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold border transition-opacity hover:opacity-90 whitespace-nowrap shrink-0 ultron-press cursor-pointer"
@@ -5400,6 +5535,8 @@ export default function App() {
               onStop={handleStop}
               autoVoiceMode={settings.autoVoiceMode}
               onChangeAutoVoiceMode={handleChangeDockAutoVoiceMode}
+              webSearchMode={webSearchMode}
+              onChangeWebSearchMode={setWebSearchMode}
               preferredTone={settings.preferredTone}
               onChangePreferredTone={handleChangeDockPreferredTone}
               isSpeaking={Boolean(speakingMessageId)}

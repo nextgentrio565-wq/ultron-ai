@@ -491,7 +491,16 @@ export const DebateVerdictCard: React.FC<DebateVerdictCardProps> = React.memo(
                     reducedMotion={effectiveReducedMotion}
                     showMentorCards={showMentorCards}
                   />
-                  <GroundedCitationsBar citations={message.citations} />
+                  <GroundedCitationsBar
+                    citations={message.citations}
+                    groundingRequested={message.groundingRequested}
+                    groundingUsed={message.groundingUsed}
+                    groundingUnavailable={message.groundingUnavailable}
+                    judgeGroundingUnavailable={message.judgeGroundingUnavailable}
+                    groundingNotice={message.groundingNotice}
+                    researchReport={message.researchReport}
+                    attachmentReport={message.attachmentReport}
+                  />
                 </>
               ) : isStreaming ? (
                 <div className="space-y-2.5 py-1" aria-label="Synthesizing verdict">

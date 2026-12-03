@@ -13,10 +13,66 @@ export type ThemeId =
 
 export type AutoVoiceMode = 'off' | 'judge-only' | 'debate-and-judge';
 
+export type WebSearchPreference = 'auto' | 'on' | 'off';
+
+export type ResearchGroundingStatus =
+  | 'grounded'
+  | 'grounded_no_sources'
+  | 'partial'
+  | 'unavailable'
+  | 'not_requested';
+
+export interface ResearchGroundingReport {
+  status: ResearchGroundingStatus;
+  searchExecuted: boolean;
+  searchQueries: string[];
+  verifiedSourceCount: number;
+  duplicateSourcesFiltered: number;
+  unsafeSourcesRejected: number;
+  supportedClaimCount: number;
+  unverifiedUrlsInText: string[];
+  retrievedEvidenceDomains: string[];
+  attachedUrlSources: string[];
+}
+
+export interface AttachmentContextReportItem {
+  name: string;
+  type: 'file' | 'url';
+  kind: 'image' | 'image_placeholder' | 'pdf' | 'docx' | 'text' | 'code' | 'url';
+  mimeType?: string;
+  width?: number;
+  height?: number;
+  pageCount?: number;
+  sectionCount?: number;
+  originalChars: number;
+  includedChars: number;
+  omittedChars: number;
+  truncated: boolean;
+  omittedCompletely: boolean;
+  imageBytesDelivered?: boolean;
+  warnings?: string[];
+}
+
+export interface AttachmentContextReport {
+  totalAttachments: number;
+  validatedImagesCount: number;
+  placeholderImagesCount: number;
+  documentsCount: number;
+  urlsCount: number;
+  truncatedCount: number;
+  omittedCount: number;
+  imageUnderstandingUsed: boolean;
+  warnings: string[];
+  items: AttachmentContextReportItem[];
+}
+
 export interface GroundedCitation {
   title: string;
   uri: string;
   domain?: string;
+  canonicalUri?: string;
+  supportedClaimCount?: number;
+  sourceType?: 'web_search' | 'fetched_url';
 }
 
 export interface ThinkingStep {
@@ -42,6 +98,13 @@ export interface ChatMessage {
   thinkingLabel?: string;
   thinkingSteps?: ThinkingStep[];
   citations?: GroundedCitation[];
+  groundingRequested?: boolean;
+  groundingUsed?: boolean;
+  groundingUnavailable?: boolean;
+  judgeGroundingUnavailable?: boolean;
+  groundingNotice?: string;
+  researchReport?: ResearchGroundingReport;
+  attachmentReport?: AttachmentContextReport;
   mediaType?: MediaType;
   mediaBadge?: string;
   mediaPayload?: string;

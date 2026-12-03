@@ -2,6 +2,7 @@ import {
   type AttachmentContextReport,
   type AttachmentPayload,
   auditGroundedResponseUrls,
+  buildFinalFormatCheckDirective,
   type ContextBudgetReport,
   detectInteractiveCanvasRequest,
   extractInteractiveCanvasPayload,
@@ -11,6 +12,7 @@ import {
   mergeUniqueCitations,
   needsWebGrounding,
   type ResearchGroundingReport,
+  stripWebGroundingSection,
   validateAndCanonicalizeCitationUrl,
 } from '../contextBudget.ts';
 import {
@@ -88,6 +90,7 @@ export interface IntelligenceOrchestratorOptions {
       allowTables?: boolean;
       isDebateMode?: boolean;
       enableWebGrounding?: boolean;
+      includeFormatCheck?: boolean;
     },
   ) => AdaptiveContextResult;
   sanitizeFriendlyError: (err: unknown) => string;
@@ -188,11 +191,10 @@ export function truncateDebateExcerpt(
 export function buildDebateSpecialistSystemInstruction(
   baseSystemInstruction: string,
 ): string {
-  // Strip Final Verdict formatting checklist from specialist turns to save tokens on every R1/R2 call
-  const stripped = baseSystemInstruction
-    .replace(/\nFINAL FORMAT CHECK FOR THIS TURN[\s\S]*$/i, '')
-    .trim();
-  return `${stripped}\n\nCOUNCIL TURN BREVITY:\nBe dense, concrete, and non-redundant. Skip preambles and stick strictly to your assigned specialist lens.`;
+  // Defensive boundary check only if a custom injected test helper bypassed includeFormatCheck: false
+  const markerIdx = baseSystemInstruction.indexOf('\nFINAL FORMAT CHECK FOR THIS TURN');
+  const base = (markerIdx === -1 ? baseSystemInstruction : baseSystemInstruction.slice(0, markerIdx)).trim();
+  return `${base}\n\nCOUNCIL TURN BREVITY:\nBe dense, concrete, and non-redundant. Skip preambles and stick strictly to your assigned specialist lens.`;
 }
 
 /**
@@ -561,13 +563,8 @@ export class IntelligenceOrchestrator {
               requestInteractiveCanvas,
             },
           );
-          const ungroundedAdaptive = this.buildAdaptiveContext(normalizedPayload, {
-            requestInteractiveCanvas,
-            allowTables,
-            isDebateMode: false,
-            enableWebGrounding: false,
-          });
-          const ungroundedFallbackInstruction = `${ungroundedAdaptive.systemInstruction}\n\nLIVE WEB GROUNDING UNAVAILABLE:\nLive web search is not available for this turn. Answer directly in plain prose without outputting search queries or tool-call JSON, and explicitly note uncertainty for time-sensitive facts.`;
+          const ungroundedBaseInstruction = stripWebGroundingSection(adaptive.systemInstruction);
+          const ungroundedFallbackInstruction = `${ungroundedBaseInstruction.trimEnd()}\n\nLIVE WEB GROUNDING UNAVAILABLE:\nLive web search is not available for this turn. Answer directly in plain prose without outputting search queries or tool-call JSON, and explicitly note uncertainty for time-sensitive facts.`;
           citations = [];
           safeSend('reset', {});
           safeSend('status', {
@@ -872,27 +869,27 @@ export class IntelligenceOrchestrator {
       normalizedPayload.useWebSearch === true ||
       (normalizedPayload.useWebSearch !== false && needsWebGrounding(normalizedPayload.prompt));
 
-    const ungroundedAdaptive = this.buildAdaptiveContext(normalizedPayload, {
+    const adaptive = this.buildAdaptiveContext(normalizedPayload, {
       requestInteractiveCanvas: false,
       allowTables,
       isDebateMode: true,
-      enableWebGrounding: false,
+      enableWebGrounding: wantsWebGrounding,
+      includeFormatCheck: false,
     });
-    const adaptive = wantsWebGrounding
-      ? this.buildAdaptiveContext(normalizedPayload, {
-          requestInteractiveCanvas: false,
-          allowTables,
-          isDebateMode: true,
-          enableWebGrounding: true,
-        })
-      : ungroundedAdaptive;
 
+    const baseWithoutWebGrounding = wantsWebGrounding
+      ? stripWebGroundingSection(adaptive.systemInstruction)
+      : adaptive.systemInstruction;
     const specialistSystemInstruction = buildDebateSpecialistSystemInstruction(
-      ungroundedAdaptive.systemInstruction,
+      baseWithoutWebGrounding,
     );
     const groundedSpecialistSystemInstruction = wantsWebGrounding
       ? buildDebateSpecialistSystemInstruction(adaptive.systemInstruction)
       : specialistSystemInstruction;
+    const judgeAllowsTables = adaptive.allowTables ?? allowTables;
+    const judgeSystemInstruction = adaptive.systemInstruction.includes('FINAL FORMAT CHECK FOR THIS TURN')
+      ? adaptive.systemInstruction
+      : `${adaptive.systemInstruction.trimEnd()}\n${buildFinalFormatCheckDirective(judgeAllowsTables)}`;
     const r1History = adaptive.budgetedHistory.slice(-4);
     const judgeHistory = adaptive.budgetedHistory.slice(-6);
     const seatTimeoutMs = Math.max(50, this.debateSeatTimeoutMs);
@@ -1247,6 +1244,7 @@ export class IntelligenceOrchestrator {
               history: [],
               maxTokens: DEBATE_R2_SEAT_MAX_TOKENS,
               enableWebGrounding: wantsWebGrounding,
+              includeImageAttachments: hasValidatedImages,
             }),
           );
         }
@@ -1328,7 +1326,7 @@ export class IntelligenceOrchestrator {
         judgeExec = await this.router.executeTask(
           'debate_judge',
           {
-            systemInstruction: adaptive.systemInstruction,
+            systemInstruction: judgeSystemInstruction,
             history: judgeHistory,
             prompt: judgePrompt,
             attachments: normalizedPayload.attachments,

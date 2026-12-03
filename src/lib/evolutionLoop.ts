@@ -903,7 +903,9 @@ export function shouldTriggerMemoryReflection(
   mode: 'normal' | 'fast' | 'debate',
   visibleMemoryCount: number,
 ): boolean {
-  if (mode === 'debate') return true;
+  if (mode === 'debate') {
+    return visibleMemoryCount > MEMORY_CONSOLIDATION_THRESHOLD;
+  }
   if (visibleMemoryCount > MEMORY_CONSOLIDATION_THRESHOLD) return true;
   return profile.turns > 0 && profile.turns % EVOLUTION_REFLECTION_INTERVAL === 0;
 }
