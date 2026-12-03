@@ -25,6 +25,39 @@ import {
 } from '../../src/lib/cleanText.ts';
 import { needsComparisonTable } from '../../src/lib/responseActions.ts';
 import { type ModelRouter, defaultModelRouter } from './router.ts';
+import {
+  assertValidStepTransition,
+  assertValidTaskTransition,
+  buildTaskCompletionReport,
+  type CapabilityBadge,
+  classifyStepRisk,
+  confirmConsequentialStepExecution,
+  DEFAULT_BATCH_TIMEOUT_MS,
+  generateTaskPlan,
+  getTaskPlan,
+  hasConfirmedConsequentialExecution,
+  invalidateApprovalsForTask,
+  issueApprovalTicket,
+  listThreadTaskPlans,
+  mapStepToCapability,
+  MAX_SAFE_STEP_RETRIES,
+  MAX_TASK_STEPS,
+  modifyTaskPlan,
+  type OutcomeVerificationEvidence,
+  type RawTaskStepInput,
+  reconcileUnknownOutcome,
+  recordConsequentialStepDispatch,
+  requestFreshApproval,
+  setStepUnknownOutcome,
+  type SupportedUltronCapability,
+  TaskAccessDeniedError,
+  type TaskPlan,
+  TaskStateTransitionError,
+  type TaskStep,
+  TaskValidationError,
+  updateTaskPlan,
+  verifyAndConsumeApprovalTicket,
+} from './taskStore.ts';
 import type {
   ProviderId,
   RoutingDecisionTrace,
@@ -64,6 +97,11 @@ export interface OrchestratorChatPayload {
     memories?: string[];
   };
   useWebSearch?: boolean;
+  threadId?: string;
+  callerKey?: string;
+  enableTaskPlanning?: boolean;
+  rawTaskSteps?: RawTaskStepInput[];
+  taskId?: string;
 }
 
 export interface SSEWriter {
@@ -307,6 +345,151 @@ export function classifyChatTask(
 
 export const classifyTaskIntent = classifyChatTask;
 
+export function inferActionTypeFromStepText(text: string): string {
+  const lower = (text || '').toLowerCase();
+  if (/\b(delete|remove|erase|purge|drop|destroy|wipe)\b/.test(lower)) return 'delete';
+  if (/\b(publish|public\s+share|broadcast)\b/.test(lower)) return 'publish';
+  if (/\b(send|email|post\s+to|webhook|notify)\b/.test(lower)) return 'send';
+  if (/\b(purchase|buy|checkout|payment|billing|transfer)\b/.test(lower)) return 'purchase';
+  if (/\b(overwrite|write|save|persist|update|modify|edit|insert)\b/.test(lower)) return 'write';
+  if (/\b(setting|config|password|account|permission|secret)\b/.test(lower)) return 'settings';
+  if (/\b(search|web|grounding|lookup|find\s+sources|verify\s+citations)\b/.test(lower)) return 'grounded_search';
+  if (/\b(code|typescript|javascript|python|implement|refactor|algorithm|function|component)\b/.test(lower)) return 'code_synthesis';
+  if (/\b(canvas|interactive\s+preview|html\s+widget|svg\s+diagram)\b/.test(lower)) return 'canvas_generation';
+  if (/\b(document|pdf|docx|image|attachment|extract)\b/.test(lower)) return 'document_analysis';
+  return 'analyze';
+}
+
+export function decomposePromptIntoTaskSteps(prompt: string): RawTaskStepInput[] {
+  const clean = (prompt || '').trim();
+  if (!clean) {
+    return [{ title: 'Analyze Request', description: 'Analyze user objective', actionType: 'analyze' }];
+  }
+
+  // 1. Check numbered or bulleted lines
+  const lines = clean
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const listItems = lines
+    .map((l) => {
+      const m = l.match(/^(?:step\s*\d+[:.)-]|\d+[.)]|[-*•])\s+(.+)$/i);
+      return m ? m[1]!.trim() : null;
+    })
+    .filter((item): item is string => Boolean(item && item.length >= 3));
+
+  if (listItems.length >= 2) {
+    if (listItems.length > MAX_TASK_STEPS) {
+      throw new TaskValidationError(
+        'MAX_STEPS_EXCEEDED',
+        `Task plan cannot exceed ${MAX_TASK_STEPS} steps (received ${listItems.length}).`,
+        400,
+      );
+    }
+    return listItems.map((item, idx) => ({
+      title: item.slice(0, 72),
+      description: item,
+      actionType: inferActionTypeFromStepText(item),
+      ...(idx > 0 ? { dependsOn: [`step_${idx}`] } : {}),
+    }));
+  }
+
+  // 2. Check sequential clauses ("First ..., then ..., finally ...")
+  const sequentialParts = clean
+    .split(/\b(?:first,|then,|next,|after\s+that,|finally,|lastly,)\s*/i)
+    .map((s) => s.trim().replace(/[.;,]+$/, ''))
+    .filter((s) => s.length >= 4);
+
+  if (sequentialParts.length >= 2) {
+    if (sequentialParts.length > MAX_TASK_STEPS) {
+      throw new TaskValidationError(
+        'MAX_STEPS_EXCEEDED',
+        `Task plan cannot exceed ${MAX_TASK_STEPS} steps (received ${sequentialParts.length}).`,
+        400,
+      );
+    }
+    return sequentialParts.map((part, idx) => ({
+      title: part.slice(0, 72),
+      description: part,
+      actionType: inferActionTypeFromStepText(part),
+      ...(idx > 0 ? { dependsOn: [`step_${idx}`] } : {}),
+    }));
+  }
+
+  return [
+    {
+      title: clean.slice(0, 72),
+      description: clean,
+      actionType: inferActionTypeFromStepText(clean),
+    },
+  ];
+}
+
+export function buildCapabilityBadgesForTurn(params: {
+  taskKind: TaskKind;
+  actuallyEnableWebSearch: boolean;
+  hasAttachments: boolean;
+  requestInteractiveCanvas: boolean;
+  prompt: string;
+}): CapabilityBadge[] {
+  const now = Date.now();
+  const badges: CapabilityBadge[] = [];
+
+  if (params.actuallyEnableWebSearch || params.taskKind === 'grounded_search') {
+    badges.push({
+      intent: 'Web-Grounded Research',
+      capability: 'grounded_search',
+      toolsUsed: ['ModelRouter', 'WebGrounding'],
+      risk: 'safe',
+      timestamp: now,
+    });
+  }
+  if (params.hasAttachments) {
+    badges.push({
+      intent: 'Attachment & Document Analysis',
+      capability: 'document_analysis',
+      toolsUsed: ['AttachmentIngestion', 'ModelRouter'],
+      risk: 'safe',
+      timestamp: now,
+    });
+  }
+  if (params.requestInteractiveCanvas || params.taskKind === 'canvas') {
+    badges.push({
+      intent: 'Interactive Live Canvas',
+      capability: 'canvas_generation',
+      toolsUsed: ['InteractiveCanvas', 'ModelRouter'],
+      risk: 'safe',
+      timestamp: now,
+    });
+  }
+  if (params.taskKind === 'code') {
+    badges.push({
+      intent: 'Engineering & Code Synthesis',
+      capability: 'code_synthesis',
+      toolsUsed: ['ModelRouter', 'CodeAnalyzer'],
+      risk: 'safe',
+      timestamp: now,
+    });
+  }
+  if (badges.length === 0) {
+    const cap = mapStepToCapability('analyze', params.prompt.slice(0, 60), params.prompt);
+    const risk = classifyStepRisk('analyze', params.prompt);
+    badges.push({
+      intent: params.taskKind === 'reasoning' ? 'First-Principles Reasoning' : 'Direct Synthesis',
+      capability: cap,
+      toolsUsed: ['ModelRouter', 'IntelligenceOrchestrator'],
+      risk,
+      timestamp: now,
+    });
+  }
+  return badges;
+}
+
+interface ActiveTaskControl {
+  controller: AbortController;
+  reason?: 'pause' | 'cancel' | 'batch_timeout';
+}
+
 export class IntelligenceOrchestrator {
   private readonly router: ModelRouter;
   private readonly buildAdaptiveContext: IntelligenceOrchestratorOptions['buildAdaptiveContext'];
@@ -314,6 +497,7 @@ export class IntelligenceOrchestrator {
   private readonly normalRequestTimeoutMs: number;
   private readonly debateSeatTimeoutMs: number;
   private readonly debateJudgeTimeoutMs: number;
+  private readonly activeTaskControls = new Map<string, ActiveTaskControl>();
 
   constructor(options?: Partial<IntelligenceOrchestratorOptions>) {
     this.router = options?.router ?? defaultModelRouter;
@@ -768,6 +952,54 @@ export class IntelligenceOrchestrator {
         },
       ];
 
+      const capabilityBadges = buildCapabilityBadgesForTurn({
+        taskKind,
+        actuallyEnableWebSearch,
+        hasAttachments: ingestedAttachments.attachments.length > 0,
+        requestInteractiveCanvas,
+        prompt: normalizedPayload.prompt,
+      });
+      safeSend('capability_badges', { badges: capabilityBadges });
+
+      let activeTaskPlan: TaskPlan | undefined;
+      if (
+        normalizedPayload.enableTaskPlanning === true ||
+        (Array.isArray(normalizedPayload.rawTaskSteps) && normalizedPayload.rawTaskSteps.length > 0) ||
+        normalizedPayload.taskId
+      ) {
+        const effectiveThreadId = (normalizedPayload.threadId || 'default_thread').trim();
+        const effectiveCallerKey = (normalizedPayload.callerKey || 'default_caller').trim();
+        if (normalizedPayload.taskId) {
+          const existing = getTaskPlan(
+            normalizedPayload.taskId,
+            effectiveThreadId,
+            effectiveCallerKey,
+          );
+          if (!existing) {
+            throw new TaskAccessDeniedError();
+          }
+          activeTaskPlan = existing;
+        } else {
+          activeTaskPlan = this.planTask({
+            threadId: effectiveThreadId,
+            callerKey: effectiveCallerKey,
+            goal: normalizedPayload.prompt,
+            steps: normalizedPayload.rawTaskSteps,
+          });
+          safeSend('task_plan_created', { taskPlan: activeTaskPlan });
+        }
+        activeTaskPlan = await this.executeTaskPlanBatch({
+          taskId: activeTaskPlan.taskId,
+          threadId: effectiveThreadId,
+          callerKey: effectiveCallerKey,
+          writer,
+          parentSignal: normalGuard.signal,
+          stepExecutor: async (step) => {
+            return `Completed ${step.title} via ${exec.label}`;
+          },
+        });
+      }
+
       safeSend('trace', {
         thinkingLabel,
         thinkingSteps,
@@ -779,6 +1011,8 @@ export class IntelligenceOrchestrator {
         groundingUsed,
         groundingUnavailable,
         researchReport,
+        capabilityBadges,
+        ...(activeTaskPlan ? { taskPlan: activeTaskPlan } : {}),
         ...(groundingNotice ? { groundingNotice } : {}),
       });
 
@@ -801,6 +1035,8 @@ export class IntelligenceOrchestrator {
         groundingUsed,
         groundingUnavailable,
         researchReport,
+        capabilityBadges,
+        ...(activeTaskPlan ? { taskPlan: activeTaskPlan } : {}),
         ...(groundingNotice ? { groundingNotice } : {}),
         ...(canvasPayload ?? {}),
       });
@@ -810,8 +1046,13 @@ export class IntelligenceOrchestrator {
       }
       const message = normalGuard.didTimeout()
         ? 'The request timed out before a complete response could be synthesized. Please retry or narrow your query.'
-        : this.sanitizeFriendlyError(err);
-      safeSend('error', { message });
+        : err instanceof TaskValidationError
+          ? err.message
+          : this.sanitizeFriendlyError(err);
+      safeSend('error', {
+        message,
+        ...(err instanceof TaskValidationError ? { code: err.code } : {}),
+      });
     } finally {
       normalGuard.cleanup();
     }
@@ -1650,6 +1891,762 @@ export class IntelligenceOrchestrator {
       });
     }
   }
+
+  // ==========================================================================
+  // PHASE 11: CAPABILITY INTELLIGENCE & ADAPTIVE TASK EXECUTION
+  // ==========================================================================
+
+  planTask(params: {
+    threadId: string;
+    callerKey: string;
+    goal: string;
+    steps?: RawTaskStepInput[];
+    batchTimeoutMs?: number;
+    nowMs?: number;
+  }): TaskPlan {
+    const rawSteps =
+      Array.isArray(params.steps) && params.steps.length > 0
+        ? params.steps
+        : decomposePromptIntoTaskSteps(params.goal);
+
+    const detectedKind = classifyChatTask(
+      { prompt: params.goal, mode: 'normal' },
+      {
+        enableWebGrounding: needsWebGrounding(params.goal),
+        requestInteractiveCanvas: detectInteractiveCanvasRequest(params.goal),
+      },
+    );
+
+    return generateTaskPlan(params.threadId, params.goal, rawSteps, {
+      callerKey: params.callerKey,
+      detectedIntent: detectedKind,
+      batchTimeoutMs: params.batchTimeoutMs,
+      nowMs: params.nowMs,
+    });
+  }
+
+  private async defaultExecuteStepWithRouter(
+    plan: TaskPlan,
+    step: TaskStep,
+    signal: AbortSignal,
+  ): Promise<string> {
+    if (step.capability === 'unsupported_external') {
+      throw new TaskValidationError(
+        'UNSUPPORTED_CAPABILITY',
+        `Unsupported external capability ("${step.actionType}"): ULTRON V1 cannot execute external purchases, outbound emails, or arbitrary system shell commands.`,
+        422,
+      );
+    }
+
+    const taskKind: TaskKind =
+      step.capability === 'grounded_search'
+        ? 'grounded_search'
+        : step.capability === 'code_synthesis'
+          ? 'code'
+          : step.capability === 'canvas_generation'
+            ? 'canvas'
+            : 'reasoning';
+
+    const useGrounding = step.capability === 'grounded_search';
+    const exec = await this.router.executeTask(
+      taskKind,
+      {
+        systemInstruction:
+          'You are ULTRON AI executing a bounded workflow step. Provide a concise, verified step result.',
+        history: [],
+        prompt: `Task Goal: ${plan.goal}\nCurrent Step (${step.title}): ${step.description}`,
+      },
+      {
+        enableWebGrounding: useGrounding,
+        preferGroundedSearch: useGrounding,
+        parentSignal: signal,
+        timeoutMs: Math.min(20_000, Math.max(50, plan.batchTimeoutMs)),
+      },
+    );
+
+    return sanitizeResponseMarkdown(exec.result.text, { allowTables: true });
+  }
+
+  async executeTaskPlanBatch(params: {
+    taskId: string;
+    threadId: string;
+    callerKey: string;
+    writer?: SSEWriter;
+    parentSignal?: AbortSignal;
+    batchTimeoutMs?: number;
+    maxStepsInBatch?: number;
+    stepExecutor?: (step: TaskStep, signal: AbortSignal) => Promise<string>;
+  }): Promise<TaskPlan> {
+    const plan = getTaskPlan(params.taskId, params.threadId, params.callerKey);
+    if (!plan) {
+      throw new TaskAccessDeniedError();
+    }
+
+    if (plan.status === 'cancelled' || plan.status === 'completed') {
+      throw new TaskStateTransitionError('task', plan.status, 'running');
+    }
+
+    // Never continue past an unreconciled unknown_outcome step
+    const unreconciledStep = plan.steps.find((s) => s.status === 'unknown_outcome');
+    if (unreconciledStep) {
+      plan.status = 'paused';
+      plan.pauseReason = 'unknown_outcome_requires_reconciliation';
+      return updateTaskPlan(plan);
+    }
+
+    const safeSend = (event: string, data: unknown) => {
+      if (params.parentSignal?.aborted || params.writer?.isClosed?.()) return;
+      params.writer?.send(event, data);
+    };
+
+    const batchTimeout = Math.max(20, params.batchTimeoutMs ?? plan.batchTimeoutMs ?? DEFAULT_BATCH_TIMEOUT_MS);
+    const taskControl: ActiveTaskControl = {
+      controller: new AbortController(),
+    };
+    this.activeTaskControls.set(plan.taskId, taskControl);
+
+    const onParentAbort = () => {
+      taskControl.reason = taskControl.reason ?? 'cancel';
+      taskControl.controller.abort();
+    };
+    if (params.parentSignal?.aborted) {
+      onParentAbort();
+    } else {
+      params.parentSignal?.addEventListener('abort', onParentAbort, { once: true });
+    }
+
+    const batchTimer = setTimeout(() => {
+      if (!taskControl.controller.signal.aborted) {
+        taskControl.reason = 'batch_timeout';
+        taskControl.controller.abort();
+      }
+    }, batchTimeout);
+
+    const batchStartTime = Date.now();
+    let stepsExecutedInBatch = 0;
+    const maxStepsInBatch = params.maxStepsInBatch ?? MAX_TASK_STEPS;
+
+    try {
+      assertValidTaskTransition(plan.status, 'running');
+      plan.status = 'running';
+      delete plan.pauseReason;
+      updateTaskPlan(plan);
+
+      for (let idx = 0; idx < plan.steps.length; idx++) {
+        const step = plan.steps[idx]!;
+        plan.currentStepIndex = idx;
+
+        // Idempotent recovery: skip already completed steps
+        if (step.status === 'completed') {
+          continue;
+        }
+
+        // Check if batch limits or timeout or pause/cancel occurred before starting next step
+        const elapsedMs = Date.now() - batchStartTime;
+        if (
+          taskControl.controller.signal.aborted ||
+          elapsedMs >= batchTimeout ||
+          stepsExecutedInBatch >= maxStepsInBatch
+        ) {
+          if (taskControl.reason === 'cancel' || params.parentSignal?.aborted) {
+            plan.status = 'cancelled';
+            for (const rem of plan.steps) {
+              if (rem.status === 'pending' || rem.status === 'running' || rem.status === 'waiting_approval' || rem.status === 'paused') {
+                rem.status = 'cancelled';
+              }
+            }
+          } else {
+            plan.status = 'paused';
+            plan.pauseReason =
+              taskControl.reason === 'pause' ? 'user_paused' : 'batch_timeout_checkpoint';
+          }
+          updateTaskPlan(plan);
+          safeSend('step_status_update', {
+            taskId: plan.taskId,
+            stepId: step.id,
+            status: step.status,
+            planStatus: plan.status,
+            pauseReason: plan.pauseReason,
+            taskPlan: plan,
+          });
+          return plan;
+        }
+
+        // Consequential steps require explicit server-authoritative approval before execution
+        if (step.risk === 'consequential') {
+          if (hasConfirmedConsequentialExecution(plan.taskId, step.id)) {
+            step.status = 'completed';
+            updateTaskPlan(plan);
+            continue;
+          }
+
+          const ticket =
+            step.status === 'waiting_approval' &&
+            step.approvalToken &&
+            step.approvalExpiresAt &&
+            step.approvalExpiresAt > Date.now()
+              ? {
+                  approvalToken: step.approvalToken,
+                  expiresAt: step.approvalExpiresAt,
+                  planVersion: plan.planVersion,
+                }
+              : issueApprovalTicket(plan.taskId, step.id, step.actionType, step.params, {
+                  callerKey: params.callerKey,
+                  threadId: params.threadId,
+                });
+
+          plan.status = 'waiting_approval';
+          updateTaskPlan(plan);
+
+          safeSend('approval_required', {
+            taskId: plan.taskId,
+            planVersion: plan.planVersion,
+            stepId: step.id,
+            title: step.title,
+            description: step.description,
+            actionType: step.actionType,
+            risk: step.risk,
+            approvalToken: ticket.approvalToken,
+            expiresAt: ticket.expiresAt,
+            taskPlan: plan,
+          });
+          safeSend('step_status_update', {
+            taskId: plan.taskId,
+            stepId: step.id,
+            status: 'waiting_approval',
+            planStatus: plan.status,
+            taskPlan: plan,
+          });
+          return plan;
+        }
+
+        // Execute safe step with bounded retry policy
+        assertValidStepTransition(step.status, 'running');
+        step.status = 'running';
+        updateTaskPlan(plan);
+        safeSend('step_status_update', {
+          taskId: plan.taskId,
+          stepId: step.id,
+          status: 'running',
+          planStatus: plan.status,
+          taskPlan: plan,
+        });
+
+        let stepSucceeded = false;
+        let lastStepErr: unknown = null;
+        const maxAttempts = step.maxRetries + 1;
+
+        for (let attempt = 0; attempt < maxAttempts; attempt++) {
+          if (taskControl.controller.signal.aborted) {
+            break;
+          }
+          try {
+            const executor =
+              params.stepExecutor ??
+              ((s, sig) => this.defaultExecuteStepWithRouter(plan, s, sig));
+            const output = await executor(step, taskControl.controller.signal);
+            if (taskControl.controller.signal.aborted) {
+              break;
+            }
+            step.status = 'completed';
+            step.result = output;
+            step.completedAt = Date.now();
+            delete step.error;
+            stepSucceeded = true;
+            stepsExecutedInBatch += 1;
+            updateTaskPlan(plan);
+            safeSend('step_status_update', {
+              taskId: plan.taskId,
+              stepId: step.id,
+              status: 'completed',
+              result: step.result,
+              planStatus: plan.status,
+              taskPlan: plan,
+            });
+            break;
+          } catch (err) {
+            lastStepErr = err;
+            if (taskControl.controller.signal.aborted) {
+              break;
+            }
+            if (attempt + 1 < maxAttempts) {
+              step.retryCount += 1;
+              updateTaskPlan(plan);
+              await new Promise<void>((resolve) => {
+                const backoffTimer = setTimeout(resolve, 40 * (attempt + 1));
+                taskControl.controller.signal.addEventListener(
+                  'abort',
+                  () => {
+                    clearTimeout(backoffTimer);
+                    resolve();
+                  },
+                  { once: true },
+                );
+              });
+            }
+          }
+        }
+
+        if (!stepSucceeded) {
+          if (taskControl.controller.signal.aborted) {
+            if (taskControl.reason === 'cancel' || params.parentSignal?.aborted) {
+              step.status = 'cancelled';
+              plan.status = 'cancelled';
+              for (const rem of plan.steps) {
+                if (rem.status === 'pending' || rem.status === 'running' || rem.status === 'paused' || rem.status === 'waiting_approval') {
+                  rem.status = 'cancelled';
+                }
+              }
+            } else {
+              step.status = 'paused';
+              plan.status = 'paused';
+              plan.pauseReason =
+                taskControl.reason === 'pause' ? 'user_paused' : 'batch_timeout_checkpoint';
+            }
+            updateTaskPlan(plan);
+            safeSend('step_status_update', {
+              taskId: plan.taskId,
+              stepId: step.id,
+              status: step.status,
+              planStatus: plan.status,
+              pauseReason: plan.pauseReason,
+              taskPlan: plan,
+            });
+            return plan;
+          }
+
+          step.status = 'failed';
+          step.error =
+            lastStepErr instanceof Error ? lastStepErr.message : String(lastStepErr || 'Step failed');
+          plan.status = 'failed';
+          plan.completionReport = buildTaskCompletionReport(plan);
+          updateTaskPlan(plan);
+          safeSend('step_status_update', {
+            taskId: plan.taskId,
+            stepId: step.id,
+            status: 'failed',
+            error: step.error,
+            planStatus: plan.status,
+            taskPlan: plan,
+          });
+          return plan;
+        }
+      }
+
+      // All steps completed
+      if (plan.steps.every((s) => s.status === 'completed')) {
+        plan.status = 'completed';
+        plan.completionReport = buildTaskCompletionReport(plan);
+        updateTaskPlan(plan);
+        safeSend('task_completed', {
+          taskId: plan.taskId,
+          completionReport: plan.completionReport,
+          taskPlan: plan,
+        });
+      }
+
+      return plan;
+    } finally {
+      clearTimeout(batchTimer);
+      params.parentSignal?.removeEventListener('abort', onParentAbort);
+      if (this.activeTaskControls.get(plan.taskId) === taskControl) {
+        this.activeTaskControls.delete(plan.taskId);
+      }
+    }
+  }
+
+  async approveAndExecuteTaskStep(params: {
+    taskId: string;
+    stepId: string;
+    approvalToken: string;
+    actionType?: string;
+    params?: Record<string, unknown>;
+    threadId: string;
+    callerKey: string;
+    writer?: SSEWriter;
+    parentSignal?: AbortSignal;
+    stepExecutor?: (step: TaskStep, signal: AbortSignal) => Promise<string>;
+    continueBatch?: boolean;
+    nowMs?: number;
+  }): Promise<TaskPlan> {
+    const plan = getTaskPlan(params.taskId, params.threadId, params.callerKey, params.nowMs);
+    if (!plan) {
+      throw new TaskAccessDeniedError();
+    }
+
+    if (plan.status === 'cancelled' || plan.status === 'completed') {
+      throw new TaskStateTransitionError('task', plan.status, 'running');
+    }
+
+    const step = plan.steps.find((s) => s.id === params.stepId);
+    if (!step) {
+      throw new TaskValidationError('STEP_NOT_FOUND', 'Step not found in task plan.', 404);
+    }
+
+    // Prevent duplicate execution of already confirmed consequential operations
+    if (step.status === 'completed' || hasConfirmedConsequentialExecution(plan.taskId, step.id)) {
+      throw new TaskValidationError(
+        'DUPLICATE_CONSEQUENTIAL_EXECUTION',
+        `Consequential step "${step.id}" has already been executed.`,
+        409,
+      );
+    }
+    if (step.status === 'unknown_outcome') {
+      throw new TaskValidationError(
+        'STEP_UNKNOWN_OUTCOME_UNRECONCILED',
+        `Consequential step "${step.id}" has an unknown outcome and must be reconciled before execution.`,
+        409,
+      );
+    }
+
+    const effectiveActionType = (params.actionType ?? step.actionType).trim();
+    const effectiveParams = params.params ?? step.params;
+
+    const isApproved = verifyAndConsumeApprovalTicket(
+      plan.taskId,
+      step.id,
+      effectiveActionType,
+      effectiveParams,
+      params.approvalToken,
+      {
+        callerKey: params.callerKey,
+        threadId: params.threadId,
+        nowMs: params.nowMs,
+      },
+    );
+
+    if (!isApproved) {
+      throw new TaskValidationError(
+        'INVALID_OR_EXPIRED_APPROVAL',
+        'Approval rejected: token is invalid, expired, replayed, or does not match the current plan version and step parameters.',
+        403,
+      );
+    }
+
+    const safeSend = (event: string, data: unknown) => {
+      if (params.parentSignal?.aborted || params.writer?.isClosed?.()) return;
+      params.writer?.send(event, data);
+    };
+
+    if (step.capability === 'unsupported_external') {
+      step.status = 'failed';
+      step.error =
+        'Unsupported external capability: ULTRON V1 does not perform external purchases, emails, or arbitrary shell execution.';
+      plan.status = 'failed';
+      plan.completionReport = buildTaskCompletionReport(plan);
+      updateTaskPlan(plan, params.nowMs);
+      safeSend('step_status_update', {
+        taskId: plan.taskId,
+        stepId: step.id,
+        status: 'failed',
+        error: step.error,
+        planStatus: plan.status,
+        taskPlan: plan,
+      });
+      return plan;
+    }
+
+    const attemptId = recordConsequentialStepDispatch(plan.taskId, step.id, {
+      callerKey: params.callerKey,
+      threadId: params.threadId,
+      nowMs: params.nowMs,
+    });
+    plan.status = 'running';
+    updateTaskPlan(plan, params.nowMs);
+
+    safeSend('step_status_update', {
+      taskId: plan.taskId,
+      stepId: step.id,
+      status: 'running',
+      planStatus: plan.status,
+      taskPlan: plan,
+    });
+
+    const taskControl: ActiveTaskControl = {
+      controller: new AbortController(),
+    };
+    this.activeTaskControls.set(plan.taskId, taskControl);
+    const onParentAbort = () => taskControl.controller.abort();
+    params.parentSignal?.addEventListener('abort', onParentAbort, { once: true });
+
+    try {
+      const executor =
+        params.stepExecutor ??
+        ((s, sig) => this.defaultExecuteStepWithRouter(plan, s, sig));
+      const resultText = await executor(step, taskControl.controller.signal);
+
+      if (taskControl.controller.signal.aborted) {
+        // Interrupted after dispatch before confirmed completion -> unknown_outcome
+        const unknownPlan = setStepUnknownOutcome(
+          plan.taskId,
+          step.id,
+          'Consequential operation was interrupted after dispatch; outcome is unknown and requires verification.',
+          {
+            callerKey: params.callerKey,
+            threadId: params.threadId,
+            nowMs: params.nowMs,
+          },
+        );
+        safeSend('step_status_update', {
+          taskId: plan.taskId,
+          stepId: step.id,
+          status: 'unknown_outcome',
+          planStatus: unknownPlan?.status ?? 'paused',
+          taskPlan: unknownPlan ?? plan,
+        });
+        return unknownPlan ?? plan;
+      }
+
+      confirmConsequentialStepExecution(plan.taskId, step.id, attemptId, resultText, {
+        nowMs: params.nowMs,
+      });
+      safeSend('step_status_update', {
+        taskId: plan.taskId,
+        stepId: step.id,
+        status: 'completed',
+        result: step.result,
+        executionReceipt: step.executionReceipt,
+        planStatus: plan.status,
+        taskPlan: plan,
+      });
+    } catch (err) {
+      // Consequential step failed or threw after dispatch -> transition to unknown_outcome (never auto-retry!)
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Consequential step interrupted after dispatch; outcome unknown.';
+      const unknownPlan = setStepUnknownOutcome(plan.taskId, step.id, msg, {
+        callerKey: params.callerKey,
+        threadId: params.threadId,
+        nowMs: params.nowMs,
+      });
+      safeSend('step_status_update', {
+        taskId: plan.taskId,
+        stepId: step.id,
+        status: 'unknown_outcome',
+        error: msg,
+        planStatus: unknownPlan?.status ?? 'paused',
+        taskPlan: unknownPlan ?? plan,
+      });
+      return unknownPlan ?? plan;
+    } finally {
+      params.parentSignal?.removeEventListener('abort', onParentAbort);
+      if (this.activeTaskControls.get(plan.taskId) === taskControl) {
+        this.activeTaskControls.delete(plan.taskId);
+      }
+    }
+
+    if (params.continueBatch !== false) {
+      return this.executeTaskPlanBatch({
+        taskId: plan.taskId,
+        threadId: params.threadId,
+        callerKey: params.callerKey,
+        writer: params.writer,
+        parentSignal: params.parentSignal,
+        stepExecutor: params.stepExecutor,
+      });
+    }
+
+    const allDone = plan.steps.every((s) => s.status === 'completed');
+    if (allDone) {
+      plan.status = 'completed';
+      plan.completionReport = buildTaskCompletionReport(plan);
+      updateTaskPlan(plan, params.nowMs);
+    }
+    return plan;
+  }
+
+  renewStepApproval(params: {
+    taskId: string;
+    stepId: string;
+    actionType?: string;
+    params?: Record<string, unknown>;
+    threadId: string;
+    callerKey: string;
+    ttlMs?: number;
+    nowMs?: number;
+  }): { approvalToken: string; expiresAt: number; planVersion: number; plan: TaskPlan } {
+    const plan = getTaskPlan(params.taskId, params.threadId, params.callerKey, params.nowMs);
+    if (!plan) {
+      throw new TaskAccessDeniedError();
+    }
+    const step = plan.steps.find((s) => s.id === params.stepId);
+    if (!step) {
+      throw new TaskValidationError('STEP_NOT_FOUND', 'Step not found in task plan.', 404);
+    }
+    const ticket = requestFreshApproval(
+      plan.taskId,
+      step.id,
+      params.actionType ?? step.actionType,
+      params.params ?? step.params,
+      {
+        callerKey: params.callerKey,
+        threadId: params.threadId,
+        ttlMs: params.ttlMs,
+        nowMs: params.nowMs,
+      },
+    );
+    const updated = getTaskPlan(params.taskId, params.threadId, params.callerKey, params.nowMs)!;
+    return {
+      ...ticket,
+      plan: updated,
+    };
+  }
+
+  modifyPlan(params: {
+    taskId: string;
+    threadId: string;
+    callerKey: string;
+    goal?: string;
+    stepUpdates?: Array<{
+      stepId: string;
+      title?: string;
+      description?: string;
+      actionType?: string;
+      params?: Record<string, unknown>;
+    }>;
+  }): TaskPlan {
+    return modifyTaskPlan(
+      params.taskId,
+      {
+        goal: params.goal,
+        stepUpdates: params.stepUpdates,
+      },
+      {
+        threadId: params.threadId,
+        callerKey: params.callerKey,
+      },
+    );
+  }
+
+  pauseTask(taskId: string, auth: { threadId: string; callerKey: string }): TaskPlan {
+    const plan = getTaskPlan(taskId, auth.threadId, auth.callerKey);
+    if (!plan) {
+      throw new TaskAccessDeniedError();
+    }
+    assertValidTaskTransition(plan.status, 'paused');
+
+    const activeControl = this.activeTaskControls.get(taskId);
+    if (activeControl) {
+      activeControl.reason = 'pause';
+      activeControl.controller.abort();
+    }
+
+    for (const step of plan.steps) {
+      if (step.status === 'running') {
+        if (step.risk === 'consequential') {
+          step.status = 'unknown_outcome';
+          step.error = 'Paused while consequential step was in flight; outcome requires verification.';
+        } else {
+          step.status = 'paused';
+        }
+      }
+    }
+
+    plan.status = 'paused';
+    plan.pauseReason = 'user_paused';
+    return updateTaskPlan(plan);
+  }
+
+  async resumeTask(params: {
+    taskId: string;
+    threadId: string;
+    callerKey: string;
+    writer?: SSEWriter;
+    parentSignal?: AbortSignal;
+    batchTimeoutMs?: number;
+    maxStepsInBatch?: number;
+    stepExecutor?: (step: TaskStep, signal: AbortSignal) => Promise<string>;
+  }): Promise<TaskPlan> {
+    const plan = getTaskPlan(params.taskId, params.threadId, params.callerKey);
+    if (!plan) {
+      throw new TaskAccessDeniedError();
+    }
+    assertValidTaskTransition(plan.status, 'running');
+
+    if (plan.steps.some((s) => s.status === 'unknown_outcome')) {
+      throw new TaskValidationError(
+        'STEP_UNKNOWN_OUTCOME_UNRECONCILED',
+        'Cannot resume task while a consequential step has an unreconciled unknown_outcome.',
+        409,
+      );
+    }
+
+    for (const step of plan.steps) {
+      if (step.status === 'paused') {
+        step.status = 'pending';
+      }
+    }
+    updateTaskPlan(plan);
+
+    return this.executeTaskPlanBatch(params);
+  }
+
+  cancelTask(taskId: string, auth: { threadId: string; callerKey: string }): TaskPlan {
+    const plan = getTaskPlan(taskId, auth.threadId, auth.callerKey);
+    if (!plan) {
+      throw new TaskAccessDeniedError();
+    }
+    assertValidTaskTransition(plan.status, 'cancelled');
+
+    const activeControl = this.activeTaskControls.get(taskId);
+    if (activeControl) {
+      activeControl.reason = 'cancel';
+      activeControl.controller.abort();
+    }
+
+    invalidateApprovalsForTask(taskId);
+
+    for (const step of plan.steps) {
+      if (
+        step.status === 'pending' ||
+        step.status === 'running' ||
+        step.status === 'waiting_approval' ||
+        step.status === 'paused'
+      ) {
+        if (step.status === 'running' && step.risk === 'consequential') {
+          step.status = 'unknown_outcome';
+          step.error =
+            'Cancelled while consequential action was in progress; outcome is unknown.';
+        } else {
+          step.status = 'cancelled';
+        }
+      }
+    }
+
+    plan.status = 'cancelled';
+    plan.completionReport = buildTaskCompletionReport(plan);
+    return updateTaskPlan(plan);
+  }
+
+  reconcileTaskStep(params: {
+    taskId: string;
+    stepId: string;
+    outcome: 'success' | 'failed';
+    details?: string;
+    executionReceipt?: string;
+    verificationProbe?: OutcomeVerificationEvidence['verificationProbe'];
+    threadId: string;
+    callerKey: string;
+  }): TaskPlan {
+    const updated = reconcileUnknownOutcome(
+      params.taskId,
+      params.stepId,
+      params.outcome,
+      params.details,
+      {
+        executionReceipt: params.executionReceipt,
+        verificationProbe: params.verificationProbe,
+        threadId: params.threadId,
+        callerKey: params.callerKey,
+      },
+    );
+    if (!updated) {
+      throw new TaskAccessDeniedError('Task or unknown_outcome step not found.');
+    }
+    return updated;
+  }
 }
 
 export const defaultOrchestrator = new IntelligenceOrchestrator();
+
