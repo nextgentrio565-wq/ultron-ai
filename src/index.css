@@ -34,7 +34,7 @@
 
     --text-primary: #F2F5FA;
     --text-secondary: #C5CDDE;
-    --text-muted: #848FA6;
+    --text-muted: #93A0B8;
 
     --accent-primary: #F43F5E;
     --accent-secondary: #F59E0B;
@@ -66,7 +66,7 @@
 
     --text-primary: #F0F6FF;
     --text-secondary: #C2D0EA;
-    --text-muted: #7F93B8;
+    --text-muted: #8EA3C9;
 
     --accent-primary: #38BDF8;
     --accent-secondary: #818CF8;
@@ -98,7 +98,7 @@
 
     --text-primary: #ECFDF5;
     --text-secondary: #B9D9CB;
-    --text-muted: #759C8C;
+    --text-muted: #88B2A1;
 
     --accent-primary: #10B981;
     --accent-secondary: #2DD4BF;
@@ -130,7 +130,7 @@
 
     --text-primary: #FAF5EE;
     --text-secondary: #D8CCBC;
-    --text-muted: #9C8E7C;
+    --text-muted: #ADA08E;
 
     --accent-primary: #F59E0B;
     --accent-secondary: #FB923C;
@@ -162,7 +162,7 @@
 
     --text-primary: #0F172A;
     --text-secondary: #334155;
-    --text-muted: #64748B;
+    --text-muted: #475569;
 
     --accent-primary: #2563EB;
     --accent-secondary: #4F46E5;
@@ -1081,7 +1081,7 @@ html.theme-crossfading *::after {
 :root {
   --ultron-prose-size: 0.985rem; /* ~15.75px comfortable desktop/mobile reading */
   --ultron-prose-line-height: 1.72;
-  --ultron-measure-max: 74ch;
+  --ultron-measure-max: 72ch;
   --ultron-radius-panel: 18px;
   --ultron-radius-card: 14px;
   --ultron-radius-control: 11px;
@@ -1158,8 +1158,12 @@ html.theme-crossfading *::after {
 
 @media (max-width: 640px) {
   .ultron-control-btn {
-    min-height: 42px;
+    min-height: 44px;
   }
+}
+
+.ultron-safe-bottom {
+  padding-bottom: max(0.75rem, env(safe-area-inset-bottom));
 }
 
 /* Editorial Conversation Typography Rhythm */

@@ -7,7 +7,7 @@ import {
   signOut as firebaseSignOut,
   type User,
 } from 'firebase/auth';
-import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
+import { getFirestore } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 
 // Least-privilege Google Drive scopes (requested only when the user opts into Connect Google Drive):
@@ -18,10 +18,11 @@ export const SCOPES = [
   'https://www.googleapis.com/auth/drive.file',
 ] as const;
 
+const DRIVE_TOKEN_TTL_MS = 55 * 60 * 1000; // 55 minutes (safely before Google's 60-minute OAuth token expiry)
+
 const app = initializeApp(firebaseConfig);
 const firestoreDatabaseId =
-  (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId ||
-  'ai-studio-d946780f-8bc0-4fa2-929c-dc1386ccf30c';
+  (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId || '(default)';
 export const db = getFirestore(app, firestoreDatabaseId);
 export const auth = getAuth(app);
 
@@ -36,29 +37,55 @@ for (const scope of SCOPES) {
 }
 driveGoogleProvider.setCustomParameters({ prompt: 'select_account' });
 
-// In-memory-only OAuth access token cache (never stored in localStorage/sessionStorage)
+// In-memory-only OAuth access token cache with explicit TTL & account-switch isolation
 let cachedDriveAccessToken: string | null = null;
+let driveTokenExpiresAt = 0;
+let cachedDriveTokenUid: string | null = null;
+let lastObservedAuthUid: string | null = null;
 let isSigningInWithGoogle = false;
 const driveTokenListeners = new Set<(token: string | null) => void>();
 
-function setCachedDriveAccessToken(token: string | null): void {
-  cachedDriveAccessToken = token;
+function notifyDriveTokenListeners(token: string | null): void {
   for (const listener of driveTokenListeners) {
     try {
-      listener(cachedDriveAccessToken);
+      listener(token);
     } catch {
       // Ignore subscriber errors
     }
   }
 }
 
+function setCachedDriveAccessToken(token: string | null, ownerUid?: string | null): void {
+  if (token) {
+    cachedDriveAccessToken = token;
+    driveTokenExpiresAt = Date.now() + DRIVE_TOKEN_TTL_MS;
+    cachedDriveTokenUid = ownerUid ?? auth.currentUser?.uid ?? null;
+  } else {
+    cachedDriveAccessToken = null;
+    driveTokenExpiresAt = 0;
+    cachedDriveTokenUid = null;
+  }
+  notifyDriveTokenListeners(cachedDriveAccessToken);
+}
+
 onAuthStateChanged(auth, (user) => {
-  if (!user && !isSigningInWithGoogle) {
+  const nextUid = user?.uid ?? null;
+  const uidChanged = lastObservedAuthUid !== null && lastObservedAuthUid !== nextUid;
+  const tokenBelongsToDifferentUser =
+    cachedDriveTokenUid !== null && nextUid !== cachedDriveTokenUid;
+
+  if ((!user && !isSigningInWithGoogle) || uidChanged || tokenBelongsToDifferentUser) {
     setCachedDriveAccessToken(null);
   }
+  lastObservedAuthUid = nextUid;
 });
 
 export function getGoogleDriveAccessToken(): string | null {
+  if (!cachedDriveAccessToken) return null;
+  if (driveTokenExpiresAt > 0 && Date.now() >= driveTokenExpiresAt) {
+    setCachedDriveAccessToken(null);
+    return null;
+  }
   return cachedDriveAccessToken;
 }
 
@@ -70,7 +97,7 @@ export function subscribeGoogleDriveToken(
   listener: (token: string | null) => void,
 ): () => void {
   driveTokenListeners.add(listener);
-  listener(cachedDriveAccessToken);
+  listener(getGoogleDriveAccessToken());
   return () => {
     driveTokenListeners.delete(listener);
   };
@@ -84,7 +111,7 @@ export async function connectGoogleDrive(): Promise<{ user: User; accessToken: s
     if (!credential?.accessToken) {
       throw new Error('Could not obtain a Google Drive access token. Please try signing in again.');
     }
-    setCachedDriveAccessToken(credential.accessToken);
+    setCachedDriveAccessToken(credential.accessToken, result.user.uid);
     return { user: result.user, accessToken: credential.accessToken };
   } finally {
     isSigningInWithGoogle = false;
@@ -95,6 +122,9 @@ export async function signInWithGoogle(): Promise<User> {
   isSigningInWithGoogle = true;
   try {
     const result = await signInWithPopup(auth, basicGoogleProvider);
+    if (cachedDriveTokenUid && cachedDriveTokenUid !== result.user.uid) {
+      setCachedDriveAccessToken(null);
+    }
     return result.user;
   } finally {
     isSigningInWithGoogle = false;
@@ -115,57 +145,58 @@ export enum OperationType {
   WRITE = 'write',
 }
 
-export interface FirestoreErrorInfo {
+export interface SanitizedFirestoreErrorInfo {
   error: string;
+  code?: string;
   operationType: OperationType;
   path: string | null;
-  authInfo: {
-    userId?: string | null;
-    email?: string | null;
-    emailVerified?: boolean | null;
-    isAnonymous?: boolean | null;
-    tenantId?: string | null;
-    providerInfo?: {
-      providerId?: string | null;
-      email?: string | null;
-    }[];
+  authenticated: boolean;
+}
+
+function buildSanitizedFirestoreErrorInfo(
+  error: unknown,
+  operationType: OperationType,
+  path: string | null,
+): SanitizedFirestoreErrorInfo {
+  const code =
+    error && typeof error === 'object' && 'code' in error
+      ? String((error as { code?: unknown }).code || '')
+      : undefined;
+  return {
+    error: error instanceof Error ? error.message : String(error),
+    ...(code ? { code } : {}),
+    operationType,
+    path,
+    authenticated: Boolean(auth.currentUser),
   };
 }
 
+/**
+ * Throws a sanitized Firestore error without leaking user PII (no email, UID, tenantId, or providerData).
+ */
 export function handleFirestoreError(
   error: unknown,
   operationType: OperationType,
   path: string | null,
 ): never {
-  const errInfo: FirestoreErrorInfo = {
-    error: error instanceof Error ? error.message : String(error),
-    authInfo: {
-      userId: auth.currentUser?.uid,
-      email: auth.currentUser?.email,
-      emailVerified: auth.currentUser?.emailVerified,
-      isAnonymous: auth.currentUser?.isAnonymous,
-      tenantId: auth.currentUser?.tenantId,
-      providerInfo:
-        auth.currentUser?.providerData?.map((provider) => ({
-          providerId: provider.providerId,
-          email: provider.email,
-        })) || [],
-    },
-    operationType,
-    path,
-  };
-  console.error('Firestore Error: ', JSON.stringify(errInfo));
-  throw new Error(JSON.stringify(errInfo));
-}
-
-async function testConnection() {
-  try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
-  } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Please check your Firebase configuration.');
-    }
+  const errInfo = buildSanitizedFirestoreErrorInfo(error, operationType, path);
+  if (import.meta.env.DEV) {
+    console.warn('[Firestore]', errInfo);
   }
+  throw new Error(errInfo.error || `Cloud sync ${operationType} error`);
 }
 
-void testConnection();
+/**
+ * Safe non-throwing error reporter for Firestore `onSnapshot` error callbacks.
+ */
+export function reportFirestoreSnapshotError(
+  error: unknown,
+  operationType: OperationType,
+  path: string | null,
+): SanitizedFirestoreErrorInfo {
+  const errInfo = buildSanitizedFirestoreErrorInfo(error, operationType, path);
+  if (import.meta.env.DEV) {
+    console.warn('[Firestore snapshot]', errInfo);
+  }
+  return errInfo;
+}

@@ -1,5 +1,4 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { onAuthStateChanged, type User } from 'firebase/auth';
 import {
   AlertTriangle,
   ArrowDown,
@@ -32,14 +31,7 @@ import {
   X,
 } from 'lucide-react';
 import { AnimatePresence, LayoutGroup, motion, MotionConfig, useReducedMotion } from 'motion/react';
-import {
-  auth,
-  clearGoogleDriveAccessToken,
-  connectGoogleDrive,
-  signInWithGoogle,
-  signOutUser,
-  subscribeGoogleDriveToken,
-} from './lib/firebase';
+import { clearGoogleDriveAccessToken } from './lib/firebase';
 import {
   buildAuthApiHeaders,
   createCloudMessage,
@@ -50,27 +42,25 @@ import {
   deleteCloudSkill,
   deleteCloudThread,
   ensureCloudThreadForWrite,
-  ensureUserProfile,
   fetchPublicShareSnapshot,
   fetchThreadMessagesOnce,
   generateSafeId,
-  loadCloudUserSettings,
-  loadGuestShares,
   loadGuestWorkspace,
   saveCloudCustomRole,
   saveCloudUserSettings,
   saveGuestShares,
   saveGuestWorkspace,
-  subscribeCustomRoles,
-  subscribeSavedSkills,
   subscribeThreadMessages,
-  subscribeUserPublicShares,
-  subscribeUserThreads,
   toggleCloudPublicShare,
   toggleCloudSkill,
   updateCloudThread,
   upsertCloudPublicShare,
 } from './lib/storage';
+import { useAuthSession } from './hooks/useAuthSession';
+import { consumeSseResponseStream, useChatStreamRefs } from './hooks/useChatStream';
+import { useTaskPlans } from './hooks/useTaskPlans';
+import { useVoiceController } from './hooks/useVoiceController';
+import { useWorkspacePersistence } from './hooks/useWorkspacePersistence';
 import {
   doesMessageMatchSearch,
   escapeRegExp,
@@ -146,15 +136,8 @@ import {
   feedStreamingSpeechText,
   finishStreamingSpeechSession,
   inferMemberId,
-  preloadVoices,
   rateOffsetToPlaybackSpeed,
-  setVoiceAuthHeadersProvider,
-  speakCouncilSequence,
-  speakSingleSegment,
-  type SpeechPlaybackState,
   startStreamingSpeechSession,
-  stopAllSpeech,
-  subscribeSpeechState,
   togglePauseSpeech,
 } from './lib/voiceEngine';
 import { estimateReadingTime } from './lib/readingTime';
@@ -162,7 +145,6 @@ import { stripMentorBlocksForPlainText } from './lib/mentorBlocks';
 import {
   applyDebateSseEvent,
   createInitialDebateStreamState,
-  normalizeTaskPlan,
 } from './lib/debateSse';
 import { serializeAttachmentsForChatRequest } from './lib/attachments';
 import { Sidebar } from './components/Sidebar';
@@ -300,22 +282,18 @@ export default function App() {
   });
   const [shareNotFound, setShareNotFound] = useState(false);
 
-  // Auth state
-  const [user, setUser] = useState<User | null>(null);
-  const [authReady, setAuthReady] = useState(false);
-  const [guestConfirmed, setGuestConfirmed] = useState<boolean>(() => {
-    try {
-      return sessionStorage.getItem('ultron_guest_confirmed') === '1';
-    } catch {
-      return false;
-    }
-  });
-  const [authError, setAuthError] = useState('');
-  const [driveAccessToken, setDriveAccessToken] = useState<string | null>(null);
-
-  useEffect(() => {
-    return subscribeGoogleDriveToken(setDriveAccessToken);
-  }, []);
+  // Auth state (modularized via useAuthSession)
+  const {
+    user,
+    authReady,
+    guestConfirmed,
+    authError,
+    driveAccessToken,
+    handleGoogleSignIn,
+    handleConnectGoogleDrive,
+    handleContinueAsGuest,
+    handleSignOut: signOutSession,
+  } = useAuthSession();
 
   // Layout, Drawers & Modals (sidebar starts collapsed on first open so 85%+ of viewport breathes)
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(false);
@@ -360,8 +338,6 @@ export default function App() {
   const [activeRoleId, setActiveRoleId] = useState<string>(BUILTIN_ROLES[0].id);
   const [attachments, setAttachments] = useState<AttachmentItem[]>([]);
   const [webSearchMode, setWebSearchMode] = useState<WebSearchPreference>('auto');
-  const [enableTaskPlanning, setEnableTaskPlanning] = useState<boolean>(false);
-  const [taskPlansById, setTaskPlansById] = useState<Record<string, TaskPlanUI>>({});
 
   // Selection toolbar, memory trace & session grounding/attachment verification metadata
   const [activeSelection, setActiveSelection] = useState<ActiveTextSelection | null>(null);
@@ -387,25 +363,60 @@ export default function App() {
   const [preTokenStage, setPreTokenStage] = useState<'Thinking…' | 'Drafting…'>('Thinking…');
   const [headerShareCopied, setHeaderShareCopied] = useState(false);
 
-  // Voice playback state (animates active speaker badge & exact bubble)
-  const [speakingMessageId, setSpeakingMessageId] = useState<string | null>(null);
-  const [speakingMemberId, setSpeakingMemberId] = useState<CouncilMemberId | null>(null);
-  const [speakingTurnId, setSpeakingTurnId] = useState<string | null>(null);
-  const [speechPlaybackState, setSpeechPlaybackState] = useState<SpeechPlaybackState>('idle');
-
-  useEffect(() => {
-    return subscribeSpeechState((state) => {
-      setSpeechPlaybackState(state);
-    });
+  // Phase 11.1 Task Plans (modularized via useTaskPlans)
+  const syncStreamingTaskPlan = useCallback((normalized: TaskPlanUI) => {
+    setStreamingMsg((prev) =>
+      prev && prev.taskPlan?.taskId === normalized.taskId
+        ? { ...prev, taskPlan: normalized }
+        : prev,
+    );
   }, []);
+  const {
+    enableTaskPlanning,
+    setEnableTaskPlanning,
+    taskPlansById,
+    setTaskPlansById,
+    handleApproveTaskStep,
+    handleRequestFreshTaskApproval,
+    handleReconcileTaskStep,
+    handleCancelTask,
+    handlePauseTask,
+    handleResumeTask,
+    handleModifyTaskStep,
+  } = useTaskPlans({
+    user,
+    activeThreadId,
+    onSyncStreamingTaskPlan: syncStreamingTaskPlan,
+  });
 
-  const abortRef = useRef<AbortController | null>(null);
+  // Voice playback state (modularized via useVoiceController)
+  const {
+    speakingMessageId,
+    setSpeakingMessageId,
+    speakingMemberId,
+    setSpeakingMemberId,
+    speakingTurnId,
+    setSpeakingTurnId,
+    speechPlaybackState,
+    handleStopSpeaking,
+    speakMessage,
+    handleSpeakSingleStep,
+  } = useVoiceController({
+    settings,
+    onVoiceError: setErrorBanner,
+  });
+
+  // Chat stream refs (modularized via useChatStreamRefs)
+  const {
+    abortControllerRef: abortRef,
+    streamPacerRef,
+    generationTokenRef: generationIdRef,
+    handleSkipReveal,
+  } = useChatStreamRefs();
   const isGeneratingRef = useRef(false);
-  const generationIdRef = useRef(0);
   const autoFixAbortRef = useRef<AbortController | null>(null);
   const isAutoFixingRef = useRef(false);
   const copyTimerRef = useRef<number | null>(null);
-  const streamPacerRef = useRef<StreamRevealBuffer | null>(null);
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
   const chatBottomRef = useRef<HTMLDivElement | null>(null);
   const isNearBottomRef = useRef(true);
@@ -473,6 +484,7 @@ export default function App() {
   const [composerUndoDraft, setComposerUndoDraft] = useState<string | null>(null);
   const [polishPulseSeq, setPolishPulseSeq] = useState(0);
   const [focusComposerSeq, setFocusComposerSeq] = useState(0);
+  const [focusSearchSeq, setFocusSearchSeq] = useState(0);
   const [autoFixedMetaByMsgId, setAutoFixedMetaByMsgId] = useState<
     Record<string, { original: string; polished: string; undone?: boolean }>
   >({});
@@ -602,94 +614,27 @@ export default function App() {
     };
   }, []);
 
-  // Listen to Firebase Auth state & wire auth headers for neural TTS
-  useEffect(() => {
-    setVoiceAuthHeadersProvider(() => buildAuthApiHeaders(auth.currentUser));
-    const unsub = onAuthStateChanged(auth, (firebaseUser) => {
-      setUser(firebaseUser);
-      setAuthReady(true);
-    });
-    return () => {
-      setVoiceAuthHeadersProvider(null);
-      unsub();
-    };
+  // Hydrate Guest workspace (IndexedDB + one-time localStorage migration) or Cloud Firestore
+  const handleAccountSwitchReset = useCallback(() => {
+    setRetryCard(null);
+    setErrorBanner('');
   }, []);
-
-  // Hydrate Guest workspace or subscribe to Cloud Firestore when auth settles
-  useEffect(() => {
-    if (!authReady) return;
-
-    if (!user) {
-      activeAuthUidRef.current = null;
-      cloudThreadIdsRef.current.clear();
-      pendingCloudThreadIdsRef.current.clear();
-      const guest = loadGuestWorkspace();
-      setThreads(guest.threads);
-      setMessagesByThread(guest.messagesByThread);
-      setCustomRoles(guest.customRoles);
-      setSavedSkills(guest.savedSkills);
-      setBuiltInSkillStates(guest.builtInSkillStates);
-      setSettings(guest.settings);
-      setPublicShares(loadGuestShares());
-      setActiveThreadId(null);
-      return;
-    }
-
-    // Clear stale guest or previous-account workspace state on sign-in / account switch
-    // so a non-existent guest thread ID can never be updated or receive cloud messages.
-    if (activeAuthUidRef.current !== user.uid) {
-      activeAuthUidRef.current = user.uid;
-      cloudThreadIdsRef.current.clear();
-      pendingCloudThreadIdsRef.current.clear();
-      setActiveThreadId(null);
-      setThreads([]);
-      setMessagesByThread({});
-      setCustomRoles([]);
-      setSavedSkills([]);
-      setPublicShares([]);
-      setRetryCard(null);
-      setErrorBanner('');
-    }
-
-    let cancelled = false;
-    void ensureUserProfile(user);
-    void loadCloudUserSettings(user.uid).then((cloudSettings) => {
-      if (!cancelled) setSettings(cloudSettings);
-    });
-
-    const unsubThreads = subscribeUserThreads(user.uid, (list) => {
-      if (cancelled) return;
-      const nextCloudIds = new Set(list.map((t) => t.id));
-      for (const id of nextCloudIds) {
-        pendingCloudThreadIdsRef.current.delete(id);
-      }
-      for (const pendingId of pendingCloudThreadIdsRef.current) {
-        nextCloudIds.add(pendingId);
-      }
-      cloudThreadIdsRef.current = nextCloudIds;
-      setThreads(list);
-      setActiveThreadId((curr) =>
-        curr && !nextCloudIds.has(curr) ? null : curr,
-      );
-    });
-    const unsubRoles = subscribeCustomRoles(user.uid, (list) => {
-      if (!cancelled) setCustomRoles(list);
-    });
-    const unsubSkills = subscribeSavedSkills(user.uid, (list) => {
-      if (!cancelled) setSavedSkills(list);
-    });
-    const unsubShares = subscribeUserPublicShares(user.uid, (list) => {
-      if (!cancelled) setPublicShares(list);
-    });
-
-    return () => {
-      cancelled = true;
-      unsubThreads();
-      unsubRoles();
-      unsubSkills();
-      unsubShares();
-    };
-  }, [authReady, user]);
+  const { storageWarning, dismissStorageWarning } = useWorkspacePersistence({
+    authReady,
+    user,
+    activeAuthUidRef,
+    cloudThreadIdsRef,
+    pendingCloudThreadIdsRef,
+    setThreads,
+    setActiveThreadId,
+    setMessagesByThread,
+    setCustomRoles,
+    setSavedSkills,
+    setBuiltInSkillStates,
+    setSettings,
+    setPublicShares,
+    onAccountSwitchReset: handleAccountSwitchReset,
+  });
 
   // Full-text search & in-thread message content filtering state
   const [sidebarSearchQuery, setSidebarSearchQuery] = useState('');
@@ -1244,13 +1189,6 @@ export default function App() {
     scrollToChatBottom,
   ]);
 
-  const handleStopSpeaking = useCallback(() => {
-    stopAllSpeech();
-    setSpeakingMessageId(null);
-    setSpeakingMemberId(null);
-    setSpeakingTurnId(null);
-  }, []);
-
   const handleTogglePauseSpeaking = useCallback(() => {
     togglePauseSpeech();
   }, []);
@@ -1268,7 +1206,7 @@ export default function App() {
     streamPacerRef.current = null;
     setStreamingMsg(null);
     handleStopSpeaking();
-  }, [handleStopSpeaking]);
+  }, [handleStopSpeaking, abortRef, generationIdRef, streamPacerRef]);
 
   const handleUpdateSettings = useCallback(
     (next: UserSettings) => {
@@ -1285,28 +1223,41 @@ export default function App() {
     [user],
   );
 
-  // Global keyboard shortcuts: Ctrl/Cmd+K (New Chat), Ctrl/Cmd+, (Settings), Escape (Stop/Close)
+  // Global keyboard shortcuts: Cmd/Ctrl+K (Thread Search), Cmd/Ctrl+Shift+N (New Chat), Cmd/Ctrl+, (Settings), Escape (Close/Stop)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+      const mod = e.metaKey || e.ctrlKey;
+      const lowerKey = e.key.toLowerCase();
+      if (mod && !e.shiftKey && lowerKey === 'k') {
+        e.preventDefault();
+        setSettingsOpen(false);
+        setOpenDrawer(null);
+        setSidebarOpen(true);
+        setFocusSearchSeq((seq) => seq + 1);
+      } else if (mod && e.shiftKey && lowerKey === 'n') {
         e.preventDefault();
         handleStop();
         handleStopSpeaking();
         setActiveThreadId(null);
+        setMode('normal');
+        setOutputType('chat');
         setRetryCard(null);
         setErrorBanner('');
         setInput('');
-      } else if ((e.metaKey || e.ctrlKey) && e.key === ',') {
+        setFocusComposerSeq((seq) => seq + 1);
+      } else if (mod && e.key === ',') {
         e.preventDefault();
         setSettingsOpen((prev) => !prev);
       } else if (e.key === 'Escape') {
-        const hadOverlay = Boolean(settingsOpen || openDrawer || liveOrbOpen);
+        const hadOverlay = Boolean(settingsOpen || openDrawer || liveOrbOpen || studyPackOpen || shareGuardOpen);
         if (speakingMessageId) {
           handleStopSpeaking();
         }
         if (settingsOpen) setSettingsOpen(false);
         if (openDrawer) setOpenDrawer(null);
         if (liveOrbOpen) setLiveOrbOpen(false);
+        if (studyPackOpen) setStudyPackOpen(false);
+        if (shareGuardOpen) setShareGuardOpen(false);
         if (!hadOverlay && (isGeneratingRef.current || isAutoFixingRef.current)) {
           handleStop();
         }
@@ -1314,48 +1265,24 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleStop, handleStopSpeaking, speakingMessageId, settingsOpen, openDrawer, liveOrbOpen]);
-
-  const handleGoogleSignIn = async () => {
-    setAuthError('');
-    try {
-      await signInWithGoogle();
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Sign-in could not be completed.';
-      if (!msg.includes('popup-closed-by-user')) {
-        setAuthError(msg);
-      }
-    }
-  };
-
-  const handleConnectGoogleDrive = useCallback(async (): Promise<string | null> => {
-    setAuthError('');
-    const { accessToken } = await connectGoogleDrive();
-    setDriveAccessToken(accessToken);
-    return accessToken;
-  }, []);
-
-  const handleContinueAsGuest = () => {
-    setGuestConfirmed(true);
-    try {
-      sessionStorage.setItem('ultron_guest_confirmed', '1');
-    } catch {
-      // Ignore storage error
-    }
-  };
+  }, [
+    handleStop,
+    handleStopSpeaking,
+    speakingMessageId,
+    settingsOpen,
+    openDrawer,
+    liveOrbOpen,
+    studyPackOpen,
+    shareGuardOpen,
+  ]);
 
   const handleSignOut = async () => {
     handleStop();
     handleStopSpeaking();
-    await signOutUser();
+    await signOutSession();
     setActiveThreadId(null);
     setRetryCard(null);
   };
-
-  // Preload speechSynthesis voices early so TTS starts instantly
-  useEffect(() => {
-    preloadVoices();
-  }, []);
 
   const handleNewChat = () => {
     handleStop();
@@ -1764,78 +1691,7 @@ export default function App() {
     [user, activeThreadId, activeRole.id],
   );
 
-  // Speak full message (or 4-AI council + verdict) with live badge bounce
-  const speakMessage = useCallback(
-    (msg: ChatMessage, includeDebateOverride?: boolean) => {
-      const isDebate = msg.mode === 'debate';
-      const includeDebate =
-        includeDebateOverride !== undefined
-          ? includeDebateOverride
-          : isDebate && settings.autoVoiceMode === 'debate-and-judge';
-
-      const playbackSpeed = rateOffsetToPlaybackSpeed(settings.voiceRateOffset);
-      setSpeakingMessageId(msg.id);
-      speakCouncilSequence({
-        steps: msg.thinkingSteps || [],
-        verdictText: msg.content,
-        includeDebate,
-        isDebateMode: isDebate,
-        playbackSpeed,
-        tuning: {
-          playbackSpeed,
-          rateOffset: settings.voiceRateOffset,
-          pitchOffset: settings.voicePitchOffset,
-        },
-        onSpeakerChange: (memberId, turnId) => {
-          setSpeakingMemberId(memberId);
-          setSpeakingTurnId(turnId || null);
-          if (!memberId) {
-            setSpeakingMessageId(null);
-            setSpeakingTurnId(null);
-          }
-        },
-        onError: (err) => {
-          setSpeakingMemberId(null);
-          setSpeakingMessageId(null);
-          setSpeakingTurnId(null);
-          setErrorBanner(err instanceof Error ? err.message : String(err));
-        },
-      });
-    },
-    [settings.autoVoiceMode, settings.voicePitchOffset, settings.voiceRateOffset],
-  );
-
-  const handleSpeakSingleStep = useCallback(
-    (messageId: string, memberId: CouncilMemberId, text: string, turnId?: string) => {
-      const playbackSpeed = rateOffsetToPlaybackSpeed(settings.voiceRateOffset);
-      setSpeakingMessageId(messageId);
-      setSpeakingMemberId(memberId);
-      setSpeakingTurnId(turnId || null);
-      speakSingleSegment(
-        text,
-        memberId,
-        {
-          playbackSpeed,
-          rateOffset: settings.voiceRateOffset,
-          pitchOffset: settings.voicePitchOffset,
-        },
-        {
-          onEnd: () => {
-            setSpeakingMemberId(null);
-            setSpeakingMessageId(null);
-            setSpeakingTurnId(null);
-          },
-          onError: (err) => {
-            setSpeakingMemberId(null);
-            setSpeakingMessageId(null);
-            setSpeakingTurnId(null);
-            setErrorBanner(err instanceof Error ? err.message : String(err));
-          },
-        },
-      );
-    },
-    [settings.voicePitchOffset, settings.voiceRateOffset],
-  );
+  // Voice handlers (`speakMessage`, `handleSpeakSingleStep`) are provided by useVoiceController above.
 
   const handleCopyMessage = useCallback(async (msgId: string, text: string) => {
     try {
@@ -1907,211 +1763,7 @@ export default function App() {
     }, 4500);
   }, []);
 
-  const handleSkipReveal = useCallback(() => {
-    streamPacerRef.current?.skipToEnd();
-  }, []);
-
-  const syncUpdatedTaskPlan = useCallback((updatedRaw: unknown) => {
-    const normalized = normalizeTaskPlan(updatedRaw);
-    if (!normalized) return;
-    setTaskPlansById((prev) => ({
-      ...prev,
-      [normalized.taskId]: normalized,
-    }));
-    setStreamingMsg((prev) =>
-      prev && prev.taskPlan?.taskId === normalized.taskId
-        ? { ...prev, taskPlan: normalized }
-        : prev,
-    );
-  }, []);
-
-  const resolveTaskThreadId = useCallback(
-    (taskId: string): string => {
-      const existing = taskPlansById[taskId];
-      if (existing?.threadId) return existing.threadId;
-      return activeThreadId || 'default_thread';
-    },
-    [taskPlansById, activeThreadId],
-  );
-
-  const handleApproveTaskStep = useCallback(
-    async (
-      taskId: string,
-      stepId: string,
-      actionType: string,
-      params: Record<string, unknown>,
-      approvalToken: string,
-    ) => {
-      const threadId = resolveTaskThreadId(taskId);
-      const authHeaders = await buildAuthApiHeaders(user);
-      const res = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/approve`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...authHeaders },
-        body: JSON.stringify({
-          threadId,
-          stepId,
-          actionType,
-          params,
-          approvalToken,
-          autoResume: true,
-        }),
-      });
-      const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
-      if (!res.ok) {
-        if (data.taskPlan) syncUpdatedTaskPlan(data.taskPlan);
-        throw new Error(typeof data.error === 'string' ? data.error : 'Approval failed.');
-      }
-      if (data.taskPlan) syncUpdatedTaskPlan(data.taskPlan);
-    },
-    [resolveTaskThreadId, user, syncUpdatedTaskPlan],
-  );
-
-  const handleRequestFreshTaskApproval = useCallback(
-    async (
-      taskId: string,
-      stepId: string,
-      actionType: string,
-      params: Record<string, unknown>,
-    ) => {
-      const threadId = resolveTaskThreadId(taskId);
-      const authHeaders = await buildAuthApiHeaders(user);
-      const res = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/refresh-approval`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...authHeaders },
-        body: JSON.stringify({
-          threadId,
-          stepId,
-          actionType,
-          params,
-        }),
-      });
-      const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
-      if (!res.ok) {
-        throw new Error(
-          typeof data.error === 'string' ? data.error : 'Could not refresh approval token.',
-        );
-      }
-      if (data.taskPlan) syncUpdatedTaskPlan(data.taskPlan);
-    },
-    [resolveTaskThreadId, user, syncUpdatedTaskPlan],
-  );
-
-  const handleReconcileTaskStep = useCallback(
-    async (
-      taskId: string,
-      stepId: string,
-      outcome: 'success' | 'failed',
-      details?: string,
-      evidence?: { executionReceipt?: string; verificationProbe?: boolean },
-    ) => {
-      const threadId = resolveTaskThreadId(taskId);
-      const authHeaders = await buildAuthApiHeaders(user);
-      const res = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/reconcile`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...authHeaders },
-        body: JSON.stringify({
-          threadId,
-          stepId,
-          outcome,
-          details,
-          ...(evidence?.executionReceipt ? { executionReceipt: evidence.executionReceipt } : {}),
-        }),
-      });
-      const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
-      if (!res.ok) {
-        throw new Error(
-          typeof data.error === 'string' ? data.error : 'Outcome reconciliation rejected.',
-        );
-      }
-      if (data.taskPlan) syncUpdatedTaskPlan(data.taskPlan);
-    },
-    [resolveTaskThreadId, user, syncUpdatedTaskPlan],
-  );
-
-  const handleCancelTask = useCallback(
-    async (taskId: string) => {
-      const threadId = resolveTaskThreadId(taskId);
-      const authHeaders = await buildAuthApiHeaders(user);
-      const res = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/cancel`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...authHeaders },
-        body: JSON.stringify({ threadId, reason: 'Cancelled by user' }),
-      });
-      const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
-      if (!res.ok) {
-        throw new Error(typeof data.error === 'string' ? data.error : 'Could not cancel task.');
-      }
-      if (data.taskPlan) syncUpdatedTaskPlan(data.taskPlan);
-    },
-    [resolveTaskThreadId, user, syncUpdatedTaskPlan],
-  );
-
-  const handlePauseTask = useCallback(
-    async (taskId: string) => {
-      const threadId = resolveTaskThreadId(taskId);
-      const authHeaders = await buildAuthApiHeaders(user);
-      const res = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/pause`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...authHeaders },
-        body: JSON.stringify({ threadId, reason: 'Paused by user' }),
-      });
-      const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
-      if (!res.ok) {
-        throw new Error(typeof data.error === 'string' ? data.error : 'Could not pause task.');
-      }
-      if (data.taskPlan) syncUpdatedTaskPlan(data.taskPlan);
-    },
-    [resolveTaskThreadId, user, syncUpdatedTaskPlan],
-  );
-
-  const handleResumeTask = useCallback(
-    async (taskId: string) => {
-      const threadId = resolveTaskThreadId(taskId);
-      const authHeaders = await buildAuthApiHeaders(user);
-      const res = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/resume`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...authHeaders },
-        body: JSON.stringify({ threadId, autoExecute: true }),
-      });
-      const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
-      if (!res.ok) {
-        throw new Error(typeof data.error === 'string' ? data.error : 'Could not resume task.');
-      }
-      if (data.taskPlan) syncUpdatedTaskPlan(data.taskPlan);
-    },
-    [resolveTaskThreadId, user, syncUpdatedTaskPlan],
-  );
-
-  const handleModifyTaskStep = useCallback(
-    async (
-      taskId: string,
-      stepId: string,
-      updates: {
-        title?: string;
-        description?: string;
-        actionType?: string;
-        params?: Record<string, unknown>;
-      },
-    ) => {
-      const threadId = resolveTaskThreadId(taskId);
-      const authHeaders = await buildAuthApiHeaders(user);
-      const res = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/modify`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...authHeaders },
-        body: JSON.stringify({
-          threadId,
-          stepId,
-          ...updates,
-        }),
-      });
-      const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
-      if (!res.ok) {
-        throw new Error(typeof data.error === 'string' ? data.error : 'Could not modify step.');
-      }
-      if (data.taskPlan) syncUpdatedTaskPlan(data.taskPlan);
-    },
-    [resolveTaskThreadId, user, syncUpdatedTaskPlan],
-  );
+  // Reveal skip & Phase 11.1 Task Plan lifecycle handlers are provided by useChatStreamRefs & useTaskPlans above.
 
   const executePrompt = useCallback(
     async (
@@ -2516,36 +2168,16 @@ export default function App() {
           }
 
           if (contentType.includes('text/event-stream') && res.body) {
-            const reader = res.body.getReader();
-            const decoder = new TextDecoder();
-            let buffer = '';
             let receivedTerminalEvent = false;
 
-            while (true) {
-              const { done, value } = await reader.read();
-              if (done) break;
-              buffer += decoder.decode(value, { stream: true });
-              const frames = buffer.split('\n\n');
-              buffer = frames.pop() || '';
-
-              for (const frame of frames) {
-                const lines = frame.split('\n');
-                let eventName = 'message';
-                let dataLine = '';
-                for (const line of lines) {
-                  if (line.startsWith('event:')) {
-                    eventName = line.slice(6).trim();
-                  } else if (line.startsWith('data:')) {
-                    dataLine += line.slice(5).trim();
-                  }
-                }
-                if (!dataLine) continue;
-
+            await consumeSseResponseStream(
+              res.body,
+              async ({ eventName, data }) => {
                 let parsed: Record<string, unknown>;
                 try {
-                  parsed = JSON.parse(dataLine);
+                  parsed = JSON.parse(data);
                 } catch {
-                  continue;
+                  return;
                 }
 
                 if (eventName === 'progress') {
@@ -2580,8 +2212,9 @@ export default function App() {
                   receivedTerminalEvent = true;
                   handleMediaErrorPayload(parsed);
                 }
-              }
-            }
+              },
+              { shouldAbort: isStaleGeneration },
+            );
 
             if (!receivedTerminalEvent) {
               handleMediaErrorPayload({
@@ -2764,41 +2397,16 @@ export default function App() {
           );
         }
 
-        const reader = res.body.getReader();
-        const decoder = new TextDecoder();
-        let buffer = '';
-
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          if (isStaleGeneration()) {
-            await reader.cancel().catch(() => {});
-            break;
-          }
-
-          buffer += decoder.decode(value, { stream: true });
-          const frames = buffer.split('\n\n');
-          buffer = frames.pop() || '';
-
-          for (const frame of frames) {
-            if (isStaleGeneration()) break;
-            const lines = frame.split('\n');
-            let eventName = 'message';
-            let dataLine = '';
-            for (const line of lines) {
-              if (line.startsWith('event:')) {
-                eventName = line.slice(6).trim();
-              } else if (line.startsWith('data:')) {
-                dataLine += line.slice(5).trim();
-              }
-            }
-            if (!dataLine) continue;
+        await consumeSseResponseStream(
+          res.body,
+          ({ eventName, data }) => {
+            if (isStaleGeneration()) return;
 
             let parsed: Record<string, unknown>;
             try {
-              parsed = JSON.parse(dataLine);
+              parsed = JSON.parse(data);
             } catch {
-              continue;
+              return;
             }
 
             const prevStepsCount = streamState.thinkingSteps.length;
@@ -2927,8 +2535,9 @@ export default function App() {
                   : prev,
               );
             }
-          }
-        }
+          },
+          { shouldAbort: isStaleGeneration },
+        );
 
         const finalText = streamState.accumulatedText;
         const finalLabel = streamState.thinkingLabel;
@@ -3087,7 +2696,7 @@ export default function App() {
           revealPacer.cancel();
           if (generationIdRef.current === myGenerationId) {
             if (shouldStreamAutoVoice) {
-              stopAllSpeech();
+              handleStopSpeaking();
             }
             setStreamingMsg(null);
           }
@@ -3095,7 +2704,7 @@ export default function App() {
       } catch (err) {
         revealPacer.cancel();
         if (generationIdRef.current === myGenerationId && shouldStreamAutoVoice) {
-          stopAllSpeech();
+          handleStopSpeaking();
         }
         if ((err as Error).name !== 'AbortError' && !isStaleGeneration()) {
           setRetryCard({
@@ -3653,6 +3262,45 @@ export default function App() {
     (action: FrontQuickActionPayload['action']) => {
       if (action === 'study') {
         handleOpenStudyPack();
+        return;
+      }
+      if (action === 'research') {
+        setOutputType('chat');
+        setMode('normal');
+        setWebSearchMode('on');
+        setEnableTaskPlanning(false);
+        setFocusComposerSeq((seq) => seq + 1);
+        return;
+      }
+      if (action === 'code-debug') {
+        setOutputType('chat');
+        setMode('normal');
+        setActiveRoleId('senior-software-architect');
+        setEnableTaskPlanning(false);
+        setFocusComposerSeq((seq) => seq + 1);
+        return;
+      }
+      if (action === 'strong-debate') {
+        setOutputType('chat');
+        setMode('debate');
+        setEnableTaskPlanning(false);
+        setFocusComposerSeq((seq) => seq + 1);
+        return;
+      }
+      if (action === 'task-plan') {
+        setOutputType('chat');
+        setMode('normal');
+        setEnableTaskPlanning(true);
+        setFocusComposerSeq((seq) => seq + 1);
+        return;
+      }
+      if (action === 'media-studio') {
+        setOutputType('image');
+        setMode('normal');
+        setImageStyle('diagram');
+        setPreferSvgDiagram(true);
+        setEnableTaskPlanning(false);
+        setFocusComposerSeq((seq) => seq + 1);
         return;
       }
       if (action === 'voice') {
@@ -4982,6 +4630,7 @@ export default function App() {
             onSearchQueryChange={setSidebarSearchQuery}
             searchSenderFilter={sidebarSearchSenderFilter}
             onSearchSenderFilterChange={setSidebarSearchSenderFilter}
+            focusSearchSeq={focusSearchSeq}
             activeThreadId={activeThreadId}
             onNewChat={handleNewChat}
             onSelectThread={handleSelectThread}
@@ -5082,6 +4731,8 @@ export default function App() {
               autoFixOnSend={autoFixOnSend}
               voiceEnabled={settings.autoVoiceMode !== 'off'}
               cardsEnabled={mentorCardsEnabled}
+              webSearchMode={webSearchMode}
+              enableTaskPlanning={enableTaskPlanning}
               onSelectMode={handleSelectVisualMode}
               onSelectTheme={handleSelectFrontTheme}
               onToggleAutoFix={handleToggleAutoFixOnSend}
@@ -5815,28 +5466,54 @@ export default function App() {
           </AnimatePresence>
         </div>
 
-        {/* Inline Notice Banner */}
+        {/* Calm Inline Storage & Error Notice Banners */}
         <AnimatePresence>
-          {errorBanner && (
+          {(errorBanner || storageWarning) && (
             <motion.div
               initial={{ opacity: 0, y: 8 }}
               animate={{ opacity: 1, y: 0 }}
               exit={{ opacity: 0, y: 6 }}
               transition={{ duration: 0.18, ease: EASE_OUT_EXPO }}
-              className="max-w-[820px] w-full mx-auto px-4 pb-1"
+              className="max-w-[820px] w-full mx-auto px-4 pb-1 space-y-1.5"
             >
-              <div className="px-4 py-2.5 rounded-xl bg-rose-500/15 border border-rose-500/35 flex items-center justify-between gap-3 text-xs text-rose-400">
-                <span>{errorBanner}</span>
-                <div className="flex items-center gap-2 shrink-0">
+              {storageWarning && (
+                <div
+                  role="status"
+                  className="px-4 py-2.5 rounded-xl border flex items-center justify-between gap-3 text-xs"
+                  style={{
+                    backgroundColor: 'var(--bg-elevated)',
+                    borderColor: 'var(--border-strong)',
+                    color: 'var(--text-secondary)',
+                  }}
+                >
+                  <span>{storageWarning}</span>
                   <button
                     type="button"
-                    onClick={() => setErrorBanner('')}
-                    className="hover:opacity-80 cursor-pointer"
+                    onClick={dismissStorageWarning}
+                    className="min-h-[32px] px-2 rounded-lg font-medium hover:opacity-80 cursor-pointer shrink-0"
+                    style={{ color: 'var(--accent-primary)' }}
                   >
                     Dismiss
                   </button>
                 </div>
-              </div>
+              )}
+              {errorBanner && (
+                <div
+                  role="alert"
+                  className="px-4 py-2.5 rounded-xl bg-rose-500/15 border border-rose-500/35 flex items-center justify-between gap-3 text-xs text-rose-400"
+                >
+                  <span>{errorBanner}</span>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setErrorBanner('')}
+                      className="min-h-[32px] px-2 rounded-lg font-medium hover:opacity-80 cursor-pointer"
+                    >
+                      Dismiss
+                    </button>
+                  </div>
+                </div>
+              )}
             </motion.div>
           )}
         </AnimatePresence>

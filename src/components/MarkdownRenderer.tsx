@@ -44,18 +44,77 @@ const StreamingContext = createContext<boolean>(false);
 
 const PREVIEWABLE_LANGS = new Set(['html', 'htm', 'svg', 'css', 'javascript', 'js']);
 
+function stripAsciiControlChars(input: string): string {
+  let out = '';
+  for (let i = 0; i < input.length; i++) {
+    const code = input.charCodeAt(i);
+    if (code >= 32 && code !== 127) {
+      out += input[i];
+    }
+  }
+  return out;
+}
+
 function isSafeHref(href?: string): boolean {
   if (!href) return false;
-  const trimmed = href.trim().toLowerCase();
-  if (
-    trimmed.startsWith('javascript:') ||
-    trimmed.startsWith('data:') ||
-    trimmed.startsWith('vbscript:')
-  ) {
+  const cleaned = stripAsciiControlChars(href).trim();
+  if (!cleaned) return false;
+  // Allow safe same-page anchors and root-relative paths (reject protocol-relative //evil.com)
+  if (cleaned.startsWith('#') || (cleaned.startsWith('/') && !cleaned.startsWith('//'))) {
+    return true;
+  }
+  try {
+    const parsed = new URL(cleaned);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:' || parsed.protocol === 'mailto:';
+  } catch {
     return false;
   }
-  return true;
 }
+
+function isSafeImageSrc(src?: string): boolean {
+  if (!src) return false;
+  const cleaned = stripAsciiControlChars(src).trim();
+  if (!cleaned) return false;
+  if (cleaned.startsWith('/') && !cleaned.startsWith('//')) {
+    return true;
+  }
+  try {
+    const parsed = new URL(cleaned);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
+const SafeMarkdownImage: React.FC<{ src?: string; alt?: string }> = ({ src, alt }) => {
+  const [failed, setFailed] = useState(false);
+  if (!src || !isSafeImageSrc(src) || failed) {
+    return (
+      <span
+        className="inline-flex items-center gap-1.5 px-2.5 py-1 my-1 rounded-lg border text-xs"
+        style={{
+          backgroundColor: 'var(--bg-elevated)',
+          borderColor: 'var(--border-subtle)',
+          color: 'var(--text-muted)',
+        }}
+      >
+        <span>{alt?.trim() || 'Image unavailable'}</span>
+      </span>
+    );
+  }
+  return (
+    <img
+      src={src}
+      alt={alt || ''}
+      loading="lazy"
+      decoding="async"
+      referrerPolicy="no-referrer"
+      onError={() => setFailed(true)}
+      className="my-3 max-w-full h-auto rounded-xl border"
+      style={{ borderColor: 'var(--border-subtle)' }}
+    />
+  );
+};
 
 function extractReactText(node: React.ReactNode): string {
   if (typeof node === 'string' || typeof node === 'number') return String(node);
@@ -80,7 +139,7 @@ function buildPreviewDocument(lang: string, code: string): string {
   if (lower === 'css') {
     return `<!doctype html><html><head><meta charset="utf-8"><style>body{margin:0;padding:24px;background:#0B0D10;color:#E6E9EF;font-family:system-ui,sans-serif;}${code}</style></head><body><div class="preview-demo"><h3>CSS Preview Surface</h3><p>Styled element preview container.</p><button>Interactive Button</button></div></body></html>`;
   }
-  const escaped = code.replace(/<\/script>/gi, '<\\/script>');
+  const escaped = code.replace(/<\/script/gi, '<\\/script');
   return `<!doctype html><html><head><meta charset="utf-8"><style>body{margin:0;padding:16px;background:#0B0D10;color:#E6E9EF;font-family:ui-monospace,monospace;font-size:13px;line-height:1.5;}pre{margin:0;white-space:pre-wrap;color:#93C5FD;}.err{color:#FCA5A5;}</style></head><body><pre id="out"></pre><script>
 const out = document.getElementById('out');
 const write = (...args) => { out.textContent += args.map(a => typeof a === 'object' ? JSON.stringify(a, null, 2) : String(a)).join(' ') + '\\n'; };
@@ -638,7 +697,9 @@ const InteractiveTable: React.FC<{ children?: React.ReactNode }> = React.memo(({
 InteractiveTable.displayName = 'InteractiveTable';
 
 const REMARK_PLUGINS = [remarkGfm, remarkMath];
-const REHYPE_PLUGINS = [rehypeKatex];
+const REHYPE_PLUGINS: Parameters<typeof ReactMarkdown>[0]['rehypePlugins'] = [
+  [rehypeKatex, { maxExpand: 200, maxSize: 20, throwOnError: false }],
+];
 
 // Module-level stable component map prevents React from unmounting/remounting
 // headings, lists, tables, and code blocks on every streaming frame (zero jitter/vibration).
@@ -680,17 +741,17 @@ const MARKDOWN_COMPONENTS: Components = {
     );
   },
   p: ({ children }) => (
-    <p className="leading-[1.72]" style={{ color: 'var(--text-secondary)' }}>
+    <p className="leading-[1.72] max-w-[72ch]" style={{ color: 'var(--text-secondary)' }}>
       {children}
     </p>
   ),
   ul: ({ children }) => (
-    <ul className="list-disc pl-5 space-y-1.5" style={{ color: 'var(--text-secondary)' }}>
+    <ul className="list-disc pl-5 space-y-1.5 max-w-[72ch]" style={{ color: 'var(--text-secondary)' }}>
       {children}
     </ul>
   ),
   ol: ({ children }) => (
-    <ol className="list-decimal pl-5 space-y-1.5" style={{ color: 'var(--text-secondary)' }}>
+    <ol className="list-decimal pl-5 space-y-1.5 max-w-[72ch]" style={{ color: 'var(--text-secondary)' }}>
       {children}
     </ol>
   ),
@@ -727,6 +788,7 @@ const MARKDOWN_COMPONENTS: Components = {
     ) : (
       <span>{children}</span>
     ),
+  img: ({ src, alt }) => <SafeMarkdownImage src={src} alt={alt} />,
   table: ({ children }) => <InteractiveTable>{children}</InteractiveTable>,
   thead: ({ children }) => (
     <thead

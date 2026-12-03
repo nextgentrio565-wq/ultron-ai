@@ -4,6 +4,7 @@
  */
 
 import { stripMentorBlocksForPlainText } from './mentorBlocks.ts';
+import { sanitizeUltronIdentity } from './textSanitizer.ts';
 
 export type ResponseToneId = 'natural' | 'brief' | 'formal';
 
@@ -186,7 +187,7 @@ function cleanProseSegment(
     }
   }
 
-  return text;
+  return sanitizeUltronIdentity(text);
 }
 
 function parseMarkdownTableRow(line: string): string[] {
@@ -409,7 +410,7 @@ export function sanitizeDebateBubbleText(raw: string): string {
     text = text.slice(1, -1).trim();
   }
 
-  return text;
+  return sanitizeUltronIdentity(text);
 }
 
 // Precompile Unicode property emoji regex with safe fallback for older runtimes
@@ -428,7 +429,9 @@ export function sanitizeSpeechText(raw: string): string {
   if (!raw) return '';
 
   // Convert :::goal-card to natural spoken prose and omit interactive :::clarify-card JSON
-  const withoutMentorDirectives = stripMentorBlocksForPlainText(raw, { forSpeech: true });
+  const withoutMentorDirectives = sanitizeUltronIdentity(
+    stripMentorBlocksForPlainText(raw, { forSpeech: true }),
+  );
 
   let cleaned = withoutMentorDirectives
     .replace(/\r\n/g, '\n')

@@ -165,7 +165,7 @@ async function startTestServer(deps: Partial<ApiAppDeps> = {}): Promise<RunningS
 
 test('Firestore Rules', 'enforces initial creditsRemaining == 25, immutable creditsRemaining on update, no client profile deletion, and strict field allowlist', () => {
   const rulesText = fs.readFileSync(path.resolve(process.cwd(), 'firestore.rules'), 'utf8');
-  const draftText = fs.readFileSync(path.resolve(process.cwd(), 'DRAFT_firestore.rules'), 'utf8');
+  const draftExists = fs.existsSync(path.resolve(process.cwd(), 'DRAFT_firestore.rules'));
   const blueprint = JSON.parse(
     fs.readFileSync(path.resolve(process.cwd(), 'firebase-blueprint.json'), 'utf8'),
   ) as {
@@ -175,7 +175,7 @@ test('Firestore Rules', 'enforces initial creditsRemaining == 25, immutable cred
     };
   };
 
-  assert.equal(rulesText, draftText, 'DRAFT_firestore.rules must stay synced with firestore.rules');
+  assert.equal(draftExists, false, 'Duplicate DRAFT_firestore.rules should be removed');
 
   // Extract /users/{userId} match block
   const usersBlockMatch = rulesText.match(/match \/users\/\{userId\}\s*\{[\s\S]*?\n\s{4}\}/);

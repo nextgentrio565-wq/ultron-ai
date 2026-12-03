@@ -10,17 +10,17 @@ const MAX_REDIRECTS = 3;
 
 const ALLOWED_WEB_PORTS = new Set(['', '80', '443']);
 
-const BLOCKED_BINARY_MIME_PREFIXES = ['image/', 'video/', 'audio/', 'font/'];
-const BLOCKED_BINARY_MIME_TYPES = new Set([
-  'application/pdf',
-  'application/zip',
-  'application/gzip',
-  'application/x-gzip',
-  'application/octet-stream',
-  'application/x-tar',
-  'application/x-7z-compressed',
-  'application/x-rar-compressed',
-  'application/wasm',
+const ALLOWED_TEXT_MIME_PREFIXES = ['text/'];
+const ALLOWED_TEXT_MIME_TYPES = new Set([
+  'application/json',
+  'application/xml',
+  'application/xhtml+xml',
+  'application/ld+json',
+  'application/javascript',
+  'application/x-javascript',
+  'application/ecmascript',
+  'application/rss+xml',
+  'application/atom+xml',
 ]);
 
 const GITHUB_ALLOWED_HOSTS = new Set([
@@ -241,13 +241,23 @@ export function isBlockedIp(ip: string): boolean {
 
 const defaultLookupAll: DnsAllLookupFn = (hostname) => dns.lookup(hostname, { all: true });
 
-export function isBlockedBinaryContentType(rawContentType: string | string[] | undefined): boolean {
+export function isAllowedTextContentType(
+  rawContentType: string | string[] | undefined,
+): boolean {
   const value = Array.isArray(rawContentType) ? rawContentType[0] : rawContentType;
-  if (!value) return false;
+  if (!value) return true;
   const mime = value.split(';')[0]?.trim().toLowerCase() || '';
-  if (!mime) return false;
-  if (BLOCKED_BINARY_MIME_TYPES.has(mime)) return true;
-  return BLOCKED_BINARY_MIME_PREFIXES.some((prefix) => mime.startsWith(prefix));
+  if (!mime) return true;
+  if (ALLOWED_TEXT_MIME_PREFIXES.some((prefix) => mime.startsWith(prefix))) return true;
+  if (ALLOWED_TEXT_MIME_TYPES.has(mime)) return true;
+  if (mime.startsWith('application/') && (mime.endsWith('+json') || mime.endsWith('+xml'))) {
+    return true;
+  }
+  return false;
+}
+
+export function isBlockedBinaryContentType(rawContentType: string | string[] | undefined): boolean {
+  return !isAllowedTextContentType(rawContentType);
 }
 
 async function lookupWithTimeout(
@@ -576,9 +586,10 @@ function executePinnedHttpRequest(
     req.on('response', (res) => {
       const statusCode = res.statusCode || 0;
 
-      // For redirects, discard body immediately and return headers for hop revalidation
+      // For redirects, drain and destroy response stream immediately and return headers for hop revalidation
       if (statusCode >= 300 && statusCode < 400) {
         res.resume();
+        res.destroy();
         finishOk({
           statusCode,
           headers: res.headers,

@@ -27,15 +27,20 @@ test('[Firestore Thread Sync] sanitizeFirestoreId enforces firestore.rules isVal
 
 test('[Firestore Thread Sync] App.tsx clears guest activeThreadId on sign-in and awaits parent thread creation before child message writes', () => {
   const appSrc = fs.readFileSync(path.resolve('src/App.tsx'), 'utf8');
+  const persistenceSrc = fs.readFileSync(
+    path.resolve('src/hooks/useWorkspacePersistence.ts'),
+    'utf8',
+  );
+  const combinedSrc = `${appSrc}\n${persistenceSrc}`;
 
   // 1. Auth transition clears stale guest / previous-account thread state
-  assert.match(appSrc, /if \(activeAuthUidRef\.current !== user\.uid\)/);
-  assert.match(appSrc, /setActiveThreadId\(null\);\s*setThreads\(\[\]\);\s*setMessagesByThread\(\{\}\);/m);
+  assert.match(combinedSrc, /if \(activeAuthUidRef\.current !== user\.uid\)/);
+  assert.match(combinedSrc, /setActiveThreadId\(null\);\s*setThreads\(\[\]\);\s*setMessagesByThread\(\{\}\);/m);
 
   // 2. Cloud thread listener reconciles activeThreadId against authoritative cloud thread IDs
   assert.match(
-    appSrc,
-    /setActiveThreadId\(\(curr\) =>\s*curr && !nextCloudIds\.has\(curr\) \? null : curr/m,
+    combinedSrc,
+    /setActiveThreadId\(\(curr\) =>\s*\(?curr && !nextCloudIds\.has\(curr\) \? null : curr\)?/m,
   );
 
   // 3. No fire-and-forget updateCloudThread calls remain in executePrompt

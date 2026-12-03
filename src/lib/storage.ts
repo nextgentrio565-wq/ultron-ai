@@ -13,7 +13,12 @@ import {
   where,
 } from 'firebase/firestore';
 import type { User } from 'firebase/auth';
-import { db, handleFirestoreError, OperationType } from './firebase';
+import {
+  db,
+  handleFirestoreError,
+  OperationType,
+  reportFirestoreSnapshotError,
+} from './firebase';
 import {
   ChatMessage,
   ChatMode,
@@ -210,32 +215,38 @@ function sanitizeCitationsList(raw: unknown): GroundedCitation[] {
   return out;
 }
 
-// --- Guest LocalStorage Persistence ---
-export function loadGuestWorkspace(): GuestWorkspaceData {
-  try {
-    const raw =
-      localStorage.getItem(GUEST_STORAGE_KEY) ||
-      localStorage.getItem('ultron_ai_guest_workspace_v1');
-    if (raw) {
-      const parsed = JSON.parse(raw) as Partial<GuestWorkspaceData>;
-      return {
-        threads: Array.isArray(parsed.threads) ? parsed.threads : [],
-        messagesByThread:
-          parsed.messagesByThread && typeof parsed.messagesByThread === 'object'
-            ? parsed.messagesByThread
-            : {},
-        customRoles: Array.isArray(parsed.customRoles) ? parsed.customRoles : [],
-        savedSkills: Array.isArray(parsed.savedSkills) ? parsed.savedSkills : [],
-        builtInSkillStates:
-          parsed.builtInSkillStates && typeof parsed.builtInSkillStates === 'object'
-            ? parsed.builtInSkillStates
-            : {},
-        settings: sanitizeUserSettings(parsed.settings),
-      };
+// --- Guest IndexedDB + LocalStorage Persistence with One-Time Migration & Quota Recovery ---
+const GUEST_IDB_NAME = 'ultron_ai_workspace_db';
+const GUEST_IDB_VERSION = 1;
+const GUEST_IDB_STORE = 'workspace';
+const GUEST_IDB_KEY = 'guest_workspace_v2';
+const GUEST_IDB_MIGRATED_FLAG = 'ultron_ai_idb_migrated_v1';
+
+const storageWarningListeners = new Set<(message: string | null) => void>();
+let lastStorageWarning: string | null = null;
+
+function emitStorageWarning(message: string | null): void {
+  lastStorageWarning = message;
+  for (const listener of storageWarningListeners) {
+    try {
+      listener(message);
+    } catch {
+      // Ignore subscriber errors
     }
-  } catch {
-    // Ignore corrupt localStorage
   }
+}
+
+export function subscribeStorageWarning(
+  listener: (message: string | null) => void,
+): () => void {
+  storageWarningListeners.add(listener);
+  listener(lastStorageWarning);
+  return () => {
+    storageWarningListeners.delete(listener);
+  };
+}
+
+function emptyGuestWorkspace(): GuestWorkspaceData {
   return {
     threads: [],
     messagesByThread: {},
@@ -246,20 +257,244 @@ export function loadGuestWorkspace(): GuestWorkspaceData {
   };
 }
 
-export function saveGuestWorkspace(data: GuestWorkspaceData): void {
-  try {
-    const trimmedMessages: Record<string, ChatMessage[]> = {};
-    for (const [tid, msgs] of Object.entries(data.messagesByThread)) {
-      trimmedMessages[tid] = msgs.map((m) =>
-        m.mediaPayload && m.mediaPayload.length > 350_000 ? { ...m, mediaPayload: '' } : m,
-      );
+function normalizeGuestWorkspace(parsed: Partial<GuestWorkspaceData> | null | undefined): GuestWorkspaceData {
+  if (!parsed || typeof parsed !== 'object') return emptyGuestWorkspace();
+  return {
+    threads: Array.isArray(parsed.threads) ? parsed.threads : [],
+    messagesByThread:
+      parsed.messagesByThread && typeof parsed.messagesByThread === 'object'
+        ? parsed.messagesByThread
+        : {},
+    customRoles: Array.isArray(parsed.customRoles) ? parsed.customRoles : [],
+    savedSkills: Array.isArray(parsed.savedSkills) ? parsed.savedSkills : [],
+    builtInSkillStates:
+      parsed.builtInSkillStates && typeof parsed.builtInSkillStates === 'object'
+        ? parsed.builtInSkillStates
+        : {},
+    settings: sanitizeUserSettings(parsed.settings),
+  };
+}
+
+function openGuestWorkspaceDb(): Promise<IDBDatabase | null> {
+  if (typeof indexedDB === 'undefined') return Promise.resolve(null);
+  return new Promise((resolve) => {
+    try {
+      const req = indexedDB.open(GUEST_IDB_NAME, GUEST_IDB_VERSION);
+      req.onupgradeneeded = () => {
+        const database = req.result;
+        if (!database.objectStoreNames.contains(GUEST_IDB_STORE)) {
+          database.createObjectStore(GUEST_IDB_STORE);
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
     }
-    localStorage.setItem(
-      GUEST_STORAGE_KEY,
-      JSON.stringify({ ...data, messagesByThread: trimmedMessages }),
-    );
+  });
+}
+
+async function idbGetWorkspace(): Promise<GuestWorkspaceData | null> {
+  const database = await openGuestWorkspaceDb();
+  if (!database) return null;
+  return new Promise((resolve) => {
+    try {
+      const tx = database.transaction(GUEST_IDB_STORE, 'readonly');
+      const store = tx.objectStore(GUEST_IDB_STORE);
+      const req = store.get(GUEST_IDB_KEY);
+      req.onsuccess = () => {
+        database.close();
+        resolve(req.result ? normalizeGuestWorkspace(req.result as Partial<GuestWorkspaceData>) : null);
+      };
+      req.onerror = () => {
+        database.close();
+        resolve(null);
+      };
+    } catch {
+      database.close();
+      resolve(null);
+    }
+  });
+}
+
+async function idbPutWorkspace(payload: GuestWorkspaceData): Promise<void> {
+  const database = await openGuestWorkspaceDb();
+  if (!database) {
+    throw new Error('IndexedDB unavailable');
+  }
+  return new Promise((resolve, reject) => {
+    try {
+      const tx = database.transaction(GUEST_IDB_STORE, 'readwrite');
+      const store = tx.objectStore(GUEST_IDB_STORE);
+      store.put(payload, GUEST_IDB_KEY);
+      tx.oncomplete = () => {
+        database.close();
+        resolve();
+      };
+      tx.onerror = () => {
+        const err = tx.error || new Error('IndexedDB write failed');
+        database.close();
+        reject(err);
+      };
+      tx.onabort = () => {
+        const err = tx.error || new Error('IndexedDB write aborted');
+        database.close();
+        reject(err);
+      };
+    } catch (err) {
+      database.close();
+      reject(err);
+    }
+  });
+}
+
+function isQuotaError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const name = 'name' in err ? String((err as { name?: unknown }).name) : '';
+  const code = 'code' in err ? Number((err as { code?: unknown }).code) : 0;
+  return (
+    name === 'QuotaExceededError' ||
+    name === 'NS_ERROR_DOM_QUOTA_REACHED' ||
+    code === 22 ||
+    code === 1014
+  );
+}
+
+function pruneOldestLargeMediaPayloads(
+  data: GuestWorkspaceData,
+  maxPayloadChars = 4096,
+): { pruned: GuestWorkspaceData; removedCount: number } {
+  const candidates: Array<{ tid: string; idx: number; createdAt: number }> = [];
+  for (const [tid, msgs] of Object.entries(data.messagesByThread)) {
+    msgs.forEach((m, idx) => {
+      if (m.mediaPayload && m.mediaPayload.length > maxPayloadChars) {
+        candidates.push({ tid, idx, createdAt: m.createdAt || 0 });
+      }
+    });
+  }
+  candidates.sort((a, b) => a.createdAt - b.createdAt);
+
+  const clonedMessages: Record<string, ChatMessage[]> = {};
+  for (const [tid, msgs] of Object.entries(data.messagesByThread)) {
+    clonedMessages[tid] = msgs.map((m) => ({ ...m }));
+  }
+
+  let removedCount = 0;
+  for (const c of candidates) {
+    const target = clonedMessages[c.tid]?.[c.idx];
+    if (target) {
+      target.mediaPayload = '';
+      removedCount += 1;
+    }
+  }
+
+  return {
+    pruned: { ...data, messagesByThread: clonedMessages },
+    removedCount,
+  };
+}
+
+function readLegacyLocalStorageWorkspace(): GuestWorkspaceData | null {
+  try {
+    const raw =
+      localStorage.getItem(GUEST_STORAGE_KEY) ||
+      localStorage.getItem('ultron_ai_guest_workspace_v1');
+    if (raw) {
+      return normalizeGuestWorkspace(JSON.parse(raw) as Partial<GuestWorkspaceData>);
+    }
   } catch {
-    // Storage quota exceeded — keep app working in memory
+    // Ignore corrupt localStorage
+  }
+  return null;
+}
+
+export function loadGuestWorkspace(): GuestWorkspaceData {
+  return readLegacyLocalStorageWorkspace() ?? emptyGuestWorkspace();
+}
+
+/**
+ * Loads guest workspace from IndexedDB (performing a one-time migration from localStorage
+ * if needed) so large chats and media thumbnails aren't constrained by the 5MB localStorage ceiling.
+ */
+export async function loadGuestWorkspaceAsync(): Promise<GuestWorkspaceData> {
+  const idbData = await idbGetWorkspace();
+  if (idbData) {
+    return idbData;
+  }
+
+  const legacy = readLegacyLocalStorageWorkspace();
+  if (legacy) {
+    try {
+      await idbPutWorkspace(legacy);
+      try {
+        localStorage.setItem(GUEST_IDB_MIGRATED_FLAG, '1');
+      } catch {
+        // Ignore flag write failure
+      }
+    } catch {
+      // Keep working cleanly from legacy localStorage
+    }
+    return legacy;
+  }
+
+  return emptyGuestWorkspace();
+}
+
+export function saveGuestWorkspace(data: GuestWorkspaceData): void {
+  const trimmedMessages: Record<string, ChatMessage[]> = {};
+  for (const [tid, msgs] of Object.entries(data.messagesByThread)) {
+    trimmedMessages[tid] = msgs.map((m) =>
+      m.mediaPayload && m.mediaPayload.length > 350_000 ? { ...m, mediaPayload: '' } : m,
+    );
+  }
+  const normalizedPayload: GuestWorkspaceData = { ...data, messagesByThread: trimmedMessages };
+
+  // Persist primary copy asynchronously to IndexedDB
+  void (async () => {
+    try {
+      await idbPutWorkspace(normalizedPayload);
+      if (lastStorageWarning) emitStorageWarning(null);
+    } catch (err) {
+      if (isQuotaError(err)) {
+        const { pruned, removedCount } = pruneOldestLargeMediaPayloads(normalizedPayload, 4096);
+        if (removedCount > 0) {
+          try {
+            await idbPutWorkspace(pruned);
+            emitStorageWarning(
+              'Local browser storage ran low, so older inline media previews were pruned to keep your chats saved.',
+            );
+            return;
+          } catch {
+            // Fall through to calm storage notice
+          }
+        }
+        emitStorageWarning(
+          'Local browser storage is full. Sign in with Google to sync chats to the cloud or clear old threads.',
+        );
+      }
+    }
+  })();
+
+  // Keep lightweight localStorage mirror for fast synchronous initial paint
+  try {
+    localStorage.setItem(GUEST_STORAGE_KEY, JSON.stringify(normalizedPayload));
+  } catch (err) {
+    if (isQuotaError(err)) {
+      const { pruned, removedCount } = pruneOldestLargeMediaPayloads(normalizedPayload, 4096);
+      if (removedCount > 0) {
+        try {
+          localStorage.setItem(GUEST_STORAGE_KEY, JSON.stringify(pruned));
+          return;
+        } catch {
+          // IndexedDB holds the primary copy; only surface warning if IDB is unavailable
+        }
+      }
+      if (typeof indexedDB === 'undefined') {
+        emitStorageWarning(
+          'Local browser storage is full. Sign in with Google to keep saving conversations safely.',
+        );
+      }
+    }
   }
 }
 
@@ -322,21 +557,29 @@ export async function saveCloudUserSettings(uid: string, settings: UserSettings)
   const clean = sanitizeUserSettings(settings);
   const ref = doc(db, 'userSettings', uid);
   try {
-    const existing = await getDoc(ref);
-    if (existing.exists()) {
-      await updateDoc(ref, {
-        ...clean,
-        updatedAt: serverTimestamp(),
-      });
-    } else {
-      await setDoc(ref, {
-        uid,
-        ...clean,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    }
+    // Atomic update first avoids read-then-write races while respecting createdAt immutability rules
+    await updateDoc(ref, {
+      ...clean,
+      updatedAt: serverTimestamp(),
+    });
   } catch (error) {
+    if (isRecoverableMissingThreadError(error)) {
+      try {
+        await setDoc(
+          ref,
+          {
+            uid,
+            ...clean,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          },
+          { merge: true },
+        );
+        return;
+      } catch (createError) {
+        handleFirestoreError(createError, OperationType.WRITE, path);
+      }
+    }
     handleFirestoreError(error, OperationType.WRITE, path);
   }
 }
@@ -375,7 +618,7 @@ export function subscribeUserThreads(
       onUpdate(list);
     },
     (error) => {
-      handleFirestoreError(error, OperationType.LIST, path);
+      reportFirestoreSnapshotError(error, OperationType.LIST, path);
     },
   );
 }
@@ -445,7 +688,7 @@ export function subscribeThreadMessages(
       onUpdate(list);
     },
     (error) => {
-      handleFirestoreError(error, OperationType.LIST, path);
+      reportFirestoreSnapshotError(error, OperationType.LIST, path);
     },
   );
 }
@@ -743,7 +986,7 @@ export function subscribeCustomRoles(
       onUpdate(list);
     },
     (error) => {
-      handleFirestoreError(error, OperationType.LIST, path);
+      reportFirestoreSnapshotError(error, OperationType.LIST, path);
     },
   );
 }
@@ -815,7 +1058,7 @@ export function subscribeSavedSkills(
       onUpdate(list);
     },
     (error) => {
-      handleFirestoreError(error, OperationType.LIST, path);
+      reportFirestoreSnapshotError(error, OperationType.LIST, path);
     },
   );
 }
@@ -895,7 +1138,7 @@ export function subscribeUserPublicShares(
       onUpdate(list);
     },
     (error) => {
-      handleFirestoreError(error, OperationType.LIST, path);
+      reportFirestoreSnapshotError(error, OperationType.LIST, path);
     },
   );
 }

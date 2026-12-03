@@ -23,6 +23,10 @@ import {
   sanitizeResponseMarkdown,
   sanitizeStreamDeltaChunk,
 } from '../../src/lib/cleanText.ts';
+import {
+  composeUltronSystemInstruction,
+  sanitizeUltronIdentity,
+} from '../identityKernel.ts';
 import { needsComparisonTable } from '../../src/lib/responseActions.ts';
 import { type ModelRouter, defaultModelRouter } from './router.ts';
 import {
@@ -1950,8 +1954,10 @@ export class IntelligenceOrchestrator {
     const exec = await this.router.executeTask(
       taskKind,
       {
-        systemInstruction:
-          'You are ULTRON AI executing a bounded workflow step. Provide a concise, verified step result.',
+        systemInstruction: composeUltronSystemInstruction(
+          'You are Ultron AI executing a bounded workflow step. Provide a concise, verified step result.',
+          { groundingAvailable: useGrounding, compact: true },
+        ),
         history: [],
         prompt: `Task Goal: ${plan.goal}\nCurrent Step (${step.title}): ${step.description}`,
       },
@@ -1963,7 +1969,9 @@ export class IntelligenceOrchestrator {
       },
     );
 
-    return sanitizeResponseMarkdown(exec.result.text, { allowTables: true });
+    return sanitizeUltronIdentity(
+      sanitizeResponseMarkdown(exec.result.text, { allowTables: true }),
+    );
   }
 
   async executeTaskPlanBatch(params: {
@@ -2143,7 +2151,9 @@ export class IntelligenceOrchestrator {
             const executor =
               params.stepExecutor ??
               ((s, sig) => this.defaultExecuteStepWithRouter(plan, s, sig));
-            const output = await executor(step, taskControl.controller.signal);
+            const output = sanitizeUltronIdentity(
+              await executor(step, taskControl.controller.signal),
+            );
             if (taskControl.controller.signal.aborted) {
               break;
             }
@@ -2372,7 +2382,9 @@ export class IntelligenceOrchestrator {
       const executor =
         params.stepExecutor ??
         ((s, sig) => this.defaultExecuteStepWithRouter(plan, s, sig));
-      const resultText = await executor(step, taskControl.controller.signal);
+      const resultText = sanitizeUltronIdentity(
+        await executor(step, taskControl.controller.signal),
+      );
 
       if (taskControl.controller.signal.aborted) {
         // Interrupted after dispatch before confirmed completion -> unknown_outcome

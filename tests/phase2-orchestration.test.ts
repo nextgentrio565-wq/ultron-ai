@@ -265,7 +265,9 @@ async function main() {
 
     assert.equal(capturedHeaders['x-api-key'], 'sk-ant-test');
     assert.equal(capturedHeaders['anthropic-version'], '2023-06-01');
-    assert.equal(capturedBody.system, 'Ultron system rules');
+    assert.equal(typeof capturedBody.system, 'string');
+    assert.ok(String(capturedBody.system).includes('ULTRON CORE IDENTITY LOCK'));
+    assert.ok(String(capturedBody.system).includes('Ultron system rules'));
     assert.equal(capturedBody.max_tokens, 2048);
     assert.equal(Array.isArray(capturedBody.messages), true);
     assert.equal((capturedBody.messages as Array<{ role: string }>)[0].role, 'user');

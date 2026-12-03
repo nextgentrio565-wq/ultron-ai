@@ -59,6 +59,7 @@ interface SidebarProps {
   onSearchQueryChange?: (query: string) => void;
   searchSenderFilter?: SearchSenderFilter;
   onSearchSenderFilterChange?: (sender: SearchSenderFilter) => void;
+  focusSearchSeq?: number;
   activeThreadId: string | null;
   onNewChat: () => void;
   onSelectThread: (id: string) => void;
@@ -161,6 +162,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onSearchQueryChange,
   searchSenderFilter: controlledSenderFilter,
   onSearchSenderFilterChange,
+  focusSearchSeq = 0,
   activeThreadId,
   onNewChat,
   onSelectThread,
@@ -267,6 +269,17 @@ export const Sidebar: React.FC<SidebarProps> = ({
     window.addEventListener('keydown', onGlobalKeyDown);
     return () => window.removeEventListener('keydown', onGlobalKeyDown);
   }, [isOpen]);
+
+  // Focus sidebar thread search when triggered via Cmd/Ctrl+K
+  useEffect(() => {
+    if (focusSearchSeq <= 0 || !isOpen) return;
+    const raf = window.requestAnimationFrame(() => {
+      searchInputRef.current?.focus();
+      searchInputRef.current?.select();
+      onEnsureSearchIndex?.();
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [focusSearchSeq, isOpen, onEnsureSearchIndex]);
 
   const labelCounts = useMemo(() => {
     const counts: Partial<Record<ThreadLabelId, number>> = {};

@@ -12,22 +12,18 @@ import {
   AlertCircle,
   ArrowUpRight,
   BookOpen,
-  Box,
   ChevronDown,
   Code2,
   Film,
-  GitBranch,
+  Globe,
   Image as ImageIcon,
-  Layers,
   LayoutGrid,
-  Orbit,
+  ListChecks,
   Scale,
-  ShieldAlert,
   SlidersHorizontal,
   Sparkles,
   Volume2,
   Wand2,
-  Waves,
   Zap,
 } from 'lucide-react';
 import {
@@ -43,7 +39,12 @@ export type VisualFrontMode = 'normal' | 'fast' | 'debate' | 'image' | 'video';
 
 export interface FrontQuickActionPayload {
   action:
+    | 'research'
+    | 'code-debug'
+    | 'strong-debate'
+    | 'task-plan'
     | 'study'
+    | 'media-studio'
     | 'analyze'
     | 'code'
     | 'voice'
@@ -71,6 +72,8 @@ interface InteractiveFrontPageProps {
   autoFixOnSend: boolean;
   voiceEnabled: boolean;
   cardsEnabled: boolean;
+  webSearchMode?: 'auto' | 'on' | 'off';
+  enableTaskPlanning?: boolean;
   onSelectMode: (next: VisualFrontMode) => void;
   onSelectTheme: (themeId: ThemeId, origin?: ThemeOriginPoint) => void;
   onToggleAutoFix: (val: boolean) => void;
@@ -138,138 +141,56 @@ const MODE_OPTIONS: Array<{
   },
 ];
 
-const STARTER_TILES_BY_MODE: Record<VisualFrontMode, StarterTileDef[]> = {
-  normal: [
-    {
-      id: 'compare',
-      label: 'Compare architectures',
-      description: 'Trade-offs & structured matrix',
-      tooltip: 'Run a multi-angle architectural comparison with trade-off table',
-      action: 'analyze',
-      icon: <Layers className="w-4 h-4" />,
-    },
-    {
-      id: 'widget',
-      label: 'Build live widget',
-      description: 'Interactive HTML/JS sandbox',
-      tooltip: 'Generate interactive self-contained HTML/CSS/JS with live preview',
-      action: 'code',
-      icon: <Code2 className="w-4 h-4" />,
-    },
-    {
-      id: 'study',
-      label: 'Draft study pack',
-      description: 'Revision notes, formulas & PDF',
-      tooltip: 'Open structured Study Pack & PDF generator',
-      action: 'study',
-      icon: <BookOpen className="w-4 h-4" />,
-    },
-  ],
-  fast: [
-    {
-      id: 'quick-code',
-      label: 'Build live widget',
-      description: 'Rapid interactive prototype',
-      tooltip: 'Generate interactive self-contained HTML/CSS/JS with live preview',
-      action: 'code',
-      icon: <Code2 className="w-4 h-4" />,
-    },
-    {
-      id: 'quick-compare',
-      label: 'Compare architectures',
-      description: 'Instant decision breakdown',
-      tooltip: 'Run a rapid architectural trade-off comparison',
-      action: 'analyze',
-      icon: <Layers className="w-4 h-4" />,
-    },
-    {
-      id: 'quick-study',
-      label: 'Draft study pack',
-      description: 'Structured summary & MCQs',
-      tooltip: 'Open structured Study Pack & PDF generator',
-      action: 'study',
-      icon: <BookOpen className="w-4 h-4" />,
-    },
-  ],
-  debate: [
-    {
-      id: 'audit',
-      label: 'Audit API security',
-      description: '4-AI council threat review',
-      tooltip: 'Convene 4-AI Debate council on API security & scaling',
-      action: 'audit',
-      icon: <ShieldAlert className="w-4 h-4" />,
-    },
-    {
-      id: 'tradeoffs',
-      label: 'Compare architectures',
-      description: 'Multi-perspective system debate',
-      tooltip: 'Debate distributed database & system trade-offs',
-      action: 'analyze',
-      icon: <Layers className="w-4 h-4" />,
-    },
-    {
-      id: 'study-debate',
-      label: 'Draft study pack',
-      description: 'Structured synthesis & PDF',
-      tooltip: 'Open structured Study Pack & PDF generator',
-      action: 'study',
-      icon: <BookOpen className="w-4 h-4" />,
-    },
-  ],
-  image: [
-    {
-      id: 'arch-svg',
-      label: 'System architecture',
-      description: 'Clean vector SVG blueprint',
-      tooltip: 'Generate clean microservices architecture SVG diagram',
-      action: 'diagram',
-      icon: <Layers className="w-4 h-4" />,
-    },
-    {
-      id: 'flow-svg',
-      label: 'Flowchart layout',
-      description: 'Structured logic diagram',
-      tooltip: 'Generate structured technical flowchart SVG',
-      action: 'flowchart',
-      icon: <GitBranch className="w-4 h-4" />,
-    },
-    {
-      id: 'iso-concept',
-      label: 'Isometric studio',
-      description: 'Product concept visual',
-      tooltip: 'Preview studio product visual concept',
-      action: 'isometric',
-      icon: <Box className="w-4 h-4" />,
-    },
-  ],
-  video: [
-    {
-      id: 'vid-orbit',
-      label: 'Orbital motion',
-      description: 'Cinematic pan camera shot',
-      tooltip: 'Preview cinematic pan video sequence',
-      action: 'video-orbit',
-      icon: <Orbit className="w-4 h-4" />,
-    },
-    {
-      id: 'vid-waves',
-      label: 'Fluid waves',
-      description: 'Atmospheric time-lapse motion',
-      tooltip: 'Preview atmospheric time-lapse motion',
-      action: 'video-waves',
-      icon: <Waves className="w-4 h-4" />,
-    },
-    {
-      id: 'vid-network',
-      label: 'Neural network',
-      description: 'Smooth macro tracking shot',
-      tooltip: 'Preview smooth-tracking macro motion',
-      action: 'video-network',
-      icon: <GitBranch className="w-4 h-4" />,
-    },
-  ],
-};
+const SMART_CAPABILITY_LAUNCHERS: StarterTileDef[] = [
+  {
+    id: 'deep-research',
+    label: 'Deep Research',
+    description: 'Live web grounding & citations',
+    tooltip: 'Enable live web research with verified source citations',
+    action: 'research',
+    icon: <Globe className="w-4 h-4" />,
+  },
+  {
+    id: 'code-debug',
+    label: 'Code & Debug',
+    description: 'Architecture, fixes & sandbox',
+    tooltip: 'Configure Senior Architect role for coding and debugging',
+    action: 'code-debug',
+    icon: <Code2 className="w-4 h-4" />,
+  },
+  {
+    id: 'strong-debate',
+    label: '4-AI Strong Debate',
+    description: 'Multi-round council verdict',
+    tooltip: 'Switch to 4-AI Strong Debate with cross-examination and verdict',
+    action: 'strong-debate',
+    icon: <Scale className="w-4 h-4" />,
+  },
+  {
+    id: 'adaptive-task-plan',
+    label: 'Adaptive Task Plan',
+    description: 'Stepwise plan & approval gates',
+    tooltip: 'Enable Adaptive Task Planning with safe checkpoints',
+    action: 'task-plan',
+    icon: <ListChecks className="w-4 h-4" />,
+  },
+  {
+    id: 'study-pack',
+    label: 'Study Pack',
+    description: 'Structured notes, MCQs & PDF',
+    tooltip: 'Open the Study Pack and PDF generator',
+    action: 'study',
+    icon: <BookOpen className="w-4 h-4" />,
+  },
+  {
+    id: 'media-studio',
+    label: 'Media Studio',
+    description: 'Vector diagrams & visuals',
+    tooltip: 'Switch to Media Studio for SVG diagrams and visual synthesis',
+    action: 'media-studio',
+    icon: <ImageIcon className="w-4 h-4" />,
+  },
+];
 
 const THEME_SHORT_LABELS: Record<ThemeId, string> = {
   'ultron-crimson': 'Crimson',
@@ -507,6 +428,8 @@ export const InteractiveFrontPage = React.forwardRef<HTMLDivElement, Interactive
       autoFixOnSend,
       voiceEnabled,
       cardsEnabled,
+      webSearchMode = 'auto',
+      enableTaskPlanning = false,
       onSelectMode,
       onSelectTheme,
       onToggleAutoFix,
@@ -553,9 +476,18 @@ export const InteractiveFrontPage = React.forwardRef<HTMLDivElement, Interactive
       return coreGlowColor || activeThemeMeta.defaultGlow;
     }, [activeVisualMode, coreGlowColor, activeThemeMeta.defaultGlow]);
 
-    const starterTiles = useMemo(
-      () => STARTER_TILES_BY_MODE[activeVisualMode].slice(0, 3),
-      [activeVisualMode],
+    const starterTiles = SMART_CAPABILITY_LAUNCHERS;
+
+    const isLauncherActive = useCallback(
+      (tile: StarterTileDef) => {
+        if (tile.id === 'strong-debate') return outputType === 'chat' && mode === 'debate';
+        if (tile.id === 'adaptive-task-plan') return outputType === 'chat' && enableTaskPlanning;
+        if (tile.id === 'deep-research')
+          return outputType === 'chat' && webSearchMode === 'on' && !enableTaskPlanning && mode !== 'debate';
+        if (tile.id === 'media-studio') return outputType === 'image' || outputType === 'video';
+        return selectedTileId === tile.id;
+      },
+      [enableTaskPlanning, mode, outputType, selectedTileId, webSearchMode],
     );
 
     const activePrefsCount =
@@ -856,17 +788,17 @@ export const InteractiveFrontPage = React.forwardRef<HTMLDivElement, Interactive
             </motion.div>
           )}
 
-          {/* 3-COLUMN INTERACTIVE SUGGESTION SURFACES */}
+          {/* 6 ONE-TAP SMART CAPABILITY LAUNCHERS */}
           <motion.div
             variants={beatVariants}
-            className="w-full grid grid-cols-1 sm:grid-cols-3 gap-2.5 sm:gap-3"
+            className="w-full grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5"
           >
             {starterTiles.map((tile) => (
               <SuggestionTile
-                key={`${activeVisualMode}-${tile.id}`}
+                key={tile.id}
                 tile={tile}
                 accentColor={activeAccentHex}
-                isSelected={selectedTileId === tile.id}
+                isSelected={isLauncherActive(tile)}
                 reducedMotion={prefersReducedMotion}
                 onSelect={handleTileSelect}
               />

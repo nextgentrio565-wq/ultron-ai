@@ -17,6 +17,10 @@ import { redactSensitiveSecrets } from './ledger.ts';
 import { saveMediaBuffer } from './mediaStore.ts';
 import { sanitizeSvgMarkup } from './urlSafety.ts';
 import {
+  composeUltronSystemInstruction,
+  sanitizeUltronIdentity,
+} from './identityKernel.ts';
+import {
   buildToneSystemDirective,
   sanitizeResponseMarkdown,
   sanitizeSpeechText,
@@ -721,7 +725,10 @@ export function buildAdaptiveSystemInstruction(
     sections.push(buildFinalFormatCheckDirective(allowTableForPrompt));
   }
 
-  const systemInstruction = sections.join('\n');
+  const systemInstruction = composeUltronSystemInstruction(sections.join('\n'), {
+    compact: isFastMode,
+    groundingAvailable: options.enableWebGrounding,
+  });
   const budgetReport: ContextBudgetReport = {
     memoriesTotal,
     memoriesSelected: usedMemories.length,
@@ -1532,6 +1539,7 @@ export interface GenerateStudioImageOptions {
   stylePreset?: ImageStylePreset;
   autoEnhance?: boolean;
   signal?: AbortSignal;
+  ownerKey?: string;
   router?: ModelRouter;
   onProgress?: (ev: MediaProgressEvent) => void;
 }
@@ -1770,7 +1778,7 @@ export async function generateStudioImage(
     });
 
     // Store binary image on server cache so Firestore mediaPayload is a compact ~54-char URL
-    const asset = saveMediaBuffer(result.buffer, result.mimeType);
+    const asset = await saveMediaBuffer(result.buffer, result.mimeType, options?.ownerKey);
 
     steps.push({
       id: 'fast',
@@ -1817,6 +1825,7 @@ export interface GenerateStudioVideoOptions {
   motionPreset?: VideoMotionPreset;
   autoEnhance?: boolean;
   signal?: AbortSignal;
+  ownerKey?: string;
   onProgress?: (ev: MediaProgressEvent) => void;
 }
 
@@ -2033,7 +2042,7 @@ export async function generateStudioVideo(
       throw new Error('Video output did not include binary payload.');
     }
 
-    const asset = saveMediaBuffer(videoBuffer, mimeType);
+    const asset = await saveMediaBuffer(videoBuffer, mimeType, options?.ownerKey);
 
     recordDedicatedOperationOutcome({
       provider: 'gemini',
@@ -2619,7 +2628,7 @@ export async function polishUserPrompt(params: {
     },
   );
 
-  const polished = cleanPolishedPromptOutput(exec.data, original);
+  const polished = sanitizeUltronIdentity(cleanPolishedPromptOutput(exec.data, original));
   const changed = polished.replace(/\s+/g, ' ').trim() !== original.replace(/\s+/g, ' ').trim();
 
   return {

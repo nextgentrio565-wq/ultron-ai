@@ -54,7 +54,10 @@ import {
   type RateCheckResult,
   redactSensitiveSecrets,
 } from './server/ledger.ts';
-import { resolveMediaAssetPath } from './server/mediaStore.ts';
+import {
+  type ResolvedMediaAsset,
+  resolveMediaAssetPath,
+} from './server/mediaStore.ts';
 import { isApprovedV1ChatModel } from './server/providers/modelRegistry.ts';
 import type {
   ApprovedModelHealthReport,
@@ -123,7 +126,9 @@ export interface ApiAppDeps {
   generateStudioImage: typeof generateStudioImage;
   generateStudioVideo: typeof generateStudioVideo;
   safeFetchText: typeof safeFetchText;
-  resolveMediaAssetPath: typeof resolveMediaAssetPath;
+  resolveMediaAssetPath: (
+    rawAssetId: string,
+  ) => ResolvedMediaAsset | null | Promise<ResolvedMediaAsset | null>;
   createReadStream: typeof fs.createReadStream;
   getApprovedModelsHealth?: () => ApprovedModelHealthReport[];
   verifyApprovedModels?: (options?: {
@@ -824,6 +829,9 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
     }
   }));
 
+  // Per-caller concurrency lock preventing overlapping background memory reflections from racing
+  const evolveMemoryLocks = new Map<string, Promise<unknown>>();
+
   // Non-blocking Autonomous Self-Learning & Memory Consolidation Endpoint (auth + rate limit enforced BEFORE early return)
   app.post('/api/evolve-memory', jsonSmall, asyncHandler(async (req, res) => {
     const gate = await enforceEndpointGate(
@@ -891,9 +899,19 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
       return;
     }
 
+    const lockKey = gate.caller.key;
+    const previousLock = evolveMemoryLocks.get(lockKey);
     const guard = createRequestAbortGuard(res, timeouts.evolveMs);
-    try {
-      const result = await deps.reflectAndEvolveMemory({
+    const runReflection = async () => {
+      if (previousLock) {
+        try {
+          await previousLock;
+        } catch {
+          // Ignore previous reflection errors before proceeding
+        }
+      }
+      if (guard.clientAborted()) return null;
+      return deps.reflectAndEvolveMemory({
         recentTurns,
         existingMemories,
         mode,
@@ -901,7 +919,14 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
         force,
         signal: guard.signal,
       });
-      if (!guard.clientAborted() && !res.headersSent) {
+    };
+
+    const currentTask = runReflection();
+    evolveMemoryLocks.set(lockKey, currentTask);
+
+    try {
+      const result = await currentTask;
+      if (result && !guard.clientAborted() && !res.headersSent) {
         res.json(result);
       }
     } catch (err) {
@@ -912,6 +937,9 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
       }
       res.status(503).json({ error: sanitizeFriendlyError(err) });
     } finally {
+      if (evolveMemoryLocks.get(lockKey) === currentTask) {
+        evolveMemoryLocks.delete(lockKey);
+      }
       guard.cleanup();
     }
   }));
@@ -1017,7 +1045,7 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
     'time-lapse',
   ]);
 
-  // Serve cached HD image & MP4 binary assets with Range support, auth fail-closed check & rate limiting
+  // Serve cached HD image & MP4 binary assets with tenant isolation, RFC-compliant Range support & FD cleanup
   app.get(
     '/api/media/assets/:assetId',
     asyncHandler(async (req, res) => {
@@ -1030,15 +1058,22 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
       );
       if (!gate) return;
 
-      const resolved = deps.resolveMediaAssetPath(req.params.assetId);
+      const resolved = await deps.resolveMediaAssetPath(req.params.assetId);
       if (!resolved) {
         res.status(404).json({ error: 'Media asset not found.' });
         return;
       }
 
+      // Enforce per-caller tenant isolation when asset ownership metadata is recorded
+      if (resolved.ownerKey && resolved.ownerKey !== gate.caller.key) {
+        res.status(403).json({ error: 'You do not have permission to access this media asset.' });
+        return;
+      }
+
       res.setHeader('X-Content-Type-Options', 'nosniff');
       res.setHeader('Content-Type', resolved.mimeType);
-      res.setHeader('Cache-Control', 'public, max-age=86400, immutable');
+      res.setHeader('Cache-Control', 'private, max-age=86400, immutable');
+      res.setHeader('Vary', 'Authorization');
       res.setHeader('Accept-Ranges', 'bytes');
 
       if (req.query.download === '1') {
@@ -1049,27 +1084,60 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
         );
       }
 
-      const streamErrorListener = (err: Error) => {
-        if (!res.headersSent) {
-          res.status(500).json({ error: 'Error streaming media asset.' });
-        } else if (!res.writableEnded) {
-          try {
-            res.end();
-          } catch {
-            // Ignore socket closure errors
+      const attachStreamLifecycle = (stream: ReturnType<typeof deps.createReadStream>) => {
+        const onStreamError = () => {
+          if (!res.headersSent) {
+            res.status(500).json({ error: 'Error streaming media asset.' });
+          } else if (!res.writableEnded) {
+            try {
+              res.end();
+            } catch {
+              // Ignore socket closure errors
+            }
           }
-        }
+        };
+        stream.on('error', onStreamError);
+        res.on('close', () => {
+          if (!stream.destroyed) {
+            stream.destroy();
+          }
+        });
+        stream.pipe(res);
       };
 
-      const rangeHeader = req.headers.range;
-      if (rangeHeader && /^bytes=\d*-\d*$/.test(rangeHeader)) {
-        const [startStr, endStr] = rangeHeader.replace('bytes=', '').split('-');
-        const start = startStr ? Math.max(0, Number.parseInt(startStr, 10)) : 0;
-        const end = endStr
-          ? Math.min(resolved.size - 1, Number.parseInt(endStr, 10))
-          : resolved.size - 1;
+      const rawRange = req.headers.range;
+      if (typeof rawRange === 'string' && rawRange.trim()) {
+        const rangeMatch = /^bytes=(\d*)-(\d*)$/.exec(rawRange.trim());
+        if (!rangeMatch || (!rangeMatch[1] && !rangeMatch[2])) {
+          res.status(416).setHeader('Content-Range', `bytes */${resolved.size}`).end();
+          return;
+        }
 
-        if (Number.isNaN(start) || Number.isNaN(end) || start > end || start >= resolved.size) {
+        let start: number;
+        let end: number;
+        if (!rangeMatch[1] && rangeMatch[2]) {
+          // Suffix byte range: bytes=-500 -> last 500 bytes
+          const suffixLength = Number.parseInt(rangeMatch[2], 10);
+          if (!Number.isFinite(suffixLength) || suffixLength <= 0 || resolved.size <= 0) {
+            res.status(416).setHeader('Content-Range', `bytes */${resolved.size}`).end();
+            return;
+          }
+          start = Math.max(0, resolved.size - suffixLength);
+          end = resolved.size - 1;
+        } else {
+          start = Number.parseInt(rangeMatch[1], 10);
+          end = rangeMatch[2]
+            ? Math.min(resolved.size - 1, Number.parseInt(rangeMatch[2], 10))
+            : resolved.size - 1;
+        }
+
+        if (
+          !Number.isFinite(start) ||
+          !Number.isFinite(end) ||
+          start < 0 ||
+          start > end ||
+          start >= resolved.size
+        ) {
           res.status(416).setHeader('Content-Range', `bytes */${resolved.size}`).end();
           return;
         }
@@ -1078,15 +1146,13 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
         res.setHeader('Content-Range', `bytes ${start}-${end}/${resolved.size}`);
         res.setHeader('Content-Length', String(end - start + 1));
         const stream = deps.createReadStream(resolved.filePath, { start, end });
-        stream.on('error', streamErrorListener);
-        stream.pipe(res);
+        attachStreamLifecycle(stream);
         return;
       }
 
       res.setHeader('Content-Length', String(resolved.size));
       const stream = deps.createReadStream(resolved.filePath);
-      stream.on('error', streamErrorListener);
-      stream.pipe(res);
+      attachStreamLifecycle(stream);
     }),
   );
 
@@ -1168,6 +1234,7 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
           aspectRatio,
           stylePreset,
           autoEnhance,
+          ownerKey: gate.caller.key,
           signal: guard.signal,
           onProgress: (ev) => sendEvent('progress', ev),
         });
@@ -1204,6 +1271,7 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
         aspectRatio,
         stylePreset,
         autoEnhance,
+        ownerKey: gate.caller.key,
         signal: guard.signal,
       });
       if (!guard.clientAborted() && !res.headersSent) {
@@ -1305,6 +1373,7 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
           aspectRatio,
           motionPreset,
           autoEnhance,
+          ownerKey: gate.caller.key,
           signal: guard.signal,
           onProgress: (ev) => sendEvent('progress', ev),
         });
@@ -1341,6 +1410,7 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
         aspectRatio,
         motionPreset,
         autoEnhance,
+        ownerKey: gate.caller.key,
         signal: guard.signal,
       });
       if (!guard.clientAborted() && !res.headersSent) {

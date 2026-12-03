@@ -48,6 +48,11 @@ export interface CallerVerificationOptions {
   checkRevoked?: boolean;
   expectedProjectId?: string;
   verifier?: FirebaseIdTokenVerifier;
+  /**
+   * Explicit opt-in to allow unauthenticated guest IP fallback when no Authorization header is sent.
+   * Defaults to `false` (fail-closed) on direct `resolveCallerIdentity` calls.
+   */
+  allowGuest?: boolean;
 }
 
 export interface EndpointRateLimitOptions extends CallerVerificationOptions {
@@ -213,7 +218,7 @@ export async function verifyFirebaseIdToken(
   const checkRevoked =
     typeof options?.checkRevoked === 'boolean'
       ? options.checkRevoked
-      : process.env.FIREBASE_CHECK_REVOKED === 'true';
+      : process.env.FIREBASE_CHECK_REVOKED !== 'false';
 
   let decoded: DecodedIdToken;
   if (options?.verifier) {
@@ -223,7 +228,25 @@ export async function verifyFirebaseIdToken(
     if (!app) {
       throw new Error('Firebase Admin SDK is not initialized.');
     }
-    decoded = await getAuth(app).verifyIdToken(trimmed, checkRevoked);
+    try {
+      decoded = await getAuth(app).verifyIdToken(trimmed, checkRevoked);
+    } catch (err: unknown) {
+      const code =
+        typeof err === 'object' && err !== null && 'code' in err
+          ? String((err as { code?: unknown }).code || '')
+          : '';
+      // On Starter-tier Firebase projects without IAM `roles/firebaseauth.viewer`, fall back
+      // to cryptographic signature verification unless strict revocation was explicitly mandated.
+      if (
+        checkRevoked &&
+        process.env.FIREBASE_CHECK_REVOKED !== 'true' &&
+        (code === 'auth/insufficient-permission' || code === 'app/invalid-credential')
+      ) {
+        decoded = await getAuth(app).verifyIdToken(trimmed, false);
+      } else {
+        throw err;
+      }
+    }
   }
 
   // Defense-in-depth strict claims verification beyond SDK defaults
@@ -296,6 +319,16 @@ export async function resolveCallerIdentity(
     }
   }
 
+  if (options?.allowGuest !== true) {
+    return {
+      key: 'auth:required',
+      uid: null,
+      isAuthenticated: false,
+      authFailed: true,
+      authError: 'Authentication required. Please sign in to continue.',
+    };
+  }
+
   const clientIp = extractNormalizedClientIp(req);
   const rawSession = (req.header('x-ultron-session') || '').trim();
   const safeSession =
@@ -322,15 +355,31 @@ function getOrCreateRecord(
   }
 
   if (store.buckets.size >= maxBuckets) {
+    // 1. Sweep all expired buckets across the store first
     const cutoff = now - store.windowMs;
     for (const [candidateKey, record] of store.buckets.entries()) {
       record.requestTimestamps = record.requestTimestamps.filter((ts) => ts > cutoff);
       if (record.requestTimestamps.length === 0 && record.updatedAt <= cutoff) {
         store.buckets.delete(candidateKey);
       }
-      if (store.buckets.size < maxBuckets) break;
     }
-    // Never evict active records whose timestamps are still within the active window (prevents quota-reset bypass).
+
+    // 2. If still saturated and an authenticated user arrives, LRU-evict the oldest guest IP bucket
+    //    so anonymous IP-flood traffic can never DoS authenticated accounts with global 429s.
+    if (store.buckets.size >= maxBuckets && key.startsWith('uid:')) {
+      let oldestGuestKey: string | null = null;
+      let oldestUpdatedAt = Number.POSITIVE_INFINITY;
+      for (const [candidateKey, record] of store.buckets.entries()) {
+        if (candidateKey.startsWith('guest:ip:') && record.updatedAt < oldestUpdatedAt) {
+          oldestUpdatedAt = record.updatedAt;
+          oldestGuestKey = candidateKey;
+        }
+      }
+      if (oldestGuestKey) {
+        store.buckets.delete(oldestGuestKey);
+      }
+    }
+
     if (store.buckets.size >= maxBuckets) {
       return null;
     }
@@ -361,7 +410,10 @@ export async function consumeEndpointRateLimit(
   const windowMs = options.windowMs ?? RATE_WINDOW_MS;
   const maxRequests = Math.max(1, Math.trunc(options.maxRequests));
   const maxBuckets = Math.max(1, Math.trunc(options.maxBuckets ?? MAX_BUCKETS_PER_ENDPOINT));
-  const caller = await resolveCallerIdentity(req, options);
+  const caller = await resolveCallerIdentity(req, {
+    ...options,
+    allowGuest: options.allowGuest ?? true,
+  });
   if (caller.authFailed) {
     return {
       ok: false,

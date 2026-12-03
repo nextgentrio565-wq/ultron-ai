@@ -14,6 +14,7 @@ import {
   parseDataUrlOrBase64,
   validateImageBuffer,
 } from '../attachmentIngestion.ts';
+import { composeUltronSystemInstruction } from '../identityKernel.ts';
 import {
   type AdapterCapabilities,
   type FetchLike,
@@ -473,8 +474,12 @@ async function streamOpenAICompatibleChat(
   let observedUpstreamModel: string | undefined;
 
   const userPrompt = opts.req.prompt ?? opts.req.userPrompt ?? '';
-  const messages = formatMessagesForOpenAI(
+  const effectiveSystemInstruction = composeUltronSystemInstruction(
     opts.req.systemInstruction,
+    { compact: opts.req.lowLatency },
+  );
+  const messages = formatMessagesForOpenAI(
+    effectiveSystemInstruction,
     opts.req.history,
     userPrompt,
   );
@@ -842,8 +847,12 @@ export class GeminiAdapter implements LLMProviderAdapter {
     ) as Content[];
 
     const isGemini4 = requestedModel.startsWith('gemini-4');
+    const effectiveSystemInstruction = composeUltronSystemInstruction(
+      req.systemInstruction,
+      { compact: req.lowLatency },
+    );
     const config: Record<string, unknown> = {
-      systemInstruction: req.systemInstruction,
+      systemInstruction: effectiveSystemInstruction,
       ...(isGemini4 ? {} : { temperature: req.temperature ?? (req.lowLatency ? 0.25 : 0.35) }),
     };
 
@@ -1118,8 +1127,12 @@ export class AnthropicAdapter implements LLMProviderAdapter {
     ).replace(/\/+$/, '');
 
     const userPrompt = req.prompt ?? req.userPrompt ?? '';
-    const { system, messages } = formatMessagesForAnthropic(
+    const effectiveSystemInstruction = composeUltronSystemInstruction(
       req.systemInstruction,
+      { compact: req.lowLatency },
+    );
+    const { system, messages } = formatMessagesForAnthropic(
+      effectiveSystemInstruction,
       req.history,
       userPrompt,
     );

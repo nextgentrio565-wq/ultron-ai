@@ -10,6 +10,11 @@ import {
   makeModelKey,
 } from './modelRegistry.ts';
 import {
+  composeUltronSystemInstruction,
+  createStreamingIdentitySanitizer,
+  sanitizeUltronIdentity,
+} from '../identityKernel.ts';
+import {
   type ApprovedModelHealthReport,
   type AuxiliaryTextOperationKind,
   type CapabilityKey,
@@ -153,7 +158,8 @@ const REPEATED_FAILURE_COOLDOWN_MS = 15_000;
 const MODEL_NOT_FOUND_COOLDOWN_MS = 300_000; // 5 minutes model-isolated cooldown
 const VERIFICATION_PROBE_CACHE_TTL_MS = 60_000;
 const VERIFICATION_PROBE_TIMEOUT_MS = 10_000;
-const TELEMETRY_MAX_RECORDS = 240;
+const TELEMETRY_MAX_RECORDS = 500;
+const MODEL_HEALTH_MAX_ENTRIES = 200;
 const TELEMETRY_FRESHNESS_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
 const TELEMETRY_MIN_SAMPLES_FOR_ROUTING = 3;
 
@@ -247,6 +253,22 @@ export class ModelRouter {
 
   getAdapter(id: ProviderId): LLMProviderAdapter {
     return this.adapters[id];
+  }
+
+  /**
+   * Bounded LRU insertion into `modelHealth` (capped at MODEL_HEALTH_MAX_ENTRIES = 200)
+   * so long-running servers never leak memory across dynamic model slugs.
+   */
+  private setModelHealthEntry(key: string, value: InternalModelHealthState): void {
+    if (this.modelHealth.has(key)) {
+      this.modelHealth.delete(key);
+    } else if (this.modelHealth.size >= MODEL_HEALTH_MAX_ENTRIES) {
+      const oldestKey = this.modelHealth.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.modelHealth.delete(oldestKey);
+      }
+    }
+    this.modelHealth.set(key, value);
   }
 
   getAllowedChatModelKeys(): ReadonlySet<string> | null {
@@ -408,7 +430,7 @@ export class ModelRouter {
     state.recentServerErrorModels.delete(requestedModel);
 
     const modelKey = makeModelKey(id, requestedModel);
-    this.modelHealth.set(modelKey, {
+    this.setModelHealthEntry(modelKey, {
       consecutiveFailures: 0,
       cooldownUntil: 0,
       lastLatencyMs: latencyMs,
@@ -530,7 +552,7 @@ export class ModelRouter {
       mState.lastErrorCode = code;
       mState.lastErrorAt = currentNow;
       mState.cooldownUntil = currentNow + MODEL_NOT_FOUND_COOLDOWN_MS;
-      this.modelHealth.set(modelKey, mState);
+      this.setModelHealthEntry(modelKey, mState);
 
       this.registry.updateModelVerification({
         modelId: requestedModel,
@@ -549,7 +571,7 @@ export class ModelRouter {
       mState.lastErrorCode = code;
       mState.lastErrorAt = currentNow;
       mState.cooldownUntil = currentNow + MODEL_NOT_FOUND_COOLDOWN_MS;
-      this.modelHealth.set(modelKey, mState);
+      this.setModelHealthEntry(modelKey, mState);
 
       this.registry.updateModelVerification({
         modelId: requestedModel,
@@ -569,7 +591,7 @@ export class ModelRouter {
       mState.lastErrorCode = code;
       mState.lastErrorAt = currentNow;
       mState.cooldownUntil = currentNow + RATE_LIMIT_COOLDOWN_MS * 2;
-      this.modelHealth.set(modelKey, mState);
+      this.setModelHealthEntry(modelKey, mState);
 
       this.registry.updateModelVerification({
         modelId: requestedModel,
@@ -595,7 +617,7 @@ export class ModelRouter {
       mState.lastErrorCode = code;
       mState.lastErrorAt = currentNow;
       mState.cooldownUntil = currentNow + waitMs;
-      this.modelHealth.set(modelKey, mState);
+      this.setModelHealthEntry(modelKey, mState);
 
       this.registry.updateModelVerification({
         modelId: requestedModel,
@@ -622,7 +644,7 @@ export class ModelRouter {
       mState.lastErrorCode = code;
       mState.lastErrorAt = currentNow;
       mState.cooldownUntil = currentNow + 60_000;
-      this.modelHealth.set(modelKey, mState);
+      this.setModelHealthEntry(modelKey, mState);
 
       this.registry.updateModelVerification({
         modelId: requestedModel,
@@ -646,7 +668,7 @@ export class ModelRouter {
       if (modelCooldownMs > 0) {
         mState.cooldownUntil = currentNow + modelCooldownMs;
       }
-      this.modelHealth.set(modelKey, mState);
+      this.setModelHealthEntry(modelKey, mState);
 
       state.consecutiveFailures += 1;
       state.consecutiveNetworkErrors += 1;
@@ -681,7 +703,7 @@ export class ModelRouter {
       if (modelCooldownMs > 0) {
         mState.cooldownUntil = currentNow + modelCooldownMs;
       }
-      this.modelHealth.set(modelKey, mState);
+      this.setModelHealthEntry(modelKey, mState);
 
       if (code === 'server_error') {
         state.recentServerErrorModels.set(requestedModel, currentNow);
@@ -1021,7 +1043,7 @@ export class ModelRouter {
         if (mState && currentNow >= mState.cooldownUntil) {
           mState.cooldownUntil = 0;
           mState.consecutiveFailures = 0;
-          this.modelHealth.set(mKey, mState);
+          this.setModelHealthEntry(mKey, mState);
         }
         if (entry.cooldownUntil > 0 && currentNow >= entry.cooldownUntil) {
           entry.cooldownUntil = 0;
@@ -1335,16 +1357,18 @@ export class ModelRouter {
           const requestedWebSearch =
             opts.enableWebGrounding ?? candidate.useWebSearch ?? baseReq.useWebSearch;
           const effectiveWebSearch = Boolean(adapterSupportsGrounding && requestedWebSearch);
-          let effectiveSystemInstruction = baseReq.systemInstruction;
-          if (!effectiveWebSearch && effectiveSystemInstruction.includes('LIVE WEB GROUNDING')) {
-            effectiveSystemInstruction = effectiveSystemInstruction
-              .replace(
-                /\nLIVE WEB GROUNDING[^\n]*\n(?:-[^\n]*\n?)*/g,
-                '\nLIVE WEB GROUNDING UNAVAILABLE:\nLive web search is not available on this model. Do not output search queries or tool-call JSON; answer directly in plain prose and clearly state any uncertainty on recent dates or versions.\n',
-              );
-          }
+          const effectiveSystemInstruction = composeUltronSystemInstruction(
+            baseReq.systemInstruction,
+            {
+              groundingAvailable: effectiveWebSearch,
+              compact: opts.lowLatency ?? candidate.lowLatency ?? baseReq.lowLatency,
+            },
+          );
 
-          const streamRes = await adapter.streamChat(
+          const identitySanitizer = createStreamingIdentitySanitizer();
+          let sanitizedFullSoFar = '';
+
+          const rawStreamRes = await adapter.streamChat(
             {
               ...baseReq,
               systemInstruction: effectiveSystemInstruction,
@@ -1357,9 +1381,13 @@ export class ModelRouter {
               signal: attemptController.signal,
             },
             {
-              onDelta: (piece, fullSoFar) => {
+              onDelta: (piece) => {
                 emittedChunks = true;
-                opts.onDelta?.(piece, fullSoFar);
+                const cleanPiece = identitySanitizer.push(piece);
+                if (cleanPiece) {
+                  sanitizedFullSoFar += cleanPiece;
+                  opts.onDelta?.(cleanPiece, sanitizedFullSoFar);
+                }
               },
               onReasoning: (thought) => {
                 opts.onReasoning?.(thought);
@@ -1369,6 +1397,18 @@ export class ModelRouter {
               },
             },
           );
+
+          const flushedTail = identitySanitizer.flush();
+          if (flushedTail) {
+            emittedChunks = true;
+            sanitizedFullSoFar += flushedTail;
+            opts.onDelta?.(flushedTail, sanitizedFullSoFar);
+          }
+
+          const streamRes: ProviderStreamResult = {
+            ...rawStreamRes,
+            text: sanitizeUltronIdentity(rawStreamRes.text),
+          };
 
           const latencyMs = streamRes.latencyMs ?? Math.max(1, this.now() - attemptStart);
           const verifiedCap: CapabilityKey = effectiveWebSearch
@@ -1598,7 +1638,7 @@ export class ModelRouter {
         if (mState && currentNow >= mState.cooldownUntil) {
           mState.cooldownUntil = 0;
           mState.consecutiveFailures = 0;
-          this.modelHealth.set(mKey, mState);
+          this.setModelHealthEntry(mKey, mState);
         }
         if (entry.cooldownUntil > 0 && currentNow >= entry.cooldownUntil) {
           entry.cooldownUntil = 0;
@@ -1738,10 +1778,12 @@ export class ModelRouter {
       parentSignal?.addEventListener('abort', onOuterAbort, { once: true });
 
       try {
-        const effectiveSystem =
+        const effectiveSystem = composeUltronSystemInstruction(
           candidate.provider !== 'gemini' && request.nonGeminiSystemInstruction
             ? request.nonGeminiSystemInstruction
-            : request.systemInstruction;
+            : request.systemInstruction,
+          { compact: true },
+        );
 
         const streamRes = await adapter.streamChat(
           {
@@ -1772,7 +1814,7 @@ export class ModelRouter {
           });
         }
 
-        const rawText = streamRes.text;
+        const rawText = sanitizeUltronIdentity(streamRes.text);
         const parsedData = options?.parseOutput
           ? options.parseOutput(rawText, candidate.provider, candidate.model)
           : (rawText as unknown as T);

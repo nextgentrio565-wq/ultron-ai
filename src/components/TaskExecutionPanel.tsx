@@ -41,6 +41,62 @@ export interface TaskExecutionPanelProps {
   ) => Promise<void>;
 }
 
+interface StatusToneStyle {
+  backgroundColor: string;
+  borderColor: string;
+  color: string;
+  pulse?: boolean;
+}
+
+function getStatusTone(status: TaskStepUI['status'] | TaskPlanUI['status']): StatusToneStyle {
+  switch (status) {
+    case 'completed':
+      return {
+        backgroundColor: 'rgba(16, 185, 129, 0.12)',
+        borderColor: 'rgba(16, 185, 129, 0.34)',
+        color: '#10B981',
+      };
+    case 'running':
+      return {
+        backgroundColor: 'rgba(14, 165, 233, 0.12)',
+        borderColor: 'rgba(14, 165, 233, 0.38)',
+        color: '#0EA5E9',
+        pulse: true,
+      };
+    case 'waiting_approval':
+      return {
+        backgroundColor: 'rgba(245, 158, 11, 0.14)',
+        borderColor: 'rgba(245, 158, 11, 0.4)',
+        color: '#D97706',
+      };
+    case 'unknown_outcome':
+      return {
+        backgroundColor: 'rgba(244, 63, 94, 0.14)',
+        borderColor: 'rgba(244, 63, 94, 0.42)',
+        color: '#E11D48',
+      };
+    case 'failed':
+      return {
+        backgroundColor: 'rgba(239, 68, 68, 0.12)',
+        borderColor: 'rgba(239, 68, 68, 0.36)',
+        color: '#EF4444',
+      };
+    case 'paused':
+      return {
+        backgroundColor: 'rgba(234, 179, 8, 0.12)',
+        borderColor: 'rgba(234, 179, 8, 0.38)',
+        color: '#CA8A04',
+      };
+    case 'cancelled':
+    default:
+      return {
+        backgroundColor: 'var(--bg-elevated)',
+        borderColor: 'var(--border-subtle)',
+        color: 'var(--text-muted)',
+      };
+  }
+}
+
 export const TaskExecutionPanel: React.FC<TaskExecutionPanelProps> = ({
   plan,
   capabilityBadges,
@@ -62,27 +118,7 @@ export const TaskExecutionPanel: React.FC<TaskExecutionPanelProps> = ({
   const badges = capabilityBadges ?? plan.capabilityBadges ?? [];
   const isTerminal =
     plan.status === 'completed' || plan.status === 'failed' || plan.status === 'cancelled';
-
-  const getStatusColor = (status: TaskStepUI['status'] | TaskPlanUI['status']) => {
-    switch (status) {
-      case 'completed':
-        return 'text-emerald-400 border-emerald-500/30 bg-emerald-500/10';
-      case 'running':
-        return 'text-sky-400 border-sky-500/30 bg-sky-500/10 animate-pulse';
-      case 'waiting_approval':
-        return 'text-amber-400 border-amber-500/30 bg-amber-500/10';
-      case 'unknown_outcome':
-        return 'text-rose-400 border-rose-500/30 bg-rose-500/10';
-      case 'failed':
-        return 'text-red-400 border-red-500/30 bg-red-500/10';
-      case 'paused':
-        return 'text-yellow-400 border-yellow-500/30 bg-yellow-500/10';
-      case 'cancelled':
-        return 'text-slate-400 border-slate-500/30 bg-slate-500/10';
-      default:
-        return 'text-slate-400 border-slate-700 bg-slate-800/40';
-    }
-  };
+  const planTone = getStatusTone(plan.status);
 
   const handlePlanAction = async (label: string, fn: () => Promise<void> | void) => {
     setPanelError(null);
@@ -109,29 +145,56 @@ export const TaskExecutionPanel: React.FC<TaskExecutionPanelProps> = ({
   };
 
   return (
-    <div
+    <section
       data-testid="task-execution-panel"
-      className="my-4 rounded-xl border border-slate-800 bg-slate-900/85 p-4 text-slate-100 shadow-xl backdrop-blur-md"
+      aria-label="Adaptive Task Execution"
+      className="my-4 rounded-2xl border p-4 sm:p-5 ultron-studio-card backdrop-blur-md"
+      style={{
+        backgroundColor: 'var(--bg-surface)',
+        borderColor: 'var(--border-strong)',
+        color: 'var(--text-primary)',
+      }}
     >
       {/* Header & Lifecycle Controls */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
+      <div
+        className="flex flex-wrap items-center justify-between gap-2.5 border-b pb-3.5"
+        style={{ borderColor: 'var(--border-subtle)' }}
+      >
         <div className="min-w-0">
           <div className="flex items-center gap-2">
-            <span className="text-xs font-semibold uppercase tracking-wider text-rose-500">
+            <span
+              className="font-mono text-[10.5px] font-semibold uppercase tracking-[0.14em]"
+              style={{ color: 'var(--accent-primary)' }}
+            >
               Adaptive Task Execution
             </span>
             {typeof plan.planVersion === 'number' && (
-              <span className="text-[10px] font-mono text-slate-500">v{plan.planVersion}</span>
+              <span
+                className="text-[10.5px] font-mono tabular-nums"
+                style={{ color: 'var(--text-muted)' }}
+              >
+                v{plan.planVersion}
+              </span>
             )}
           </div>
-          <h3 className="mt-0.5 text-sm font-medium text-slate-200 truncate">{plan.goal}</h3>
+          <h3
+            className="mt-0.5 font-display text-sm sm:text-[15px] font-semibold truncate"
+            style={{ color: 'var(--text-primary)' }}
+          >
+            {plan.goal}
+          </h3>
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
           <span
-            className={`text-xs px-2.5 py-0.5 rounded-full border font-mono ${getStatusColor(
-              plan.status,
-            )}`}
+            className={`text-[11px] px-2.5 py-1 rounded-lg border font-mono font-medium ${
+              planTone.pulse ? 'animate-pulse' : ''
+            }`}
+            style={{
+              backgroundColor: planTone.backgroundColor,
+              borderColor: planTone.borderColor,
+              color: planTone.color,
+            }}
           >
             {plan.status.replace('_', ' ')}
           </span>
@@ -141,7 +204,12 @@ export const TaskExecutionPanel: React.FC<TaskExecutionPanelProps> = ({
               type="button"
               disabled={Boolean(busyPlanAction)}
               onClick={() => void handlePlanAction('pause', () => onPauseTask(plan.taskId))}
-              className="text-xs text-yellow-300 hover:text-yellow-200 transition-colors px-2.5 py-1 rounded bg-yellow-500/10 border border-yellow-500/30 hover:bg-yellow-500/20 disabled:opacity-50 cursor-pointer"
+              className="min-h-[36px] sm:min-h-[30px] text-xs font-medium px-2.5 py-1 rounded-lg border transition-colors disabled:opacity-50 cursor-pointer touch-manipulation"
+              style={{
+                backgroundColor: 'rgba(234, 179, 8, 0.12)',
+                borderColor: 'rgba(234, 179, 8, 0.34)',
+                color: '#CA8A04',
+              }}
             >
               Pause
             </button>
@@ -152,7 +220,12 @@ export const TaskExecutionPanel: React.FC<TaskExecutionPanelProps> = ({
               type="button"
               disabled={Boolean(busyPlanAction)}
               onClick={() => void handlePlanAction('resume', () => onResumeTask(plan.taskId))}
-              className="text-xs text-emerald-300 hover:text-emerald-200 transition-colors px-2.5 py-1 rounded bg-emerald-500/15 border border-emerald-500/30 hover:bg-emerald-500/25 disabled:opacity-50 cursor-pointer"
+              className="min-h-[36px] sm:min-h-[30px] text-xs font-medium px-2.5 py-1 rounded-lg border transition-colors disabled:opacity-50 cursor-pointer touch-manipulation"
+              style={{
+                backgroundColor: 'rgba(16, 185, 129, 0.14)',
+                borderColor: 'rgba(16, 185, 129, 0.36)',
+                color: '#10B981',
+              }}
             >
               Resume
             </button>
@@ -163,7 +236,12 @@ export const TaskExecutionPanel: React.FC<TaskExecutionPanelProps> = ({
               type="button"
               disabled={Boolean(busyPlanAction)}
               onClick={() => void handlePlanAction('cancel', () => onCancelTask(plan.taskId))}
-              className="text-xs text-slate-400 hover:text-red-400 transition-colors px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-50 cursor-pointer"
+              className="min-h-[36px] sm:min-h-[30px] text-xs font-medium px-2.5 py-1 rounded-lg border transition-colors disabled:opacity-50 cursor-pointer touch-manipulation hover:border-red-500/40 hover:text-red-500"
+              style={{
+                backgroundColor: 'var(--bg-elevated)',
+                borderColor: 'var(--border-subtle)',
+                color: 'var(--text-secondary)',
+              }}
             >
               Cancel
             </button>
@@ -173,18 +251,31 @@ export const TaskExecutionPanel: React.FC<TaskExecutionPanelProps> = ({
 
       {/* Active Capability Badges */}
       {badges.length > 0 && (
-        <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+        <div className="mt-3 flex flex-wrap items-center gap-1.5">
           {badges.map((b) => (
             <span
               key={b.capability}
               title={b.reason || b.label}
-              className={`text-[10.5px] px-2 py-0.5 rounded-md border font-medium ${
+              className="text-[11px] px-2 py-0.5 rounded-md border font-medium"
+              style={
                 !b.supported
-                  ? 'border-red-500/30 bg-red-950/30 text-red-300'
+                  ? {
+                      borderColor: 'rgba(239, 68, 68, 0.35)',
+                      backgroundColor: 'rgba(239, 68, 68, 0.1)',
+                      color: '#EF4444',
+                    }
                   : b.active
-                    ? 'border-sky-500/30 bg-sky-950/30 text-sky-300'
-                    : 'border-slate-800 bg-slate-900 text-slate-400'
-              }`}
+                    ? {
+                        borderColor: 'var(--accent-border)',
+                        backgroundColor: 'var(--accent-soft)',
+                        color: 'var(--accent-primary)',
+                      }
+                    : {
+                        borderColor: 'var(--border-subtle)',
+                        backgroundColor: 'var(--bg-elevated)',
+                        color: 'var(--text-muted)',
+                      }
+              }
             >
               {b.label}
               {!b.supported ? ' (Unsupported)' : ''}
@@ -194,29 +285,45 @@ export const TaskExecutionPanel: React.FC<TaskExecutionPanelProps> = ({
       )}
 
       {plan.pauseReason && plan.status === 'paused' && (
-        <div className="mt-2.5 rounded-lg border border-yellow-500/30 bg-yellow-950/20 px-3 py-2 text-xs text-yellow-300">
+        <div
+          className="mt-3 rounded-xl border px-3 py-2 text-xs"
+          style={{
+            borderColor: 'rgba(234, 179, 8, 0.36)',
+            backgroundColor: 'rgba(234, 179, 8, 0.1)',
+            color: '#CA8A04',
+          }}
+        >
           Paused: {plan.pauseReason}
         </div>
       )}
 
       {panelError && (
-        <div className="mt-2.5 flex items-center justify-between gap-2 rounded-lg border border-red-500/30 bg-red-950/30 px-3 py-2 text-xs text-red-300">
+        <div
+          role="alert"
+          className="mt-3 flex items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs"
+          style={{
+            borderColor: 'rgba(239, 68, 68, 0.36)',
+            backgroundColor: 'rgba(239, 68, 68, 0.1)',
+            color: '#EF4444',
+          }}
+        >
           <span>{panelError}</span>
           <button
             type="button"
             onClick={() => setPanelError(null)}
-            className="text-[11px] underline hover:text-red-200 cursor-pointer"
+            className="text-[11px] font-medium underline cursor-pointer shrink-0"
           >
             Dismiss
           </button>
         </div>
       )}
 
-      {/* Steps List */}
-      <div className="mt-4 space-y-3">
+      {/* Steps Timeline */}
+      <div className="mt-4 space-y-2.5">
         {plan.steps.map((step, idx) => {
           const isStepBusy = busyStepId === step.id;
           const isEditing = editingStepId === step.id;
+          const stepTone = getStatusTone(step.status);
           const canModify =
             Boolean(onModifyStep) &&
             !isTerminal &&
@@ -226,36 +333,70 @@ export const TaskExecutionPanel: React.FC<TaskExecutionPanelProps> = ({
           const hasValidToken =
             typeof step.approvalToken === 'string' && step.approvalToken.startsWith('appr_');
 
+          const stepContainerBorder =
+            step.status === 'running'
+              ? 'rgba(14, 165, 233, 0.42)'
+              : step.status === 'waiting_approval'
+                ? 'rgba(245, 158, 11, 0.45)'
+                : step.status === 'unknown_outcome'
+                  ? 'rgba(244, 63, 94, 0.45)'
+                  : 'var(--border-subtle)';
+
+          const stepContainerBg =
+            step.status === 'running'
+              ? 'rgba(14, 165, 233, 0.06)'
+              : step.status === 'waiting_approval'
+                ? 'rgba(245, 158, 11, 0.06)'
+                : step.status === 'unknown_outcome'
+                  ? 'rgba(244, 63, 94, 0.06)'
+                  : 'var(--bg-elevated)';
+
           return (
             <div
               key={step.id}
-              className={`rounded-lg border p-3 transition-all ${
-                step.status === 'running'
-                  ? 'border-sky-500/50 bg-sky-950/20'
-                  : step.status === 'waiting_approval'
-                    ? 'border-amber-500/50 bg-amber-950/20'
-                    : step.status === 'unknown_outcome'
-                      ? 'border-rose-500/50 bg-rose-950/20'
-                      : 'border-slate-800 bg-slate-950/40'
-              }`}
+              className="rounded-xl border p-3.5 transition-colors"
+              style={{
+                borderColor: stepContainerBorder,
+                backgroundColor: stepContainerBg,
+              }}
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2 min-w-0">
-                  <span className="text-xs font-mono text-slate-500">
+                <div className="flex flex-wrap items-center gap-2 min-w-0">
+                  <span
+                    className="text-xs font-mono tabular-nums"
+                    style={{ color: 'var(--text-muted)' }}
+                  >
                     {String(idx + 1).padStart(2, '0')}
                   </span>
-                  <span className="text-sm font-medium text-slate-200">{step.title}</span>
                   <span
-                    className={`text-[10px] px-1.5 py-0.5 rounded uppercase font-mono tracking-wider ${
+                    className="text-sm font-medium"
+                    style={{ color: 'var(--text-primary)' }}
+                  >
+                    {step.title}
+                  </span>
+                  <span
+                    className="text-[10px] px-1.5 py-0.5 rounded-md border uppercase font-mono tracking-wider"
+                    style={
                       step.risk === 'consequential'
-                        ? 'bg-amber-500/10 text-amber-400 border border-amber-500/20'
-                        : 'bg-slate-800 text-slate-400'
-                    }`}
+                        ? {
+                            backgroundColor: 'rgba(245, 158, 11, 0.12)',
+                            borderColor: 'rgba(245, 158, 11, 0.34)',
+                            color: '#D97706',
+                          }
+                        : {
+                            backgroundColor: 'var(--bg-input)',
+                            borderColor: 'var(--border-subtle)',
+                            color: 'var(--text-muted)',
+                          }
+                    }
                   >
                     {step.risk}
                   </span>
                   {step.actionType && (
-                    <span className="text-[10px] font-mono text-slate-500">
+                    <span
+                      className="text-[10.5px] font-mono"
+                      style={{ color: 'var(--text-muted)' }}
+                    >
                       [{step.actionType}]
                     </span>
                   )}
@@ -270,15 +411,25 @@ export const TaskExecutionPanel: React.FC<TaskExecutionPanelProps> = ({
                         setEditTitle(step.title);
                         setEditDescription(step.description);
                       }}
-                      className="text-[11px] px-2 py-0.5 rounded border border-slate-700 bg-slate-800/80 text-slate-300 hover:bg-slate-700 cursor-pointer"
+                      className="min-h-[32px] sm:min-h-[26px] text-[11px] font-medium px-2.5 py-0.5 rounded-lg border transition-colors cursor-pointer touch-manipulation hover:border-[var(--border-strong)]"
+                      style={{
+                        borderColor: 'var(--border-subtle)',
+                        backgroundColor: 'var(--bg-input)',
+                        color: 'var(--text-secondary)',
+                      }}
                     >
                       Modify
                     </button>
                   )}
                   <span
-                    className={`text-xs px-2 py-0.5 rounded border font-mono ${getStatusColor(
-                      step.status,
-                    )}`}
+                    className={`text-[11px] px-2 py-0.5 rounded-md border font-mono ${
+                      stepTone.pulse ? 'animate-pulse' : ''
+                    }`}
+                    style={{
+                      backgroundColor: stepTone.backgroundColor,
+                      borderColor: stepTone.borderColor,
+                      color: stepTone.color,
+                    }}
                   >
                     {step.status.replace('_', ' ')}
                   </span>
@@ -286,26 +437,43 @@ export const TaskExecutionPanel: React.FC<TaskExecutionPanelProps> = ({
               </div>
 
               {isEditing && onModifyStep ? (
-                <div className="mt-2.5 space-y-2 rounded-lg border border-slate-700 bg-slate-900/90 p-2.5">
+                <div
+                  className="mt-2.5 space-y-2 rounded-xl border p-3"
+                  style={{
+                    borderColor: 'var(--border-strong)',
+                    backgroundColor: 'var(--bg-surface-solid)',
+                  }}
+                >
                   <input
                     type="text"
                     value={editTitle}
                     onChange={(e) => setEditTitle(e.target.value)}
                     placeholder="Step title"
-                    className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-slate-100"
+                    className="w-full rounded-lg border px-2.5 py-1.5 text-xs"
+                    style={{
+                      borderColor: 'var(--border-subtle)',
+                      backgroundColor: 'var(--bg-input)',
+                      color: 'var(--text-primary)',
+                    }}
                   />
                   <textarea
                     rows={2}
                     value={editDescription}
                     onChange={(e) => setEditDescription(e.target.value)}
                     placeholder="Step description"
-                    className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-slate-100"
+                    className="w-full rounded-lg border px-2.5 py-1.5 text-xs"
+                    style={{
+                      borderColor: 'var(--border-subtle)',
+                      backgroundColor: 'var(--bg-input)',
+                      color: 'var(--text-primary)',
+                    }}
                   />
                   <div className="flex items-center justify-end gap-2">
                     <button
                       type="button"
                       onClick={() => setEditingStepId(null)}
-                      className="px-2.5 py-1 rounded text-xs text-slate-400 hover:text-slate-200 cursor-pointer"
+                      className="min-h-[34px] px-2.5 py-1 rounded-lg text-xs cursor-pointer touch-manipulation"
+                      style={{ color: 'var(--text-muted)' }}
                     >
                       Cancel
                     </button>
@@ -321,35 +489,57 @@ export const TaskExecutionPanel: React.FC<TaskExecutionPanelProps> = ({
                           setEditingStepId(null);
                         })
                       }
-                      className="px-3 py-1 rounded bg-sky-600 hover:bg-sky-500 text-xs font-semibold text-white disabled:opacity-50 cursor-pointer"
+                      className="min-h-[34px] px-3 py-1 rounded-lg text-xs font-semibold disabled:opacity-50 cursor-pointer touch-manipulation ultron-mentor-cta"
                     >
                       Save Step (Bumps Plan Version)
                     </button>
                   </div>
                 </div>
               ) : (
-                <p className="mt-1.5 text-xs text-slate-400">{step.description}</p>
+                <p
+                  className="mt-1.5 text-xs leading-relaxed"
+                  style={{ color: 'var(--text-secondary)' }}
+                >
+                  {step.description}
+                </p>
               )}
 
               {step.error && (
-                <div className="mt-2 text-xs text-red-400 bg-red-950/30 border border-red-500/20 p-2 rounded">
+                <div
+                  className="mt-2.5 text-xs border p-2.5 rounded-xl"
+                  style={{
+                    color: '#EF4444',
+                    backgroundColor: 'rgba(239, 68, 68, 0.08)',
+                    borderColor: 'rgba(239, 68, 68, 0.28)',
+                  }}
+                >
                   Error: {step.error}
                 </div>
               )}
 
               {step.result && (
-                <div className="mt-2 text-xs text-emerald-400 bg-emerald-950/30 border border-emerald-500/20 p-2 rounded font-mono whitespace-pre-wrap">
+                <div
+                  className="mt-2.5 text-xs border p-2.5 rounded-xl font-mono whitespace-pre-wrap leading-relaxed"
+                  style={{
+                    color: 'var(--text-primary)',
+                    backgroundColor: 'rgba(16, 185, 129, 0.08)',
+                    borderColor: 'rgba(16, 185, 129, 0.28)',
+                  }}
+                >
                   {step.result}
                 </div>
               )}
 
               {/* Server-Authoritative Consequential Step Approval Gate */}
               {step.status === 'waiting_approval' && (
-                <div className="mt-3 flex flex-wrap items-center gap-2 pt-2 border-t border-amber-500/20">
-                  <span className="text-xs text-amber-300">
+                <div
+                  className="mt-3 flex flex-wrap items-center gap-2.5 pt-3 border-t"
+                  style={{ borderColor: 'rgba(245, 158, 11, 0.26)' }}
+                >
+                  <span className="text-xs font-medium" style={{ color: '#D97706' }}>
                     Consequential action ({step.actionType || 'action'}) requires explicit server-verified approval.
                   </span>
-                  <div className="ml-auto flex items-center gap-2">
+                  <div className="ml-auto flex flex-wrap items-center gap-2">
                     {hasValidToken && (
                       <button
                         type="button"
@@ -365,7 +555,7 @@ export const TaskExecutionPanel: React.FC<TaskExecutionPanelProps> = ({
                             );
                           })
                         }
-                        className="px-3 py-1 bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-xs rounded transition-colors disabled:opacity-50 cursor-pointer"
+                        className="min-h-[38px] sm:min-h-[32px] px-3.5 py-1.5 bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-xs rounded-lg transition-colors disabled:opacity-50 cursor-pointer touch-manipulation"
                       >
                         {isStepBusy ? 'Executing…' : 'Approve & Execute'}
                       </button>
@@ -383,7 +573,12 @@ export const TaskExecutionPanel: React.FC<TaskExecutionPanelProps> = ({
                           );
                         })
                       }
-                      className="px-3 py-1 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs rounded transition-colors disabled:opacity-50 cursor-pointer"
+                      className="min-h-[38px] sm:min-h-[32px] px-3 py-1.5 border text-xs font-medium rounded-lg transition-colors disabled:opacity-50 cursor-pointer touch-manipulation hover:border-[var(--border-strong)]"
+                      style={{
+                        backgroundColor: 'var(--bg-input)',
+                        borderColor: 'var(--border-subtle)',
+                        color: 'var(--text-primary)',
+                      }}
                     >
                       {hasValidToken ? 'Refresh Approval' : 'Request Approval Token'}
                     </button>
@@ -393,11 +588,14 @@ export const TaskExecutionPanel: React.FC<TaskExecutionPanelProps> = ({
 
               {/* Unknown Outcome Truthful Reconciliation Gate */}
               {step.status === 'unknown_outcome' && (
-                <div className="mt-3 flex flex-wrap items-center gap-2 pt-2 border-t border-rose-500/20">
-                  <span className="text-xs text-rose-300">
+                <div
+                  className="mt-3 flex flex-wrap items-center gap-2.5 pt-3 border-t"
+                  style={{ borderColor: 'rgba(244, 63, 94, 0.26)' }}
+                >
+                  <span className="text-xs font-medium" style={{ color: '#E11D48' }}>
                     Interrupted consequential step — outcome unknown. Verify server receipt or mark failed:
                   </span>
-                  <div className="ml-auto flex items-center gap-2">
+                  <div className="ml-auto flex flex-wrap items-center gap-2">
                     <button
                       type="button"
                       disabled={isStepBusy}
@@ -414,7 +612,7 @@ export const TaskExecutionPanel: React.FC<TaskExecutionPanelProps> = ({
                           );
                         })
                       }
-                      className="px-3 py-1 bg-emerald-600 hover:bg-emerald-500 text-white text-xs rounded disabled:opacity-50 cursor-pointer"
+                      className="min-h-[38px] sm:min-h-[32px] px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white font-medium text-xs rounded-lg disabled:opacity-50 cursor-pointer touch-manipulation"
                       title="Requires a verified server execution receipt in the ledger; rejects unverified success claims"
                     >
                       Verify Server Receipt
@@ -432,7 +630,7 @@ export const TaskExecutionPanel: React.FC<TaskExecutionPanelProps> = ({
                           );
                         })
                       }
-                      className="px-3 py-1 bg-red-600 hover:bg-red-500 text-white text-xs rounded disabled:opacity-50 cursor-pointer"
+                      className="min-h-[38px] sm:min-h-[32px] px-3.5 py-1.5 bg-red-600 hover:bg-red-500 text-white font-medium text-xs rounded-lg disabled:opacity-50 cursor-pointer touch-manipulation"
                     >
                       Mark Failed
                     </button>
@@ -446,17 +644,31 @@ export const TaskExecutionPanel: React.FC<TaskExecutionPanelProps> = ({
 
       {/* Structured Completion Report */}
       {plan.completionReport && (
-        <div className="mt-4 rounded-lg border border-slate-800 bg-slate-950/60 p-3 text-xs text-slate-300">
-          <div className="flex items-center justify-between font-semibold text-slate-200">
+        <div
+          className="mt-4 rounded-xl border p-3.5 text-xs"
+          style={{
+            borderColor: 'var(--border-subtle)',
+            backgroundColor: 'var(--bg-elevated)',
+            color: 'var(--text-secondary)',
+          }}
+        >
+          <div
+            className="flex items-center justify-between font-semibold"
+            style={{ color: 'var(--text-primary)' }}
+          >
             <span>Task Execution Summary</span>
-            <span className="font-mono text-[11px] text-slate-400">
+            <span
+              className="font-mono text-[11px] tabular-nums"
+              style={{ color: 'var(--text-muted)' }}
+            >
               {plan.completionReport.completedSteps}/{plan.completionReport.totalSteps} completed
             </span>
           </div>
-          <p className="mt-1 text-slate-400">{plan.completionReport.summary}</p>
+          <p className="mt-1 leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
+            {plan.completionReport.summary}
+          </p>
         </div>
       )}
-    </div>
+    </section>
   );
 };
-
