@@ -19,3 +19,6 @@
 10. **Cross-User Subcollection Access**: User B tries to create or read `/threads/userA_thread/messages/m1`.
 11. **Value Poisoning on Update**: User A updates `/customRoles/r1` setting `systemRules` to a number `12345` or a 20,000-char string (limit 8000).
 12. **Unbounded Array / Query Scraping**: User A sends `attachmentsMeta` with 25 items (limit 10) or runs `list` on `/users` (disabled) or `/threads` without filtering by `ownerId == request.auth.uid`.
+
+## 3. Architecture Principle — Single IntelligenceOrchestrator
+ULTRON uses one IntelligenceOrchestrator with capability-driven workflows for research, coding, writing, reasoning, file analysis and debate. Separate autonomous agents are intentionally excluded.
