@@ -1595,6 +1595,7 @@ export class IntelligenceOrchestrator {
           summary: judgeSummary,
           round: judgeRound,
           fallbackUsed: judgeExec.isFallback,
+          ...(allCitations.length > 0 ? { citations: allCitations } : {}),
         },
       ];
 

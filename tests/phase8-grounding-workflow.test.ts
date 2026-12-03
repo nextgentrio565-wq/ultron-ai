@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
+import http from 'node:http';
 import zlib from 'node:zlib';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
+import { createApiApp } from '../server.ts';
 import {
   buildAdaptiveSystemInstruction,
   type ChatRequestPayload,
@@ -897,6 +899,323 @@ test('Objective 7', 'shouldTriggerMemoryReflection skips Debate memory reflectio
     shouldTriggerMemoryReflection({ ...baseProfile, turns: 5 }, 'fast', 10),
     true,
   );
+});
+
+// ============================================================================
+// PHASE 8.1 — VERIFICATION REGRESSION COVERAGE
+// ============================================================================
+
+test('Phase 8.1', 'Normal mode SSE reset clears stale citations and transient grounding state while Debate reset preserves verifier citations', () => {
+  let normalState = createInitialDebateStreamState({ mode: 'normal', initialLabel: 'Normal' });
+  normalState = applyDebateSseEvent(
+    normalState,
+    'citations',
+    {
+      citations: [
+        {
+          title: 'Failed Attempt Source',
+          uri: 'https://stale-attempt.example.org/item',
+          domain: 'stale-attempt.example.org',
+        },
+      ],
+    },
+    { mode: 'normal' },
+  ).nextState;
+  normalState = applyDebateSseEvent(
+    normalState,
+    'delta',
+    { text: 'Partial draft from failed attempt' },
+    { mode: 'normal' },
+  ).nextState;
+  assert.equal(normalState.citations.length, 1);
+
+  normalState = applyDebateSseEvent(normalState, 'reset', {}, { mode: 'normal' }).nextState;
+  assert.equal(normalState.accumulatedText, '');
+  assert.equal(normalState.citations.length, 0);
+  assert.equal(normalState.groundingUsed, undefined);
+  assert.equal(normalState.researchReport, undefined);
+
+  let debateState = createInitialDebateStreamState({
+    mode: 'debate',
+    initialLabel: 'Council Live Chat · 2 Rounds',
+  });
+  debateState = applyDebateSseEvent(
+    debateState,
+    'citations',
+    {
+      citations: [
+        {
+          title: 'Verifier Source',
+          uri: 'https://verifier.example.org/spec',
+          domain: 'verifier.example.org',
+        },
+      ],
+    },
+    { mode: 'debate' },
+  ).nextState;
+  debateState = applyDebateSseEvent(debateState, 'reset', {}, { mode: 'debate' }).nextState;
+  assert.equal(debateState.accumulatedText, '');
+  assert.equal(debateState.citations.length, 1);
+});
+
+test('Phase 8.1', 'Strong Debate preserves Judge citations in thinkingSteps and reports partial grounding when Verifier searches and Judge falls back to ungrounded model', async () => {
+  // Case 1: Judge-only citations appear on Judge thinkingStep in trace & done
+  const orchJudgeCite = createTestOrchestrator(async (provider, req, callbacks) => {
+    const isJudge = !req.systemInstruction.includes('COUNCIL TURN BREVITY');
+    callbacks?.onDelta?.('Synthesized answer.', 'Synthesized answer.');
+    return {
+      provider,
+      model: req.model,
+      requestedModel: req.model,
+      actualModel: req.model,
+      text: isJudge ? 'Verdict from https://judge-cite.example.org/paper' : 'Specialist note.',
+      citations: isJudge
+        ? [
+            {
+              title: 'Judge Paper',
+              uri: 'https://judge-cite.example.org/paper',
+              domain: 'judge-cite.example.org',
+            },
+          ]
+        : [],
+      searchExecuted: isJudge,
+      searchQueries: isJudge ? ['judge query'] : [],
+    };
+  });
+
+  const judgeCollector = createEventCollector();
+  await orchJudgeCite.runStrongDebateMode(
+    {
+      prompt: 'What are the latest 2026 consensus findings on memory models?',
+      history: [],
+      mode: 'debate',
+      useWebSearch: true,
+    },
+    judgeCollector.writer,
+  );
+  const doneJudge = judgeCollector.events.find((e) => e.event === 'done')?.data as Record<
+    string,
+    unknown
+  >;
+  const judgeSteps = (doneJudge.thinkingSteps as Array<Record<string, unknown>>) || [];
+  const judgeStep = judgeSteps.find((s) => s.id === 'judge');
+  assert.ok(judgeStep && Array.isArray(judgeStep.citations) && judgeStep.citations.length === 1);
+
+  // Case 2: Verifier uses Gemini search while Judge falls back to ungrounded Groq -> status='partial'
+  const orchPartial = createTestOrchestrator(async (provider, req, callbacks) => {
+    const isJudge = !req.systemInstruction.includes('COUNCIL TURN BREVITY');
+    if (provider === 'gemini' && isJudge) {
+      throw new Error('Synthetic Gemini judge outage');
+    }
+    const text = isJudge ? 'Fallback judge synthesis.' : 'Verifier checked external docs.';
+    callbacks?.onDelta?.(text, text);
+    return {
+      provider,
+      model: req.model,
+      requestedModel: req.model,
+      actualModel: req.model,
+      text,
+      citations:
+        provider === 'gemini' && req.useWebSearch
+          ? [
+              {
+                title: 'Official Release Notes',
+                uri: 'https://releases.example.org/v2',
+                domain: 'releases.example.org',
+              },
+            ]
+          : [],
+      searchExecuted: provider === 'gemini' && Boolean(req.useWebSearch),
+      searchQueries: provider === 'gemini' && req.useWebSearch ? ['official release notes v2'] : [],
+    };
+  });
+
+  const partialCollector = createEventCollector();
+  await orchPartial.runStrongDebateMode(
+    {
+      prompt: 'Evaluate latest v2 release risks and architecture choices.',
+      history: [],
+      mode: 'debate',
+      useWebSearch: true,
+    },
+    partialCollector.writer,
+  );
+  const donePartial = partialCollector.events.find((e) => e.event === 'done')?.data as Record<
+    string,
+    unknown
+  >;
+  const reportPartial = donePartial.researchReport as ResearchGroundingReport;
+  assert.equal(reportPartial.status, 'partial');
+  assert.equal(donePartial.judgeGroundingUnavailable, true);
+  assert.equal(donePartial.groundingUsed, true);
+  assert.match(String(donePartial.groundingNotice || ''), /Final Judge fell back/i);
+});
+
+test('Phase 8.1', 'Web Search Auto heuristic, Web Search Off across fallback, and grounded stripping retain full surrounding prompt instructions', async () => {
+  const fullPayload: ChatRequestPayload = {
+    prompt: 'What changed in TypeScript 2026 today?',
+    history: [{ sender: 'user', content: 'Context turn' }],
+    mode: 'normal',
+    roleName: 'Staff Compiler Engineer',
+    roleRules: 'Check soundness and incremental build latency.',
+    skills: [{ name: 'PerfAudit', content: 'Measure allocations.' }],
+    attachments: [{ name: 'bench.txt', type: 'file', content: 'tsc latency 420ms' }],
+    personalIntelligence: {
+      interests: 'Compilers',
+      preferredTone: 'Direct',
+      memories: ['Prefers reproducible benchmarks.'],
+    },
+  };
+  const builtGrounded = buildAdaptiveSystemInstruction(fullPayload, {
+    enableWebGrounding: true,
+    allowTables: false,
+    includeFormatCheck: true,
+  });
+  const stripped = stripWebGroundingSection(builtGrounded.systemInstruction);
+  assert.equal(stripped.includes('LIVE WEB GROUNDING & RESEARCH QUALITY PROTOCOL'), false);
+  assert.ok(stripped.includes('PERSONAL INTELLIGENCE PROFILE:'));
+  assert.ok(stripped.includes('CUSTOM ROLE DOMAIN SPECIALIZATION (Staff Compiler Engineer):'));
+  assert.ok(stripped.includes('SECURITY BOUNDARY FOR IMPORTED EXTERNAL SKILLS:'));
+  assert.ok(stripped.includes('SECURITY BOUNDARY FOR EXTERNAL WEBPAGES & UPLOADED FILES:'));
+  assert.ok(stripped.includes('TURN EXECUTION CHECKLIST'));
+  assert.ok(stripped.includes('FINAL FORMAT CHECK FOR THIS TURN'));
+
+  const seenCalls: Array<{ model: string; useWebSearch: boolean }> = [];
+  const orchestrator = createTestOrchestrator(async (provider, req, callbacks) => {
+    seenCalls.push({ model: req.model, useWebSearch: Boolean(req.useWebSearch) });
+    if (req.prompt.includes('FORCE_PRIMARY_FAIL') && req.model === 'gemini-3.1-flash-lite') {
+      throw new Error('Synthetic primary outage');
+    }
+    callbacks?.onDelta?.('Done.', 'Done.');
+    return {
+      provider,
+      model: req.model,
+      requestedModel: req.model,
+      actualModel: req.model,
+      text: 'Done.',
+      citations: req.useWebSearch
+        ? [
+            {
+              title: 'TypeScript Notes',
+              uri: 'https://typescriptlang.org/docs',
+              domain: 'typescriptlang.org',
+            },
+          ]
+        : [],
+      searchExecuted: Boolean(req.useWebSearch),
+    };
+  });
+
+  // Auto mode enables grounding on fresh prompt
+  const autoCollector = createEventCollector();
+  await orchestrator.runNormalMode(
+    {
+      prompt: 'What is the latest breaking update today in 2026?',
+      history: [],
+      mode: 'normal',
+    },
+    autoCollector.writer,
+  );
+  assert.equal(seenCalls[0]?.useWebSearch, true);
+  assert.equal(
+    (autoCollector.events.find((e) => e.event === 'done')?.data as Record<string, unknown>)
+      .groundingUsed,
+    true,
+  );
+
+  // Off mode blocks web search on both primary attempt AND fallback attempt
+  seenCalls.length = 0;
+  const offCollector = createEventCollector();
+  await orchestrator.runNormalMode(
+    {
+      prompt: 'Latest breaking update today 2026 FORCE_PRIMARY_FAIL',
+      history: [],
+      mode: 'normal',
+      useWebSearch: false,
+    },
+    offCollector.writer,
+  );
+  assert.ok(seenCalls.length >= 2);
+  assert.ok(seenCalls.every((c) => c.useWebSearch === false));
+});
+
+test('Phase 8.1', 'HTTP /api/attachments/extract and /api/chat return readable errors for corrupted PDF and expired attachmentId', async () => {
+  const orchestrator = createTestOrchestrator(async (provider, req, callbacks) => {
+    callbacks?.onDelta?.('ok', 'ok');
+    return {
+      provider,
+      model: req.model,
+      requestedModel: req.model,
+      actualModel: req.model,
+      text: 'ok',
+      citations: [],
+    };
+  });
+  const app = createApiApp({
+    runNormalMode: (p, w, ok, sig) => orchestrator.runNormalMode(p, w, ok, sig),
+    runStrongDebateMode: (p, w, ok, sig) => orchestrator.runStrongDebateMode(p, w, ok, sig),
+  });
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const addr = server.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    const badPdfRes = await fetch(`${baseUrl}/api/attachments/extract`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'corrupted.pdf',
+        type: 'file',
+        encoding: 'base64',
+        mimeType: 'application/pdf',
+        data: Buffer.from('not-a-valid-pdf-stream').toString('base64'),
+      }),
+    });
+    assert.equal(badPdfRes.status, 400);
+    const badPdfPayload = (await badPdfRes.json()) as { error?: string; code?: string };
+    assert.equal(badPdfPayload.code, 'corrupted_file');
+    assert.ok(typeof badPdfPayload.error === 'string' && badPdfPayload.error.length > 0);
+
+    const emptyPdfRes = await fetch(`${baseUrl}/api/attachments/extract`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'scanned-only.pdf',
+        type: 'file',
+        encoding: 'base64',
+        mimeType: 'application/pdf',
+        data: Buffer.from('%PDF-1.4\n1 0 obj <<>> endobj\n%%EOF').toString('base64'),
+      }),
+    });
+    assert.equal(emptyPdfRes.status, 422);
+    const emptyPdfPayload = (await emptyPdfRes.json()) as { error?: string };
+    assert.ok(typeof emptyPdfPayload.error === 'string' && emptyPdfPayload.error.length > 0);
+
+    const expiredRes = await fetch(`${baseUrl}/api/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        prompt: 'Analyze attached document',
+        history: [],
+        mode: 'normal',
+        attachments: [
+          {
+            name: 'expired-doc.pdf',
+            type: 'file',
+            attachmentId: 'att_expired_nonexistent_8_1',
+            content: '',
+          },
+        ],
+      }),
+    });
+    assert.equal(expiredRes.status, 404);
+    const expiredPayload = (await expiredRes.json()) as { error?: string; code?: string };
+    assert.equal(expiredPayload.code, 'invalid_attachment');
+    assert.match(String(expiredPayload.error || ''), /expired/i);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
 });
 
 // ============================================================================

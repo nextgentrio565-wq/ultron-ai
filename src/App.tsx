@@ -2656,6 +2656,7 @@ export default function App() {
               eventName === 'model_reset' ||
               eventName === 'model_done' ||
               eventName === 'citations' ||
+              eventName === 'reset' ||
               eventName === 'grounding_status' ||
               eventName === 'status' ||
               eventName === 'trace' ||
@@ -2667,6 +2668,7 @@ export default function App() {
                 prev
                   ? {
                       ...prev,
+                      ...(eventName === 'reset' ? { content: '' } : {}),
                       thinkingLabel: snapshot.thinkingLabel,
                       liveStage:
                         eventName === 'delta' && prev.content
@@ -2917,15 +2919,50 @@ export default function App() {
         updatedAt: now,
       };
 
-      const copiedMessages: ChatMessage[] = activeMessages.slice(0, idx + 1).map((m, i) => ({
-        ...m,
-        id: generateSafeId(`msg${i}`),
-        threadId: newThreadId,
-        ownerId,
-        createdAt: now + i,
-      }));
+      const copiedVerificationMeta: Record<string, MessageVerificationMeta> = {};
+      const copiedUsedMemories: Record<string, string[]> = {};
+      const copiedMessages: ChatMessage[] = activeMessages.slice(0, idx + 1).map((m, i) => {
+        const nextId = generateSafeId(`msg${i}`);
+        const existingMeta = msgVerificationMetaById[m.id];
+        if (existingMeta) {
+          copiedVerificationMeta[nextId] = existingMeta;
+        }
+        const existingMemories = m.usedMemories || usedMemoriesByMsgId[m.id];
+        if (existingMemories && existingMemories.length > 0) {
+          copiedUsedMemories[nextId] = existingMemories;
+        }
+        return {
+          ...m,
+          id: nextId,
+          threadId: newThreadId,
+          ownerId,
+          createdAt: now + i,
+          ...(existingMeta
+            ? {
+                citations: m.citations ?? existingMeta.citations,
+                groundingRequested: m.groundingRequested ?? existingMeta.groundingRequested,
+                groundingUsed: m.groundingUsed ?? existingMeta.groundingUsed,
+                groundingUnavailable: m.groundingUnavailable ?? existingMeta.groundingUnavailable,
+                judgeGroundingUnavailable:
+                  m.judgeGroundingUnavailable ?? existingMeta.judgeGroundingUnavailable,
+                groundingNotice: m.groundingNotice ?? existingMeta.groundingNotice,
+                researchReport: m.researchReport ?? existingMeta.researchReport,
+                attachmentReport: m.attachmentReport ?? existingMeta.attachmentReport,
+              }
+            : {}),
+          ...(existingMemories && existingMemories.length > 0
+            ? { usedMemories: existingMemories }
+            : {}),
+        };
+      });
 
       setActiveSelection(null);
+      if (Object.keys(copiedVerificationMeta).length > 0) {
+        setMsgVerificationMetaById((prev) => ({ ...prev, ...copiedVerificationMeta }));
+      }
+      if (Object.keys(copiedUsedMemories).length > 0) {
+        setUsedMemoriesByMsgId((prev) => ({ ...prev, ...copiedUsedMemories }));
+      }
 
       if (user) {
         try {
@@ -2951,7 +2988,14 @@ export default function App() {
         setInput(followUpPrompt);
       }
     },
-    [activeThreadId, activeThread, activeMessages, user],
+    [
+      activeThreadId,
+      activeThread,
+      activeMessages,
+      msgVerificationMetaById,
+      usedMemoriesByMsgId,
+      user,
+    ],
   );
 
   const handleToggleAutoFixOnSend = useCallback((val: boolean) => {

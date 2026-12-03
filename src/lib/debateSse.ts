@@ -536,6 +536,15 @@ export function applyDebateSseEvent(
       nextState: {
         ...prev,
         accumulatedText: '',
+        ...(mode !== 'debate'
+          ? {
+              citations: [],
+              groundingUsed: undefined,
+              groundingUnavailable: undefined,
+              groundingNotice: undefined,
+              researchReport: undefined,
+            }
+          : {}),
       },
       effects,
     };
