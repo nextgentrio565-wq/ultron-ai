@@ -327,6 +327,17 @@ function normalizeTaskStep(raw: unknown): TaskStepUI | undefined {
     typeof obj.capability === 'string' && obj.capability.trim()
       ? obj.capability.trim()
       : undefined;
+  const dependsOn = Array.isArray(obj.dependsOn)
+    ? obj.dependsOn
+        .filter((d): d is string => typeof d === 'string' && d.trim().length > 0)
+        .map((d) => d.trim())
+    : undefined;
+  const reconciledBy =
+    obj.reconciledBy === 'server_ledger' ||
+    obj.reconciledBy === 'state_probe' ||
+    obj.reconciledBy === 'manual_failure_ack'
+      ? obj.reconciledBy
+      : undefined;
 
   return {
     id: obj.id,
@@ -334,6 +345,8 @@ function normalizeTaskStep(raw: unknown): TaskStepUI | undefined {
     description: typeof obj.description === 'string' ? obj.description : '',
     actionType: typeof obj.actionType === 'string' ? obj.actionType : 'action',
     ...(capability ? { capability } : {}),
+    ...(typeof obj.executable === 'boolean' ? { executable: obj.executable } : {}),
+    ...(dependsOn && dependsOn.length > 0 ? { dependsOn } : {}),
     risk,
     status,
     params:
@@ -351,6 +364,7 @@ function normalizeTaskStep(raw: unknown): TaskStepUI | undefined {
     ...(typeof obj.executionReceipt === 'string'
       ? { executionReceipt: obj.executionReceipt }
       : {}),
+    ...(reconciledBy ? { reconciledBy } : {}),
     ...(typeof obj.startedAt === 'number' ? { startedAt: obj.startedAt } : {}),
     ...(typeof obj.completedAt === 'number' ? { completedAt: obj.completedAt } : {}),
     ...(typeof obj.updatedAt === 'number' ? { updatedAt: obj.updatedAt } : {}),
@@ -1149,3 +1163,90 @@ export function applyDebateSseEvent(
 
   return { nextState: prev, effects };
 }
+
+/**
+ * Pure monotonic merge helper for thread task-plan hydration.
+ * - Preserves live SSE updates whenever an in-memory plan for the same taskId
+ *   has a higher planVersion or newer updatedAt timestamp than the hydrated snapshot.
+ * - Scopes retained plans to targetThreadId so switching threads never leaks stale state.
+ */
+export function mergeHydratedTaskPlans(
+  current: Record<string, TaskPlanUI>,
+  incoming: TaskPlanUI[],
+  targetThreadId: string,
+): Record<string, TaskPlanUI> {
+  const next: Record<string, TaskPlanUI> = {};
+
+  for (const [taskId, existing] of Object.entries(current)) {
+    if (!existing.threadId || existing.threadId === targetThreadId) {
+      next[taskId] = existing;
+    }
+  }
+
+  for (const plan of incoming) {
+    if (plan.threadId && plan.threadId !== targetThreadId) {
+      continue;
+    }
+    const existing = next[plan.taskId];
+    if (!existing) {
+      next[plan.taskId] = plan;
+      continue;
+    }
+    const existingVer = existing.planVersion ?? 0;
+    const incomingVer = plan.planVersion ?? 0;
+    const existingUpdated = existing.updatedAt ?? 0;
+    const incomingUpdated = plan.updatedAt ?? 0;
+    if (
+      incomingVer > existingVer ||
+      (incomingVer === existingVer && incomingUpdated >= existingUpdated)
+    ) {
+      next[plan.taskId] = plan;
+    }
+  }
+
+  return next;
+}
+
+/**
+ * Fetches persisted caller-scoped task plans for a given thread via GET /api/tasks?threadId=...
+ */
+export async function fetchThreadTaskPlans(params: {
+  threadId: string;
+  headers: Record<string, string>;
+  baseUrl?: string;
+  signal?: AbortSignal;
+  fetchImpl?: typeof fetch;
+}): Promise<TaskPlanUI[]> {
+  const cleanThreadId = params.threadId.trim();
+  if (!cleanThreadId) return [];
+
+  const fetchFn = params.fetchImpl ?? fetch;
+  const prefix = params.baseUrl ? params.baseUrl.replace(/\/+$/, '') : '';
+  const res = await fetchFn(
+    `${prefix}/api/tasks?threadId=${encodeURIComponent(cleanThreadId)}`,
+    {
+      method: 'GET',
+      headers: { ...params.headers },
+      signal: params.signal,
+    },
+  );
+  if (!res.ok) {
+    return [];
+  }
+  const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+  const rawList = Array.isArray(data.plans)
+    ? data.plans
+    : Array.isArray(data.tasks)
+      ? data.tasks
+      : [];
+
+  const normalized: TaskPlanUI[] = [];
+  for (const item of rawList) {
+    const plan = normalizeTaskPlan(item);
+    if (plan) {
+      normalized.push(plan);
+    }
+  }
+  return normalized;
+}
+

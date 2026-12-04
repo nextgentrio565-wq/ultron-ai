@@ -24,7 +24,7 @@ export interface TaskExecutionPanelProps {
     stepId: string,
     outcome: 'success' | 'failed',
     details?: string,
-    evidence?: { executionReceipt?: string; verificationProbe?: boolean },
+    evidence?: { executionReceipt?: string },
   ) => Promise<void>;
   onCancelTask: (taskId: string) => Promise<void> | void;
   onPauseTask?: (taskId: string) => Promise<void>;
@@ -400,6 +400,18 @@ export const TaskExecutionPanel: React.FC<TaskExecutionPanelProps> = ({
                       [{step.actionType}]
                     </span>
                   )}
+                  {step.executable === false && (
+                    <span
+                      className="text-[10px] px-1.5 py-0.5 rounded-md border uppercase font-mono tracking-wider"
+                      style={{
+                        backgroundColor: 'rgba(239, 68, 68, 0.1)',
+                        borderColor: 'rgba(239, 68, 68, 0.35)',
+                        color: '#EF4444',
+                      }}
+                    >
+                      Unsupported in V1
+                    </span>
+                  )}
                 </div>
 
                 <div className="flex items-center gap-1.5">
@@ -496,12 +508,30 @@ export const TaskExecutionPanel: React.FC<TaskExecutionPanelProps> = ({
                   </div>
                 </div>
               ) : (
-                <p
-                  className="mt-1.5 text-xs leading-relaxed"
-                  style={{ color: 'var(--text-secondary)' }}
-                >
-                  {step.description}
-                </p>
+                <>
+                  <p
+                    className="mt-1.5 text-xs leading-relaxed"
+                    style={{ color: 'var(--text-secondary)' }}
+                  >
+                    {step.description}
+                  </p>
+                  {step.dependsOn && step.dependsOn.length > 0 && (
+                    <p
+                      className="mt-1 text-[11px] font-mono"
+                      style={{ color: 'var(--text-muted)' }}
+                    >
+                      Depends on:{' '}
+                      {step.dependsOn
+                        .map((depId) => {
+                          const depIdx = plan.steps.findIndex((candidate) => candidate.id === depId);
+                          return depIdx >= 0
+                            ? `Step ${String(depIdx + 1).padStart(2, '0')}`
+                            : depId;
+                        })
+                        .join(', ')}
+                    </p>
+                  )}
+                </>
               )}
 
               {step.error && (
@@ -531,7 +561,7 @@ export const TaskExecutionPanel: React.FC<TaskExecutionPanelProps> = ({
               )}
 
               {/* Server-Authoritative Consequential Step Approval Gate */}
-              {step.status === 'waiting_approval' && (
+              {step.status === 'waiting_approval' && step.executable !== false && (
                 <div
                   className="mt-3 flex flex-wrap items-center gap-2.5 pt-3 border-t"
                   style={{ borderColor: 'rgba(245, 158, 11, 0.26)' }}
@@ -586,6 +616,19 @@ export const TaskExecutionPanel: React.FC<TaskExecutionPanelProps> = ({
                 </div>
               )}
 
+              {step.executable === false && step.status !== 'failed' && step.status !== 'completed' && (
+                <div
+                  className="mt-3 rounded-xl border px-3 py-2 text-xs"
+                  style={{
+                    borderColor: 'rgba(239, 68, 68, 0.3)',
+                    backgroundColor: 'rgba(239, 68, 68, 0.08)',
+                    color: '#EF4444',
+                  }}
+                >
+                  ULTRON V1 cannot directly execute this external or mutating operation. Modify the step to a supported capability or cancel the task.
+                </div>
+              )}
+
               {/* Unknown Outcome Truthful Reconciliation Gate */}
               {step.status === 'unknown_outcome' && (
                 <div
@@ -593,7 +636,7 @@ export const TaskExecutionPanel: React.FC<TaskExecutionPanelProps> = ({
                   style={{ borderColor: 'rgba(244, 63, 94, 0.26)' }}
                 >
                   <span className="text-xs font-medium" style={{ color: '#E11D48' }}>
-                    Interrupted consequential step — outcome unknown. Verify server receipt or mark failed:
+                    Interrupted consequential step — outcome unknown. Server receipt verification is required to confirm completion; otherwise acknowledge failure:
                   </span>
                   <div className="ml-auto flex flex-wrap items-center gap-2">
                     <button
@@ -613,7 +656,7 @@ export const TaskExecutionPanel: React.FC<TaskExecutionPanelProps> = ({
                         })
                       }
                       className="min-h-[38px] sm:min-h-[32px] px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white font-medium text-xs rounded-lg disabled:opacity-50 cursor-pointer touch-manipulation"
-                      title="Requires a verified server execution receipt in the ledger; rejects unverified success claims"
+                      title="Checks the server execution ledger for a verified receipt; unverified success claims are rejected"
                     >
                       Verify Server Receipt
                     </button>
@@ -626,13 +669,13 @@ export const TaskExecutionPanel: React.FC<TaskExecutionPanelProps> = ({
                             plan.taskId,
                             step.id,
                             'failed',
-                            'Marked failed after interrupted execution',
+                            'Manually acknowledged as failed after interrupted execution',
                           );
                         })
                       }
                       className="min-h-[38px] sm:min-h-[32px] px-3.5 py-1.5 bg-red-600 hover:bg-red-500 text-white font-medium text-xs rounded-lg disabled:opacity-50 cursor-pointer touch-manipulation"
                     >
-                      Mark Failed
+                      Acknowledge Failure
                     </button>
                   </div>
                 </div>
@@ -645,7 +688,7 @@ export const TaskExecutionPanel: React.FC<TaskExecutionPanelProps> = ({
       {/* Structured Completion Report */}
       {plan.completionReport && (
         <div
-          className="mt-4 rounded-xl border p-3.5 text-xs"
+          className="mt-4 rounded-xl border p-3.5 text-xs space-y-2"
           style={{
             borderColor: 'var(--border-subtle)',
             backgroundColor: 'var(--bg-elevated)',
@@ -664,9 +707,25 @@ export const TaskExecutionPanel: React.FC<TaskExecutionPanelProps> = ({
               {plan.completionReport.completedSteps}/{plan.completionReport.totalSteps} completed
             </span>
           </div>
-          <p className="mt-1 leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
+          <p className="leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
             {plan.completionReport.summary}
           </p>
+          {plan.completionReport.failures && plan.completionReport.failures.length > 0 && (
+            <div className="space-y-0.5 text-[11px]" style={{ color: '#EF4444' }}>
+              <div className="font-semibold">Failures / Unresolved:</div>
+              {plan.completionReport.failures.map((item, i) => (
+                <div key={`fail-${i}`}>• {item}</div>
+              ))}
+            </div>
+          )}
+          {plan.completionReport.remainingWork && plan.completionReport.remainingWork.length > 0 && (
+            <div className="space-y-0.5 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+              <div className="font-semibold">Remaining / Blocked Work:</div>
+              {plan.completionReport.remainingWork.map((item, i) => (
+                <div key={`rem-${i}`}>• {item}</div>
+              ))}
+            </div>
+          )}
         </div>
       )}
     </section>

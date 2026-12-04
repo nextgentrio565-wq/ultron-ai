@@ -38,11 +38,26 @@ export type TaskPlanStatus =
   | 'failed'
   | 'cancelled';
 
+export const EXECUTABLE_V1_CAPABILITIES: ReadonlySet<SupportedUltronCapability> = new Set([
+  'grounded_search',
+  'document_analysis',
+  'code_synthesis',
+  'reasoning_synthesis',
+  'canvas_generation',
+  'study_pack_generation',
+]);
+
+export function isCapabilityExecutableInV1(capability: SupportedUltronCapability): boolean {
+  return EXECUTABLE_V1_CAPABILITIES.has(capability);
+}
+
 export interface CapabilityBadge {
   intent: string;
   capability: SupportedUltronCapability;
   toolsUsed: string[];
   risk: StepRisk;
+  supported?: boolean;
+  reason?: string;
   timestamp: number;
 }
 
@@ -52,6 +67,7 @@ export interface TaskStep {
   description: string;
   actionType: string;
   capability: SupportedUltronCapability;
+  executable?: boolean;
   params: Record<string, unknown>;
   risk: StepRisk;
   status: TaskStepStatus;
@@ -71,6 +87,15 @@ export interface TaskStep {
 }
 
 export interface TaskCompletionReport {
+  taskId?: string;
+  goal?: string;
+  status?: TaskPlanStatus;
+  completedSteps?: number;
+  failedSteps?: number;
+  unknownOutcomeSteps?: number;
+  pendingSteps?: number;
+  totalSteps?: number;
+  summary?: string;
   accomplished: string[];
   outputsProduced: string[];
   failures: string[];
@@ -155,12 +180,24 @@ export class TaskStateTransitionError extends TaskValidationError {
   }
 }
 
+export class TaskPersistenceError extends TaskValidationError {
+  constructor(message = 'Failed to persist task execution state to checkpoint storage.') {
+    super('STORAGE_WRITE_FAILED', message, 500);
+    this.name = 'TaskPersistenceError';
+  }
+}
+
 export const MAX_TASK_STEPS = 12;
 export const MAX_SAFE_STEP_RETRIES = 2;
 export const DEFAULT_BATCH_TIMEOUT_MS = 45_000;
 export const APPROVAL_TTL_MS = 15 * 60 * 1000; // 15 minutes
 export const CHECKPOINT_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 const MAX_STORED_TASKS = 500;
+const MAX_GOAL_CHARS = 10_000;
+const MAX_STEP_TITLE_CHARS = 200;
+const MAX_STEP_DESC_CHARS = 2_000;
+const MAX_ACTION_TYPE_CHARS = 100;
+const MAX_STEP_PARAMS_BYTES = 16_384;
 
 let taskCheckpointDir = path.resolve(process.cwd(), '.ultron-task-checkpoints');
 
@@ -170,11 +207,42 @@ const executionLedger = new Map<string, ConsequentialExecutionRecord>();
 let isLoadedFromDisk = false;
 
 const SAFE_ID_REGEX = /^[a-zA-Z0-9_-]{3,128}$/;
+const SAFE_STEP_ID_REGEX = /^[a-zA-Z0-9_-]{1,64}$/;
+
+function applyRestrictivePermissions(targetPath: string, mode: number): void {
+  if (process.platform === 'win32') return;
+  try {
+    fs.chmodSync(targetPath, mode);
+  } catch {
+    // Best-effort on filesystems that do not support POSIX chmod
+  }
+}
 
 function ensureCheckpointDir(): void {
-  if (!fs.existsSync(taskCheckpointDir)) {
-    fs.mkdirSync(taskCheckpointDir, { recursive: true });
+  try {
+    if (!fs.existsSync(taskCheckpointDir)) {
+      fs.mkdirSync(taskCheckpointDir, { recursive: true, mode: 0o700 });
+    }
+    const stat = fs.statSync(taskCheckpointDir);
+    if (!stat.isDirectory()) {
+      throw new TaskPersistenceError('Checkpoint storage path is not a directory.');
+    }
+    applyRestrictivePermissions(taskCheckpointDir, 0o700);
+  } catch (err) {
+    if (err instanceof TaskPersistenceError) throw err;
+    throw new TaskPersistenceError('Unable to initialize checkpoint storage directory.');
   }
+}
+
+function clonePlanSnapshot(plan: TaskPlan): TaskPlan {
+  return structuredClone(plan);
+}
+
+function timingSafeStringEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
 }
 
 function canonicalizeValue(val: unknown): unknown {
@@ -207,9 +275,12 @@ function computePlanChecksum(plan: Omit<TaskPlan, 'checksum'>): string {
     steps: plan.steps.map((s) => ({
       id: s.id,
       title: s.title,
+      description: s.description,
       actionType: s.actionType,
+      capability: s.capability,
       risk: s.risk,
       status: s.status,
+      dependsOn: s.dependsOn ?? [],
       paramsHash: createHash(s.params),
       result: s.result,
       executionReceipt: s.executionReceipt,
@@ -237,13 +308,28 @@ function getLedgerFilePath(): string {
 }
 
 function atomicWriteJson(targetPath: string, data: unknown): void {
+  ensureCheckpointDir();
+  const resolvedTarget = path.resolve(targetPath);
+  if (!resolvedTarget.startsWith(taskCheckpointDir + path.sep)) {
+    throw new TaskPersistenceError('Refused to write checkpoint outside storage directory.');
+  }
+  const tmpPath = `${resolvedTarget}.${process.pid}.${Date.now()}.${crypto.randomBytes(6).toString('hex')}.tmp`;
   try {
-    ensureCheckpointDir();
-    const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
-    fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), 'utf8');
-    fs.renameSync(tmpPath, targetPath);
-  } catch {
-    // Non-fatal in read-only sandboxes
+    const serialized = JSON.stringify(data, null, 2);
+    fs.writeFileSync(tmpPath, serialized, { encoding: 'utf8', mode: 0o600 });
+    applyRestrictivePermissions(tmpPath, 0o600);
+    fs.renameSync(tmpPath, resolvedTarget);
+    applyRestrictivePermissions(resolvedTarget, 0o600);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) {
+        fs.unlinkSync(tmpPath);
+      }
+    } catch {
+      // Ignore secondary cleanup failure
+    }
+    if (err instanceof TaskPersistenceError) throw err;
+    throw new TaskPersistenceError('Failed to persist task checkpoint atomically.');
   }
 }
 
@@ -259,12 +345,14 @@ function persistLedgerToDisk(): void {
 
 function persistTaskPlanToDisk(plan: TaskPlan): void {
   const filePath = getTaskFilePath(plan.taskId);
-  if (!filePath) return;
+  if (!filePath) {
+    throw new TaskPersistenceError('Invalid task ID for checkpoint persistence.');
+  }
   const copy: TaskPlan = { ...plan };
   delete copy.checksum;
   copy.checksum = computePlanChecksum(copy);
-  plan.checksum = copy.checksum;
   atomicWriteJson(filePath, copy);
+  plan.checksum = copy.checksum;
 }
 
 function validateLoadedPlan(raw: unknown, nowMs = Date.now()): TaskPlan | null {
@@ -301,13 +389,23 @@ function validateLoadedPlan(raw: unknown, nowMs = Date.now()): TaskPlan | null {
   const cloneForVerify = { ...(obj as unknown as TaskPlan) };
   delete cloneForVerify.checksum;
   const expectedChecksum = computePlanChecksum(cloneForVerify);
-  if (storedChecksum !== expectedChecksum) {
+  if (!timingSafeStringEqual(storedChecksum, expectedChecksum)) {
+    return null;
+  }
+
+  // Validate step dependency graph integrity before accepting disk checkpoint
+  try {
+    validateTaskDependencies(cloneForVerify.steps);
+  } catch {
     return null;
   }
 
   // Reconcile any interrupted steps that were left in 'running' state during an ungraceful server restart
   let mutated = false;
   for (const step of cloneForVerify.steps) {
+    if (typeof step.executable !== 'boolean') {
+      step.executable = isCapabilityExecutableInV1(step.capability);
+    }
     if (step.status === 'running') {
       if (step.risk === 'consequential') {
         step.status = 'unknown_outcome';
@@ -325,7 +423,11 @@ function validateLoadedPlan(raw: unknown, nowMs = Date.now()): TaskPlan | null {
   }
   cloneForVerify.checksum = computePlanChecksum(cloneForVerify);
   if (mutated) {
-    persistTaskPlanToDisk(cloneForVerify);
+    try {
+      persistTaskPlanToDisk(cloneForVerify);
+    } catch {
+      // Do not fail store hydration if recovery rewrite cannot write
+    }
   }
   return cloneForVerify;
 }
@@ -701,10 +803,236 @@ export function assertValidTaskTransition(from: TaskPlanStatus, to: TaskPlanStat
 }
 
 // ============================================================================
+// STEP DEPENDENCY VALIDATION & EXECUTION ORDERING
+// ============================================================================
+
+export function validateTaskDependencies(
+  steps: ReadonlyArray<{ id: string; dependsOn?: unknown }>,
+): void {
+  const stepIds = new Set<string>();
+  for (const step of steps) {
+    if (typeof step.id !== 'string' || !step.id.trim()) {
+      throw new TaskValidationError('INVALID_STEP_ID', 'Every task step must have a valid ID.', 400);
+    }
+    if (stepIds.has(step.id)) {
+      throw new TaskValidationError(
+        'DUPLICATE_STEP_ID',
+        `Duplicate step ID "${step.id}" in task plan.`,
+        400,
+      );
+    }
+    stepIds.add(step.id);
+  }
+
+  const adj = new Map<string, string[]>();
+
+  for (const step of steps) {
+    if (step.dependsOn === undefined) {
+      adj.set(step.id, []);
+      continue;
+    }
+    if (!Array.isArray(step.dependsOn)) {
+      throw new TaskValidationError(
+        'INVALID_DEPENDENCY',
+        `Step "${step.id}" has an invalid dependsOn field; expected an array of step IDs.`,
+        400,
+      );
+    }
+
+    const seenDeps = new Set<string>();
+    const deps: string[] = [];
+    for (const rawDep of step.dependsOn) {
+      if (typeof rawDep !== 'string' || !rawDep.trim()) {
+        throw new TaskValidationError(
+          'INVALID_DEPENDENCY',
+          `Step "${step.id}" contains an empty or non-string dependency reference.`,
+          400,
+        );
+      }
+      const depId = rawDep.trim();
+      if (depId === step.id) {
+        throw new TaskValidationError(
+          'SELF_DEPENDENCY',
+          `Step "${step.id}" cannot depend on itself.`,
+          400,
+        );
+      }
+      if (!stepIds.has(depId)) {
+        throw new TaskValidationError(
+          'MISSING_DEPENDENCY',
+          `Step "${step.id}" depends on unknown step "${depId}".`,
+          400,
+        );
+      }
+      if (seenDeps.has(depId)) {
+        throw new TaskValidationError(
+          'DUPLICATE_DEPENDENCY',
+          `Step "${step.id}" lists duplicate dependency "${depId}".`,
+          400,
+        );
+      }
+      seenDeps.add(depId);
+      deps.push(depId);
+    }
+    adj.set(step.id, deps);
+  }
+
+  // Detect cycles with 3-color DFS (0 = unvisited, 1 = visiting, 2 = visited)
+  const color = new Map<string, 0 | 1 | 2>();
+  const dfs = (nodeId: string): void => {
+    color.set(nodeId, 1);
+    const deps = adj.get(nodeId) ?? [];
+    for (const depId of deps) {
+      const state = color.get(depId) ?? 0;
+      if (state === 1) {
+        throw new TaskValidationError(
+          'CYCLIC_DEPENDENCY',
+          `Circular dependency detected involving steps "${nodeId}" and "${depId}".`,
+          400,
+        );
+      }
+      if (state === 0) {
+        dfs(depId);
+      }
+    }
+    color.set(nodeId, 2);
+  };
+
+  for (const id of stepIds) {
+    if ((color.get(id) ?? 0) === 0) {
+      dfs(id);
+    }
+  }
+}
+
+export interface StepDependencyCheck {
+  satisfied: boolean;
+  unmetStepIds: string[];
+  failedOrBlockedStepIds: string[];
+  unknownOutcomeStepIds: string[];
+  reason?: string;
+}
+
+export function getUnsatisfiedDependencies(plan: TaskPlan, step: TaskStep): StepDependencyCheck {
+  const deps = Array.isArray(step.dependsOn) ? step.dependsOn : [];
+  if (deps.length === 0) {
+    return {
+      satisfied: true,
+      unmetStepIds: [],
+      failedOrBlockedStepIds: [],
+      unknownOutcomeStepIds: [],
+    };
+  }
+
+  const byId = new Map(plan.steps.map((s) => [s.id, s]));
+  const unmetStepIds: string[] = [];
+  const failedOrBlockedStepIds: string[] = [];
+  const unknownOutcomeStepIds: string[] = [];
+
+  for (const depId of deps) {
+    const depStep = byId.get(depId);
+    if (!depStep) {
+      failedOrBlockedStepIds.push(depId);
+      continue;
+    }
+    if (depStep.status === 'completed') {
+      continue;
+    }
+    if (depStep.status === 'unknown_outcome') {
+      unknownOutcomeStepIds.push(depId);
+      failedOrBlockedStepIds.push(depId);
+      continue;
+    }
+    if (depStep.status === 'failed' || depStep.status === 'cancelled') {
+      failedOrBlockedStepIds.push(depId);
+      continue;
+    }
+    unmetStepIds.push(depId);
+  }
+
+  const satisfied = unmetStepIds.length === 0 && failedOrBlockedStepIds.length === 0;
+  let reason: string | undefined;
+  if (unknownOutcomeStepIds.length > 0) {
+    reason = `Blocked by unreconciled unknown_outcome dependency: ${unknownOutcomeStepIds.join(', ')}`;
+  } else if (failedOrBlockedStepIds.length > 0) {
+    reason = `Blocked by failed or cancelled dependency: ${failedOrBlockedStepIds.join(', ')}`;
+  } else if (unmetStepIds.length > 0) {
+    reason = `Waiting on prerequisite steps: ${unmetStepIds.join(', ')}`;
+  }
+
+  return {
+    satisfied,
+    unmetStepIds,
+    failedOrBlockedStepIds,
+    unknownOutcomeStepIds,
+    reason,
+  };
+}
+
+export function areStepDependenciesSatisfied(plan: TaskPlan, step: TaskStep): boolean {
+  return getUnsatisfiedDependencies(plan, step).satisfied;
+}
+
+function buildCapabilityBadgesFromSteps(
+  steps: ReadonlyArray<TaskStep>,
+  detectedIntent: string,
+  nowMs: number,
+): CapabilityBadge[] {
+  const badgesMap = new Map<SupportedUltronCapability, CapabilityBadge>();
+  for (const step of steps) {
+    if (!badgesMap.has(step.capability)) {
+      const supported = isCapabilityExecutableInV1(step.capability);
+      badgesMap.set(step.capability, {
+        intent: detectedIntent || step.capability.replace(/_/g, ' '),
+        capability: step.capability,
+        toolsUsed:
+          step.capability === 'grounded_search'
+            ? ['ModelRouter', 'WebGrounding']
+            : step.capability === 'canvas_generation'
+              ? ['ModelRouter', 'InteractiveCanvas']
+              : step.capability === 'document_analysis'
+                ? ['ModelRouter', 'AttachmentIngestion']
+                : ['ModelRouter', 'IntelligenceOrchestrator'],
+        risk: step.risk,
+        supported,
+        ...(supported
+          ? {}
+          : {
+              reason: `ULTRON V1 does not include a built-in backend executor for "${step.capability}".`,
+            }),
+        timestamp: nowMs,
+      });
+    }
+  }
+  return Array.from(badgesMap.values());
+}
+
+function validateAndCloneParams(params: unknown): Record<string, unknown> {
+  if (params === undefined) return {};
+  if (!params || typeof params !== 'object' || Array.isArray(params)) {
+    throw new TaskValidationError(
+      'INVALID_STEP_PARAMS',
+      'Step params must be a plain JSON object.',
+      400,
+    );
+  }
+  const serialized = JSON.stringify(params);
+  if (serialized.length > MAX_STEP_PARAMS_BYTES) {
+    throw new TaskValidationError(
+      'STEP_PARAMS_TOO_LARGE',
+      `Step params exceed the maximum allowed size (${MAX_STEP_PARAMS_BYTES} bytes).`,
+      400,
+    );
+  }
+  return { ...(params as Record<string, unknown>) };
+}
+
+// ============================================================================
 // TASK PLAN CREATION & RETRIEVAL
 // ============================================================================
 
 export interface RawTaskStepInput {
+  id?: string;
   title: string;
   description: string;
   actionType?: string;
@@ -735,6 +1063,13 @@ export function generateTaskPlan(
   if (!cleanGoal) {
     throw new TaskValidationError('INVALID_GOAL', 'Task goal cannot be empty.', 400);
   }
+  if (cleanGoal.length > MAX_GOAL_CHARS) {
+    throw new TaskValidationError(
+      'INVALID_GOAL',
+      `Task goal cannot exceed ${MAX_GOAL_CHARS} characters.`,
+      400,
+    );
+  }
   if (!Array.isArray(rawSteps) || rawSteps.length === 0) {
     throw new TaskValidationError('EMPTY_STEPS', 'Task plan must contain at least 1 step.', 400);
   }
@@ -750,57 +1085,102 @@ export function generateTaskPlan(
   const now = options.nowMs ?? Date.now();
   const taskId = `task_${crypto.randomUUID().replace(/-/g, '')}`;
 
-  const badgesMap = new Map<SupportedUltronCapability, CapabilityBadge>();
+  const explicitIds = new Set<string>();
+  const positionalAliasMap = new Map<string, string>();
+  const resolvedStepIds: string[] = [];
+
+  for (let idx = 0; idx < rawSteps.length; idx++) {
+    const raw = rawSteps[idx]!;
+    if (raw.id !== undefined) {
+      if (typeof raw.id !== 'string' || !SAFE_STEP_ID_REGEX.test(raw.id.trim())) {
+        throw new TaskValidationError(
+          'INVALID_STEP_ID',
+          `Invalid step ID at index ${idx}: must match ${SAFE_STEP_ID_REGEX.source}.`,
+          400,
+        );
+      }
+      const cleanStepId = raw.id.trim();
+      if (explicitIds.has(cleanStepId)) {
+        throw new TaskValidationError(
+          'DUPLICATE_STEP_ID',
+          `Duplicate step ID "${cleanStepId}" in task plan.`,
+          400,
+        );
+      }
+      explicitIds.add(cleanStepId);
+      resolvedStepIds.push(cleanStepId);
+    } else {
+      const generatedId = `step_${idx + 1}_${crypto.randomUUID().slice(0, 6)}`;
+      resolvedStepIds.push(generatedId);
+      positionalAliasMap.set(`step_${idx + 1}`, generatedId);
+    }
+  }
+
+  // Never let a positional alias shadow an explicit caller-supplied step ID
+  for (const explicitId of explicitIds) {
+    positionalAliasMap.delete(explicitId);
+  }
 
   const steps: TaskStep[] = rawSteps.map((s, idx) => {
     // Default actionType to 'read' only if omitted; explicit empty or unknown string is preserved for conservative check
     const rawAction = s.actionType === undefined ? 'read' : s.actionType;
-    const actionType = rawAction.trim() || 'unknown';
-    const title = (s.title || `Step ${idx + 1}`).trim();
-    const description = (s.description || '').trim();
-    const params = s.params && typeof s.params === 'object' ? { ...s.params } : {};
+    const actionType = (typeof rawAction === 'string' ? rawAction.trim() : '') || 'unknown';
+    const title = (typeof s.title === 'string' ? s.title : `Step ${idx + 1}`)
+      .trim()
+      .slice(0, MAX_STEP_TITLE_CHARS);
+    const description = (typeof s.description === 'string' ? s.description : '')
+      .trim()
+      .slice(0, MAX_STEP_DESC_CHARS);
+    const params = validateAndCloneParams(s.params);
     const risk = classifyStepRisk(actionType, description, title, params);
     const capability = mapStepToCapability(actionType, title, description);
+    const executable = isCapabilityExecutableInV1(capability);
 
-    if (!badgesMap.has(capability)) {
-      badgesMap.set(capability, {
-        intent: options.detectedIntent || capability.replace(/_/g, ' '),
-        capability,
-        toolsUsed:
-          capability === 'grounded_search'
-            ? ['ModelRouter', 'WebGrounding']
-            : capability === 'canvas_generation'
-              ? ['ModelRouter', 'InteractiveCanvas']
-              : capability === 'document_analysis'
-                ? ['ModelRouter', 'AttachmentIngestion']
-                : ['ModelRouter', 'IntelligenceOrchestrator'],
-        risk,
-        timestamp: now,
-      });
+    let resolvedDependsOn: string[] | undefined;
+    if (s.dependsOn !== undefined) {
+      if (!Array.isArray(s.dependsOn)) {
+        throw new TaskValidationError(
+          'INVALID_DEPENDENCY',
+          `Step "${resolvedStepIds[idx]}" has a non-array dependsOn field.`,
+          400,
+        );
+      }
+      if (s.dependsOn.length > 0) {
+        resolvedDependsOn = s.dependsOn.map((dep) => {
+          if (typeof dep !== 'string' || !dep.trim()) return String(dep ?? '');
+          const cleanDep = dep.trim();
+          return positionalAliasMap.get(cleanDep) ?? cleanDep;
+        });
+      }
     }
 
     return {
-      id: `step_${idx + 1}_${crypto.randomUUID().slice(0, 6)}`,
-      title,
+      id: resolvedStepIds[idx]!,
+      title: title || `Step ${idx + 1}`,
       description,
       actionType,
       capability,
+      executable,
       params,
       risk,
       status: 'pending',
       retryCount: 0,
       maxRetries: risk === 'safe' ? MAX_SAFE_STEP_RETRIES : 0,
-      ...(Array.isArray(s.dependsOn) && s.dependsOn.length > 0 ? { dependsOn: s.dependsOn } : {}),
+      ...(resolvedDependsOn && resolvedDependsOn.length > 0 ? { dependsOn: resolvedDependsOn } : {}),
     };
   });
 
+  // Strict dependency graph validation (missing IDs, self-deps, duplicates, cycles)
+  validateTaskDependencies(steps);
+
+  const detectedIntent = options.detectedIntent || 'multi_step_task';
   const plan: TaskPlan = {
     taskId,
     callerKey,
     threadId: cleanThreadId,
     goal: cleanGoal,
-    detectedIntent: options.detectedIntent || 'multi_step_task',
-    capabilityBadges: Array.from(badgesMap.values()),
+    detectedIntent,
+    capabilityBadges: buildCapabilityBadgesFromSteps(steps, detectedIntent, now),
     planVersion: 1,
     status: 'planning',
     steps,
@@ -809,6 +1189,9 @@ export function generateTaskPlan(
     updatedAt: now,
     batchTimeoutMs: options.batchTimeoutMs ?? DEFAULT_BATCH_TIMEOUT_MS,
   };
+
+  // Persist first so a storage failure never leaves an unpersisted phantom plan in memory
+  persistTaskPlanToDisk(plan);
 
   // Bound total stored plans
   if (taskStore.size >= MAX_STORED_TASKS) {
@@ -827,7 +1210,6 @@ export function generateTaskPlan(
   }
 
   taskStore.set(taskId, plan);
-  persistTaskPlanToDisk(plan);
   return plan;
 }
 
@@ -894,38 +1276,56 @@ export function listThreadTaskPlans(
 
 export function updateTaskPlan(plan: TaskPlan, nowMs = Date.now()): TaskPlan {
   ensureStoreInitialized();
+  const prevUpdatedAt = plan.updatedAt;
+  const prevChecksum = plan.checksum;
   plan.updatedAt = nowMs;
-  taskStore.set(plan.taskId, plan);
-  persistTaskPlanToDisk(plan);
-  return plan;
+  try {
+    persistTaskPlanToDisk(plan);
+    taskStore.set(plan.taskId, plan);
+    return plan;
+  } catch (err) {
+    plan.updatedAt = prevUpdatedAt;
+    plan.checksum = prevChecksum;
+    throw err;
+  }
 }
 
 export function invalidateApprovalsForTask(taskId: string, stepId?: string): void {
-  let deleted = false;
+  const removed: Array<[string, ApprovalTicket]> = [];
   for (const [token, ticket] of activeApprovals.entries()) {
     if (ticket.taskId === taskId && (!stepId || ticket.stepId === stepId)) {
+      removed.push([token, ticket]);
       activeApprovals.delete(token);
-      deleted = true;
     }
   }
-  if (deleted) {
-    persistApprovalsToDisk();
+  if (removed.length > 0) {
+    try {
+      persistApprovalsToDisk();
+    } catch (err) {
+      for (const [token, ticket] of removed) {
+        activeApprovals.set(token, ticket);
+      }
+      throw err;
+    }
   }
+}
+
+export interface TaskStepModificationInput {
+  stepId: string;
+  title?: string;
+  description?: string;
+  actionType?: string;
+  params?: Record<string, unknown>;
+  dependsOn?: string[];
 }
 
 export function modifyTaskPlan(
   taskId: string,
   updates: {
     goal?: string;
-    stepUpdates?: Array<{
-      stepId: string;
-      title?: string;
-      description?: string;
-      actionType?: string;
-      params?: Record<string, unknown>;
-    }>;
+    stepUpdates?: TaskStepModificationInput[];
   },
-  auth?: { threadId?: string; callerKey?: string },
+  auth?: { threadId?: string; callerKey?: string; nowMs?: number },
 ): TaskPlan {
   ensureStoreInitialized();
   const plan = getTaskPlan(taskId, auth?.threadId, auth?.callerKey);
@@ -936,29 +1336,165 @@ export function modifyTaskPlan(
     throw new TaskStateTransitionError('task', plan.status, 'planning');
   }
 
-  if (typeof updates.goal === 'string' && updates.goal.trim()) {
-    plan.goal = updates.goal.trim();
+  if (!updates || typeof updates !== 'object') {
+    throw new TaskValidationError('INVALID_MODIFICATION', 'Modification payload is required.', 400);
   }
+
+  const hasGoalUpdate = updates.goal !== undefined;
+  const hasStepUpdates = updates.stepUpdates !== undefined;
+  if (!hasGoalUpdate && !hasStepUpdates) {
+    throw new TaskValidationError(
+      'INVALID_MODIFICATION',
+      'Provide a goal update or a non-empty stepUpdates array.',
+      400,
+    );
+  }
+
+  let nextGoal = plan.goal;
+  if (hasGoalUpdate) {
+    if (typeof updates.goal !== 'string' || !updates.goal.trim()) {
+      throw new TaskValidationError('INVALID_GOAL', 'Updated goal must be a non-empty string.', 400);
+    }
+    if (updates.goal.trim().length > MAX_GOAL_CHARS) {
+      throw new TaskValidationError(
+        'INVALID_GOAL',
+        `Updated goal cannot exceed ${MAX_GOAL_CHARS} characters.`,
+        400,
+      );
+    }
+    nextGoal = updates.goal.trim();
+  }
+
+  if (hasStepUpdates) {
+    if (!Array.isArray(updates.stepUpdates) || updates.stepUpdates.length === 0) {
+      throw new TaskValidationError(
+        'INVALID_STEP_UPDATES',
+        'stepUpdates must be a non-empty array of step modification objects.',
+        400,
+      );
+    }
+  }
+
+  // Validate and apply onto a deep candidate copy before mutating live plan or invalidating approvals
+  const now = auth?.nowMs ?? Date.now();
+  const candidate = clonePlanSnapshot(plan);
+  candidate.goal = nextGoal;
 
   if (Array.isArray(updates.stepUpdates)) {
     for (const upd of updates.stepUpdates) {
-      const step = plan.steps.find((s) => s.id === upd.stepId);
-      if (!step) continue;
-      if (step.status === 'completed' || step.status === 'running') {
+      if (!upd || typeof upd !== 'object' || typeof upd.stepId !== 'string' || !upd.stepId.trim()) {
+        throw new TaskValidationError(
+          'INVALID_STEP_UPDATES',
+          'Each stepUpdate entry must include a valid non-empty stepId.',
+          400,
+        );
+      }
+
+      const step = candidate.steps.find((s) => s.id === upd.stepId.trim());
+      if (!step) {
+        throw new TaskValidationError(
+          'STEP_NOT_FOUND',
+          `Step "${upd.stepId.trim()}" was not found in task plan.`,
+          404,
+        );
+      }
+
+      if (
+        step.status === 'completed' ||
+        step.status === 'running' ||
+        step.status === 'cancelled' ||
+        step.status === 'unknown_outcome'
+      ) {
         throw new TaskValidationError(
           'STEP_IMMUTABLE',
           `Cannot modify step "${step.id}" while in "${step.status}" status.`,
           409,
         );
       }
-      if (typeof upd.title === 'string' && upd.title.trim()) step.title = upd.title.trim();
-      if (typeof upd.description === 'string') step.description = upd.description.trim();
-      if (typeof upd.actionType === 'string') step.actionType = upd.actionType.trim() || 'unknown';
-      if (upd.params && typeof upd.params === 'object') step.params = { ...upd.params };
+
+      const hasFieldChange =
+        upd.title !== undefined ||
+        upd.description !== undefined ||
+        upd.actionType !== undefined ||
+        upd.params !== undefined ||
+        upd.dependsOn !== undefined;
+      if (!hasFieldChange) {
+        throw new TaskValidationError(
+          'INVALID_STEP_UPDATES',
+          `No modifiable fields supplied for step "${step.id}".`,
+          400,
+        );
+      }
+
+      if (upd.title !== undefined) {
+        if (typeof upd.title !== 'string' || !upd.title.trim()) {
+          throw new TaskValidationError(
+            'INVALID_STEP_TITLE',
+            `Step "${step.id}" title must be a non-empty string.`,
+            400,
+          );
+        }
+        if (upd.title.trim().length > MAX_STEP_TITLE_CHARS) {
+          throw new TaskValidationError(
+            'INVALID_STEP_TITLE',
+            `Step "${step.id}" title cannot exceed ${MAX_STEP_TITLE_CHARS} characters.`,
+            400,
+          );
+        }
+        step.title = upd.title.trim();
+      }
+
+      if (upd.description !== undefined) {
+        if (typeof upd.description !== 'string') {
+          throw new TaskValidationError(
+            'INVALID_STEP_DESCRIPTION',
+            `Step "${step.id}" description must be a string.`,
+            400,
+          );
+        }
+        if (upd.description.trim().length > MAX_STEP_DESC_CHARS) {
+          throw new TaskValidationError(
+            'INVALID_STEP_DESCRIPTION',
+            `Step "${step.id}" description cannot exceed ${MAX_STEP_DESC_CHARS} characters.`,
+            400,
+          );
+        }
+        step.description = upd.description.trim();
+      }
+
+      if (upd.actionType !== undefined) {
+        if (typeof upd.actionType !== 'string' || upd.actionType.trim().length > MAX_ACTION_TYPE_CHARS) {
+          throw new TaskValidationError(
+            'INVALID_ACTION_TYPE',
+            `Step "${step.id}" actionType must be a string within ${MAX_ACTION_TYPE_CHARS} characters.`,
+            400,
+          );
+        }
+        step.actionType = upd.actionType.trim() || 'unknown';
+      }
+
+      if (upd.params !== undefined) {
+        step.params = validateAndCloneParams(upd.params);
+      }
+
+      if (upd.dependsOn !== undefined) {
+        if (!Array.isArray(upd.dependsOn)) {
+          throw new TaskValidationError(
+            'INVALID_DEPENDENCY',
+            `Step "${step.id}" dependsOn must be an array of step IDs.`,
+            400,
+          );
+        }
+        step.dependsOn = upd.dependsOn.map((d) => (typeof d === 'string' ? d.trim() : String(d ?? '')));
+        if (step.dependsOn.length === 0) {
+          delete step.dependsOn;
+        }
+      }
 
       // Re-classify risk & capability deterministically after modification
       step.risk = classifyStepRisk(step.actionType, step.description, step.title, step.params);
       step.capability = mapStepToCapability(step.actionType, step.title, step.description);
+      step.executable = isCapabilityExecutableInV1(step.capability);
       step.maxRetries = step.risk === 'safe' ? MAX_SAFE_STEP_RETRIES : 0;
       delete step.approvalToken;
       delete step.approvalExpiresAt;
@@ -969,10 +1505,36 @@ export function modifyTaskPlan(
     }
   }
 
-  // Increment planVersion and invalidate all prior approvals
-  plan.planVersion += 1;
+  // Validate dependency graph after modifications (rejects introduced cycles / missing refs)
+  validateTaskDependencies(candidate.steps);
+
+  // Clear stale approval metadata across all steps since planVersion is advancing
+  for (const s of candidate.steps) {
+    delete s.approvalToken;
+    delete s.approvalExpiresAt;
+    delete s.approvalParamsHash;
+    if (s.status === 'waiting_approval') {
+      s.status = 'pending';
+    }
+  }
+  if (candidate.status === 'waiting_approval') {
+    candidate.status = 'paused';
+    candidate.pauseReason = 'plan_modified_requires_reapproval';
+  }
+
+  candidate.capabilityBadges = buildCapabilityBadgesFromSteps(
+    candidate.steps,
+    candidate.detectedIntent,
+    now,
+  );
+  candidate.planVersion += 1;
+  candidate.updatedAt = now;
+
+  // Persist atomically before updating live store and revoking tickets
+  persistTaskPlanToDisk(candidate);
   invalidateApprovalsForTask(taskId);
-  return updateTaskPlan(plan);
+  taskStore.set(taskId, candidate);
+  return candidate;
 }
 
 // ============================================================================
@@ -1006,12 +1568,16 @@ export function issueApprovalTicket(
   if (!step) {
     throw new TaskValidationError('STEP_NOT_FOUND', 'Step not found in task plan.', 404);
   }
-  if (step.status === 'completed' || step.status === 'cancelled') {
+  if (step.status === 'completed' || step.status === 'cancelled' || step.status === 'running') {
     throw new TaskStateTransitionError('step', step.status, 'waiting_approval');
   }
-
-  // Invalidate any previous tokens for this step
-  invalidateApprovalsForTask(taskId, stepId);
+  if (step.status === 'unknown_outcome') {
+    throw new TaskValidationError(
+      'STEP_UNKNOWN_OUTCOME_UNRECONCILED',
+      `Consequential step "${step.id}" has an unknown outcome and must be reconciled first.`,
+      409,
+    );
+  }
 
   const now = options.nowMs ?? Date.now();
   const ttl = options.ttlMs ?? APPROVAL_TTL_MS;
@@ -1019,7 +1585,7 @@ export function issueApprovalTicket(
   const effectiveActionType = (actionType || step.actionType || 'action').trim();
   const effectiveParams = params !== undefined ? params : step.params;
   const paramsHash = createHash(effectiveParams);
-  const approvalToken = `appr_${crypto.randomUUID().replace(/-/g, '')}`;
+  const approvalToken = `appr_${crypto.randomBytes(16).toString('hex')}`;
   const expiresAt = now + ttl;
 
   const ticket: ApprovalTicket = {
@@ -1035,15 +1601,38 @@ export function issueApprovalTicket(
     expiresAt,
   };
 
-  activeApprovals.set(approvalToken, ticket);
-  persistApprovalsToDisk();
+  // Snapshot existing tickets & plan for atomic rollback on storage failure
+  const previousTickets = new Map(activeApprovals);
+  const previousPlan = clonePlanSnapshot(plan);
 
-  step.approvalToken = approvalToken;
-  step.approvalExpiresAt = expiresAt;
-  step.approvalParamsHash = paramsHash;
-  step.status = 'waiting_approval';
-  plan.status = 'waiting_approval';
-  updateTaskPlan(plan, now);
+  try {
+    for (const [token, existing] of activeApprovals.entries()) {
+      if (existing.taskId === taskId && existing.stepId === stepId) {
+        activeApprovals.delete(token);
+      }
+    }
+    activeApprovals.set(approvalToken, ticket);
+    persistApprovalsToDisk();
+
+    step.approvalToken = approvalToken;
+    step.approvalExpiresAt = expiresAt;
+    step.approvalParamsHash = paramsHash;
+    step.status = 'waiting_approval';
+    plan.status = 'waiting_approval';
+    updateTaskPlan(plan, now);
+  } catch (err) {
+    activeApprovals.clear();
+    for (const [k, v] of previousTickets.entries()) {
+      activeApprovals.set(k, v);
+    }
+    try {
+      persistApprovalsToDisk();
+    } catch {
+      // Best-effort rollback on disk
+    }
+    taskStore.set(taskId, previousPlan);
+    throw err;
+  }
 
   return { approvalToken, expiresAt, planVersion };
 }
@@ -1069,7 +1658,11 @@ export function verifyAndConsumeApprovalTicket(
   const now = options.nowMs ?? Date.now();
   if (ticket.expiresAt <= now) {
     activeApprovals.delete(cleanToken);
-    persistApprovalsToDisk();
+    try {
+      persistApprovalsToDisk();
+    } catch {
+      // Expiration still rejects even if cleanup write fails
+    }
     return false;
   }
 
@@ -1079,13 +1672,18 @@ export function verifyAndConsumeApprovalTicket(
   const step = plan.steps.find((s) => s.id === stepId);
   if (!step) return false;
 
-  // Prevent duplicate execution of already completed or unknown_outcome consequential step
-  if (step.status === 'completed' || step.status === 'cancelled' || step.status === 'unknown_outcome') {
+  // Prevent duplicate execution of already completed, running, cancelled, or unknown_outcome consequential step
+  if (
+    step.status === 'completed' ||
+    step.status === 'cancelled' ||
+    step.status === 'unknown_outcome' ||
+    step.status === 'running'
+  ) {
     return false;
   }
   const ledgerKey = `${taskId}:${stepId}`;
   const existingLedger = executionLedger.get(ledgerKey);
-  if (existingLedger && existingLedger.status === 'confirmed') {
+  if (existingLedger && (existingLedger.status === 'confirmed' || existingLedger.status === 'dispatched')) {
     return false;
   }
 
@@ -1097,8 +1695,9 @@ export function verifyAndConsumeApprovalTicket(
     ticket.stepId !== stepId ||
     ticket.planVersion !== plan.planVersion ||
     ticket.actionType !== effectiveActionType ||
-    ticket.paramsHash !== createHash(effectiveParams) ||
-    step.approvalToken !== cleanToken
+    !timingSafeStringEqual(ticket.paramsHash, createHash(effectiveParams)) ||
+    !step.approvalToken ||
+    !timingSafeStringEqual(step.approvalToken, cleanToken)
   ) {
     return false;
   }
@@ -1111,12 +1710,19 @@ export function verifyAndConsumeApprovalTicket(
     return false;
   }
 
-  // Consume single-use ticket immediately
+  // Consume single-use ticket atomically; fail loud if checkpoint write fails so consequential action never proceeds unpersisted
+  const previousPlan = clonePlanSnapshot(plan);
   activeApprovals.delete(cleanToken);
-  persistApprovalsToDisk();
-  delete step.approvalToken;
-  updateTaskPlan(plan, now);
-  return true;
+  try {
+    persistApprovalsToDisk();
+    delete step.approvalToken;
+    updateTaskPlan(plan, now);
+    return true;
+  } catch (err) {
+    activeApprovals.set(cleanToken, ticket);
+    taskStore.set(taskId, previousPlan);
+    throw err;
+  }
 }
 
 export function requestFreshApproval(
@@ -1131,11 +1737,35 @@ export function requestFreshApproval(
   if (!plan) {
     throw new TaskAccessDeniedError('Task plan not found or access denied.');
   }
+  if (plan.status === 'cancelled' || plan.status === 'completed') {
+    throw new TaskStateTransitionError('task', plan.status, 'waiting_approval');
+  }
+  const step = plan.steps.find((s) => s.id === stepId);
+  if (!step) {
+    throw new TaskValidationError('STEP_NOT_FOUND', 'Step not found in task plan.', 404);
+  }
+  if (step.status === 'completed' || step.status === 'cancelled' || step.status === 'running') {
+    throw new TaskStateTransitionError('step', step.status, 'waiting_approval');
+  }
+  if (step.status === 'unknown_outcome') {
+    throw new TaskValidationError(
+      'STEP_UNKNOWN_OUTCOME_UNRECONCILED',
+      `Consequential step "${step.id}" has an unknown outcome and must be reconciled first.`,
+      409,
+    );
+  }
+
   // Increment planVersion to invalidate any stale parameters or prior tickets
+  const previousPlan = clonePlanSnapshot(plan);
   plan.planVersion += 1;
-  invalidateApprovalsForTask(taskId, stepId);
-  updateTaskPlan(plan, options.nowMs);
-  return issueApprovalTicket(taskId, stepId, actionType, params, options);
+  try {
+    invalidateApprovalsForTask(taskId, stepId);
+    updateTaskPlan(plan, options.nowMs);
+    return issueApprovalTicket(taskId, stepId, actionType, params, options);
+  } catch (err) {
+    taskStore.set(taskId, previousPlan);
+    throw err;
+  }
 }
 
 // ============================================================================
@@ -1153,12 +1783,36 @@ export function recordConsequentialStepDispatch(
   const step = plan.steps.find((s) => s.id === stepId);
   if (!step) throw new TaskValidationError('STEP_NOT_FOUND', 'Step not found.', 404);
 
+  if (step.risk !== 'consequential') {
+    throw new TaskValidationError(
+      'STEP_NOT_CONSEQUENTIAL',
+      `Step "${stepId}" is not a consequential step.`,
+      400,
+    );
+  }
+
+  const depCheck = getUnsatisfiedDependencies(plan, step);
+  if (!depCheck.satisfied) {
+    throw new TaskValidationError(
+      'DEPENDENCY_NOT_SATISFIED',
+      depCheck.reason || `Dependencies for step "${stepId}" are not satisfied.`,
+      409,
+    );
+  }
+
   const ledgerKey = `${taskId}:${stepId}`;
   const existing = executionLedger.get(ledgerKey);
   if (existing && existing.status === 'confirmed') {
     throw new TaskValidationError(
       'DUPLICATE_CONSEQUENTIAL_EXECUTION',
       `Consequential step "${stepId}" has already been executed and confirmed (receipt: ${existing.receipt}).`,
+      409,
+    );
+  }
+  if ((existing && existing.status === 'dispatched') || step.status === 'running') {
+    throw new TaskValidationError(
+      'CONCURRENT_CONSEQUENTIAL_DISPATCH',
+      `Consequential step "${stepId}" is already dispatched and in flight.`,
       409,
     );
   }
@@ -1169,9 +1823,12 @@ export function recordConsequentialStepDispatch(
       409,
     );
   }
+  if (step.status === 'completed' || step.status === 'cancelled') {
+    throw new TaskStateTransitionError('step', step.status, 'running');
+  }
 
   const now = options.nowMs ?? Date.now();
-  const attemptId = `att_${crypto.randomUUID().replace(/-/g, '')}`;
+  const attemptId = `att_${crypto.randomBytes(16).toString('hex')}`;
   const record: ConsequentialExecutionRecord = {
     key: ledgerKey,
     taskId,
@@ -1184,14 +1841,34 @@ export function recordConsequentialStepDispatch(
     status: 'dispatched',
     dispatchedAt: now,
   };
-  executionLedger.set(ledgerKey, record);
-  persistLedgerToDisk();
 
-  step.dispatchedAttemptId = attemptId;
-  step.dispatchedAt = now;
-  step.status = 'running';
-  updateTaskPlan(plan, now);
-  return attemptId;
+  const previousLedger = existing ? { ...existing } : undefined;
+  const previousPlan = clonePlanSnapshot(plan);
+
+  try {
+    executionLedger.set(ledgerKey, record);
+    persistLedgerToDisk();
+
+    assertValidStepTransition(step.status, 'running');
+    step.dispatchedAttemptId = attemptId;
+    step.dispatchedAt = now;
+    step.status = 'running';
+    updateTaskPlan(plan, now);
+    return attemptId;
+  } catch (err) {
+    if (previousLedger) {
+      executionLedger.set(ledgerKey, previousLedger);
+    } else {
+      executionLedger.delete(ledgerKey);
+    }
+    try {
+      persistLedgerToDisk();
+    } catch {
+      // Best-effort disk rollback
+    }
+    taskStore.set(taskId, previousPlan);
+    throw err;
+  }
 }
 
 export function confirmConsequentialStepExecution(
@@ -1199,45 +1876,109 @@ export function confirmConsequentialStepExecution(
   stepId: string,
   attemptId: string,
   resultText: string,
-  options: { nowMs?: number } = {},
+  options: { callerKey?: string; threadId?: string; nowMs?: number } = {},
 ): string {
   ensureStoreInitialized();
-  const plan = taskStore.get(taskId);
+  const plan =
+    options.callerKey !== undefined || options.threadId !== undefined
+      ? getTaskPlan(taskId, options.threadId, options.callerKey)
+      : taskStore.get(taskId) ?? null;
   if (!plan) throw new TaskAccessDeniedError();
   const step = plan.steps.find((s) => s.id === stepId);
   if (!step) throw new TaskValidationError('STEP_NOT_FOUND', 'Step not found.', 404);
 
-  const now = options.nowMs ?? Date.now();
-  const receipt = `rcpt_${crypto
-    .createHash('sha256')
-    .update(`${taskId}:${stepId}:${attemptId}:${now}`)
-    .digest('hex')
-    .slice(0, 20)}`;
+  const cleanAttemptId = (attemptId || '').trim();
+  if (!cleanAttemptId) {
+    throw new TaskValidationError(
+      'INVALID_EXECUTION_CONFIRMATION',
+      'A valid attemptId is required to confirm consequential step execution.',
+      409,
+    );
+  }
+
+  if (step.status !== 'running') {
+    throw new TaskValidationError(
+      'INVALID_EXECUTION_CONFIRMATION',
+      `Cannot confirm step "${stepId}" because its current status is "${step.status}" (expected "running").`,
+      409,
+    );
+  }
 
   const ledgerKey = `${taskId}:${stepId}`;
-  executionLedger.set(ledgerKey, {
-    key: ledgerKey,
-    taskId,
-    stepId,
-    callerKey: plan.callerKey,
-    threadId: plan.threadId,
-    attemptId,
-    actionType: step.actionType,
-    paramsHash: createHash(step.params),
-    status: 'confirmed',
-    receipt,
-    dispatchedAt: step.dispatchedAt ?? now,
-    confirmedAt: now,
-  });
-  persistLedgerToDisk();
+  const existingLedger = executionLedger.get(ledgerKey);
+  if (!existingLedger) {
+    throw new TaskValidationError(
+      'INVALID_EXECUTION_CONFIRMATION',
+      `No dispatched execution record found in ledger for step "${stepId}".`,
+      409,
+    );
+  }
+  if (existingLedger.status === 'confirmed') {
+    throw new TaskValidationError(
+      'DUPLICATE_CONSEQUENTIAL_EXECUTION',
+      `Consequential step "${stepId}" has already been confirmed.`,
+      409,
+    );
+  }
+  if (existingLedger.status !== 'dispatched') {
+    throw new TaskValidationError(
+      'INVALID_EXECUTION_CONFIRMATION',
+      `Execution record for step "${stepId}" is in "${existingLedger.status}" status and cannot be confirmed.`,
+      409,
+    );
+  }
 
-  step.status = 'completed';
-  step.result = resultText;
-  step.completedAt = now;
-  step.executionReceipt = receipt;
-  delete step.error;
-  updateTaskPlan(plan, now);
-  return receipt;
+  const expectedParamsHash = createHash(step.params);
+  if (
+    existingLedger.taskId !== taskId ||
+    existingLedger.stepId !== stepId ||
+    existingLedger.callerKey !== plan.callerKey ||
+    existingLedger.threadId !== plan.threadId ||
+    existingLedger.attemptId !== cleanAttemptId ||
+    step.dispatchedAttemptId !== cleanAttemptId ||
+    existingLedger.actionType !== step.actionType ||
+    !timingSafeStringEqual(existingLedger.paramsHash, expectedParamsHash)
+  ) {
+    throw new TaskValidationError(
+      'INVALID_EXECUTION_CONFIRMATION',
+      `Execution confirmation rejected: attemptId, caller/thread, actionType, or paramsHash does not match the dispatched ledger record.`,
+      409,
+    );
+  }
+
+  const now = options.nowMs ?? Date.now();
+  const receipt = `rcpt_${crypto.randomBytes(16).toString('hex')}`;
+
+  const previousLedger = { ...existingLedger };
+  const previousPlan = clonePlanSnapshot(plan);
+
+  try {
+    executionLedger.set(ledgerKey, {
+      ...existingLedger,
+      status: 'confirmed',
+      receipt,
+      confirmedAt: now,
+    });
+    persistLedgerToDisk();
+
+    assertValidStepTransition(step.status, 'completed');
+    step.status = 'completed';
+    step.result = resultText;
+    step.completedAt = now;
+    step.executionReceipt = receipt;
+    delete step.error;
+    updateTaskPlan(plan, now);
+    return receipt;
+  } catch (err) {
+    executionLedger.set(ledgerKey, previousLedger);
+    try {
+      persistLedgerToDisk();
+    } catch {
+      // Best-effort rollback
+    }
+    taskStore.set(taskId, previousPlan);
+    throw err;
+  }
 }
 
 export function hasConfirmedConsequentialExecution(taskId: string, stepId: string): boolean {
@@ -1258,15 +1999,21 @@ export function setStepUnknownOutcome(
   const step = plan.steps.find((s) => s.id === stepId);
   if (!step) return null;
 
-  step.status = 'unknown_outcome';
-  step.error = errorMsg;
-  plan.status = 'paused';
-  plan.pauseReason = 'unknown_outcome_requires_reconciliation';
-  return updateTaskPlan(plan, options.nowMs);
+  const previousPlan = clonePlanSnapshot(plan);
+  try {
+    step.status = 'unknown_outcome';
+    step.error = errorMsg;
+    plan.status = 'paused';
+    plan.pauseReason = 'unknown_outcome_requires_reconciliation';
+    return updateTaskPlan(plan, options.nowMs);
+  } catch (err) {
+    taskStore.set(taskId, previousPlan);
+    throw err;
+  }
 }
 
 export interface OutcomeVerificationEvidence {
-  /** Server-side verification probe or execution receipt confirming actual completion. */
+  /** Server-side verification probe callback (never a client-supplied boolean). */
   verificationProbe?: (step: TaskStep, plan: TaskPlan) => {
     verified: boolean;
     outcome: 'success' | 'failed';
@@ -1284,14 +2031,11 @@ export interface OutcomeVerificationEvidence {
  * Reconciles an interrupted consequential step in `unknown_outcome` state.
  *
  * CRITICAL SAFETY INVARIANT:
- * Never accepts an unverified claim that a consequential operation succeeded.
+ * Never accepts an unverified claim or client boolean that a consequential operation succeeded.
  * To transition `unknown_outcome -> completed`, the server must verify EITHER:
- * 1. A confirmed execution record in the server's `executionLedger` matching the step, OR
- * 2. A server-side `verificationProbe` returning `{ verified: true, outcome: 'success' }`.
- *
- * If a caller requests `outcome === 'success'` without server-verified evidence,
- * this function throws a `TaskValidationError` ('UNVERIFIED_OUTCOME_SUCCESS', 409)
- * and refuses to fabricate completion.
+ * 1. A confirmed execution record in the server's `executionLedger` strictly matching
+ *    taskId, stepId, callerKey, threadId, actionType, paramsHash, and (if provided) exact receipt, OR
+ * 2. A genuine server-side `verificationProbe` function returning `{ verified: true, outcome: 'success' }`.
  */
 export function reconcileUnknownOutcome(
   taskId: string,
@@ -1306,95 +2050,201 @@ export function reconcileUnknownOutcome(
   const step = plan.steps.find((s) => s.id === stepId);
   if (!step || step.status !== 'unknown_outcome') return null;
 
+  if (outcome !== 'success' && outcome !== 'failed') {
+    throw new TaskValidationError(
+      'INVALID_RECONCILIATION_OUTCOME',
+      'Reconciliation outcome must be "success" or "failed".',
+      400,
+    );
+  }
+
+  // Reject any non-function verificationProbe (such as a client-supplied boolean `true`)
+  if (evidence.verificationProbe !== undefined && typeof evidence.verificationProbe !== 'function') {
+    throw new TaskValidationError(
+      'INVALID_VERIFICATION_PROBE',
+      'Client-supplied verificationProbe flags are not accepted; server-side verification is required.',
+      400,
+    );
+  }
+
   const now = evidence.nowMs ?? Date.now();
   const ledgerKey = `${taskId}:${stepId}`;
   const ledgerEntry = executionLedger.get(ledgerKey);
+  const expectedParamsHash = createHash(step.params);
 
-  if (outcome === 'success') {
-    const ledgerConfirmed = Boolean(
-      ledgerEntry &&
-        ledgerEntry.status === 'confirmed' &&
-        (!evidence.executionReceipt || ledgerEntry.receipt === evidence.executionReceipt),
-    );
-    const probeResult = evidence.verificationProbe
-      ? evidence.verificationProbe(step, plan)
-      : null;
-    const probeConfirmed = Boolean(
-      probeResult && probeResult.verified === true && probeResult.outcome === 'success',
-    );
+  const previousPlan = clonePlanSnapshot(plan);
+  const previousLedger = ledgerEntry ? { ...ledgerEntry } : undefined;
 
-    if (!ledgerConfirmed && !probeConfirmed) {
-      throw new TaskValidationError(
-        'UNVERIFIED_OUTCOME_SUCCESS',
-        'Cannot reconcile unknown_outcome step as completed without verifiable server-side execution evidence.',
-        409,
+  try {
+    if (outcome === 'success') {
+      const providedReceipt =
+        typeof evidence.executionReceipt === 'string' && evidence.executionReceipt.trim()
+          ? evidence.executionReceipt.trim()
+          : undefined;
+
+      const ledgerMatchesStep = Boolean(
+        ledgerEntry &&
+          ledgerEntry.status === 'confirmed' &&
+          ledgerEntry.taskId === taskId &&
+          ledgerEntry.stepId === stepId &&
+          ledgerEntry.callerKey === plan.callerKey &&
+          ledgerEntry.threadId === plan.threadId &&
+          ledgerEntry.actionType === step.actionType &&
+          timingSafeStringEqual(ledgerEntry.paramsHash, expectedParamsHash) &&
+          typeof ledgerEntry.receipt === 'string' &&
+          ledgerEntry.receipt.startsWith('rcpt_'),
       );
-    }
 
-    assertValidStepTransition(step.status, 'completed');
-    const receipt =
-      ledgerEntry?.receipt ||
-      probeResult?.receipt ||
-      `rcpt_verified_${crypto.randomUUID().slice(0, 12)}`;
+      const ledgerConfirmed = Boolean(
+        ledgerMatchesStep &&
+          (!providedReceipt ||
+            (ledgerEntry?.receipt && timingSafeStringEqual(ledgerEntry.receipt, providedReceipt))),
+      );
 
-    executionLedger.set(ledgerKey, {
-      key: ledgerKey,
-      taskId,
-      stepId,
-      callerKey: plan.callerKey,
-      threadId: plan.threadId,
-      attemptId: step.dispatchedAttemptId || 'reconciled_attempt',
-      actionType: step.actionType,
-      paramsHash: createHash(step.params),
-      status: 'confirmed',
-      receipt,
-      dispatchedAt: step.dispatchedAt ?? now,
-      confirmedAt: now,
-    });
-    persistLedgerToDisk();
+      // If caller explicitly supplied a receipt that does NOT match the confirmed ledger entry, reject immediately
+      if (providedReceipt && !ledgerConfirmed) {
+        throw new TaskValidationError(
+          'UNVERIFIED_OUTCOME_SUCCESS',
+          'Provided execution receipt does not match a confirmed server ledger record for this step.',
+          409,
+        );
+      }
 
-    step.status = 'completed';
-    step.result =
-      probeResult?.details ||
-      details ||
-      `Verified and reconciled via ${ledgerConfirmed ? 'server execution ledger' : 'state verification probe'}.`;
-    step.completedAt = now;
-    step.executionReceipt = receipt;
-    step.reconciledBy = ledgerConfirmed ? 'server_ledger' : 'state_probe';
-    delete step.error;
-  } else {
-    assertValidStepTransition(step.status, 'failed');
-    if (ledgerEntry) {
-      ledgerEntry.status = 'failed';
+      const probeResult =
+        typeof evidence.verificationProbe === 'function'
+          ? evidence.verificationProbe(step, plan)
+          : null;
+      const probeConfirmed = Boolean(
+        probeResult && probeResult.verified === true && probeResult.outcome === 'success',
+      );
+
+      if (!ledgerConfirmed && !probeConfirmed) {
+        throw new TaskValidationError(
+          'UNVERIFIED_OUTCOME_SUCCESS',
+          'Cannot reconcile unknown_outcome step as completed without verifiable server-side execution evidence.',
+          409,
+        );
+      }
+
+      assertValidStepTransition(step.status, 'completed');
+      const receipt =
+        (ledgerConfirmed ? ledgerEntry?.receipt : undefined) ||
+        probeResult?.receipt ||
+        `rcpt_verified_${crypto.randomBytes(12).toString('hex')}`;
+
+      executionLedger.set(ledgerKey, {
+        key: ledgerKey,
+        taskId,
+        stepId,
+        callerKey: plan.callerKey,
+        threadId: plan.threadId,
+        attemptId: step.dispatchedAttemptId || ledgerEntry?.attemptId || 'reconciled_attempt',
+        actionType: step.actionType,
+        paramsHash: expectedParamsHash,
+        status: 'confirmed',
+        receipt,
+        dispatchedAt: step.dispatchedAt ?? ledgerEntry?.dispatchedAt ?? now,
+        confirmedAt: now,
+      });
       persistLedgerToDisk();
-    }
-    step.status = 'failed';
-    step.error =
-      details || 'Consequential operation outcome could not be verified and was marked failed.';
-    step.reconciledBy = 'manual_failure_ack';
-  }
 
-  delete plan.pauseReason;
-  const allCompleted = plan.steps.every((s) => s.status === 'completed');
-  plan.status = allCompleted ? 'completed' : outcome === 'failed' ? 'paused' : 'running';
-  return updateTaskPlan(plan, now);
+      step.status = 'completed';
+      step.result =
+        probeResult?.details ||
+        details ||
+        `Verified and reconciled via ${ledgerConfirmed ? 'server execution ledger' : 'state verification probe'}.`;
+      step.completedAt = now;
+      step.executionReceipt = receipt;
+      step.reconciledBy = ledgerConfirmed ? 'server_ledger' : 'state_probe';
+      delete step.error;
+    } else {
+      assertValidStepTransition(step.status, 'failed');
+      if (ledgerEntry) {
+        executionLedger.set(ledgerKey, {
+          ...ledgerEntry,
+          status: 'failed',
+        });
+        persistLedgerToDisk();
+      }
+      step.status = 'failed';
+      step.error =
+        details || 'Consequential operation outcome could not be verified and was marked failed.';
+      step.reconciledBy = 'manual_failure_ack';
+    }
+
+    const hasRemainingUnknown = plan.steps.some((s) => s.status === 'unknown_outcome');
+    const allCompleted = plan.steps.every((s) => s.status === 'completed');
+
+    if (allCompleted) {
+      delete plan.pauseReason;
+      plan.status = 'completed';
+      plan.completionReport = buildTaskCompletionReport(plan, now);
+    } else if (hasRemainingUnknown) {
+      plan.status = 'paused';
+      plan.pauseReason = 'unknown_outcome_requires_reconciliation';
+    } else if (outcome === 'failed') {
+      delete plan.pauseReason;
+      plan.status = 'paused';
+      plan.pauseReason = 'step_reconciled_failed';
+      plan.completionReport = buildTaskCompletionReport(plan, now);
+    } else {
+      delete plan.pauseReason;
+      plan.status = 'paused';
+      plan.pauseReason = 'reconciled_ready_to_resume';
+    }
+
+    return updateTaskPlan(plan, now);
+  } catch (err) {
+    if (previousLedger) {
+      executionLedger.set(ledgerKey, previousLedger);
+    } else {
+      executionLedger.delete(ledgerKey);
+    }
+    taskStore.set(taskId, previousPlan);
+    throw err;
+  }
 }
 
 export function buildTaskCompletionReport(plan: TaskPlan, nowMs = Date.now()): TaskCompletionReport {
-  const accomplished = plan.steps
-    .filter((s) => s.status === 'completed')
-    .map((s) => `${s.title}${s.result ? `: ${s.result.slice(0, 160)}` : ''}`);
-  const outputsProduced = plan.steps
-    .filter((s) => s.status === 'completed' && s.result)
-    .map((s) => s.result!.slice(0, 240));
-  const failures = plan.steps
-    .filter((s) => s.status === 'failed' || s.status === 'unknown_outcome')
-    .map((s) => `${s.title} (${s.status}): ${s.error || 'Failed'}`);
-  const remainingWork = plan.steps
-    .filter((s) => s.status === 'pending' || s.status === 'waiting_approval' || s.status === 'paused')
-    .map((s) => `${s.title} (${s.status})`);
+  const completedStepsList = plan.steps.filter((s) => s.status === 'completed');
+  const failedStepsList = plan.steps.filter((s) => s.status === 'failed');
+  const unknownStepsList = plan.steps.filter((s) => s.status === 'unknown_outcome');
+  const remainingStepsList = plan.steps.filter(
+    (s) => s.status === 'pending' || s.status === 'waiting_approval' || s.status === 'paused',
+  );
+
+  const accomplished = completedStepsList.map(
+    (s) => `${s.title}${s.result ? `: ${s.result.slice(0, 160)}` : ''}`,
+  );
+  const outputsProduced = completedStepsList
+    .filter((s) => Boolean(s.result))
+    .map((s) => `${s.title}: ${s.result!.slice(0, 240)}`);
+  const failures = [...failedStepsList, ...unknownStepsList].map(
+    (s) => `${s.title} (${s.status}): ${s.error || 'Failed'}`,
+  );
+  const remainingWork = remainingStepsList.map((s) => {
+    const depCheck = getUnsatisfiedDependencies(plan, s);
+    return depCheck.reason ? `${s.title} (${s.status} — ${depCheck.reason})` : `${s.title} (${s.status})`;
+  });
+
+  const totalSteps = plan.steps.length;
+  const summaryParts = [
+    `${completedStepsList.length}/${totalSteps} steps completed`,
+    failedStepsList.length > 0 ? `${failedStepsList.length} failed` : '',
+    unknownStepsList.length > 0 ? `${unknownStepsList.length} unknown outcome` : '',
+    remainingStepsList.length > 0 ? `${remainingStepsList.length} remaining` : '',
+  ].filter(Boolean);
 
   return {
+    taskId: plan.taskId,
+    goal: plan.goal,
+    status: plan.status,
+    completedSteps: completedStepsList.length,
+    failedSteps: failedStepsList.length,
+    unknownOutcomeSteps: unknownStepsList.length,
+    pendingSteps: remainingStepsList.length,
+    totalSteps,
+    summary: `${summaryParts.join(', ')}.`,
     accomplished,
     outputsProduced,
     failures,

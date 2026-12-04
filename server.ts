@@ -1064,8 +1064,12 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
         return;
       }
 
-      // Enforce per-caller tenant isolation when asset ownership metadata is recorded
-      if (resolved.ownerKey && resolved.ownerKey !== gate.caller.key) {
+      // Enforce fail-closed tenant isolation on persisted assets (missing/corrupted sidecar or owner mismatch -> 403)
+      if (
+        resolved.metadataStatus === 'corrupted' ||
+        resolved.metadataStatus === 'missing' ||
+        (resolved.ownerKey !== undefined && resolved.ownerKey !== gate.caller.key)
+      ) {
         res.status(403).json({ error: 'You do not have permission to access this media asset.' });
         return;
       }
@@ -1636,16 +1640,23 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
         ? req.body.threadId.trim().slice(0, 128)
         : 'default_thread';
     const goal = typeof req.body?.goal === 'string' ? req.body.goal.trim().slice(0, 10_000) : '';
+    if (req.body?.steps !== undefined && !Array.isArray(req.body.steps)) {
+      res.status(400).json({
+        error: 'steps must be an array of task step objects when provided.',
+        code: 'INVALID_STEPS',
+      });
+      return;
+    }
     const steps: RawTaskStepInput[] | undefined = Array.isArray(req.body?.steps)
-      ? req.body.steps
-          .filter(
-            (s: unknown): s is RawTaskStepInput =>
-              Boolean(
-                s &&
-                  typeof s === 'object' &&
-                  typeof (s as RawTaskStepInput).title === 'string',
-              ),
-          )
+      ? req.body.steps.filter(
+          (s: unknown): s is RawTaskStepInput =>
+            Boolean(
+              s &&
+                typeof s === 'object' &&
+                !Array.isArray(s) &&
+                typeof (s as RawTaskStepInput).title === 'string',
+            ),
+        )
       : undefined;
     const autoExecute = req.body?.autoExecute !== false;
 
@@ -1825,10 +1836,17 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
         ? req.body.threadId.trim().slice(0, 128)
         : 'default_thread';
     const stepId = typeof req.body?.stepId === 'string' ? req.body.stepId.trim() : '';
+    if (!stepId) {
+      res.status(400).json({
+        error: 'A valid stepId is required to refresh approval.',
+        code: 'INVALID_STEP_ID',
+      });
+      return;
+    }
     const actionType =
       typeof req.body?.actionType === 'string' ? req.body.actionType.trim() : undefined;
     const params =
-      req.body?.params && typeof req.body.params === 'object'
+      req.body?.params && typeof req.body.params === 'object' && !Array.isArray(req.body.params)
         ? (req.body.params as Record<string, unknown>)
         : undefined;
 
@@ -1840,6 +1858,7 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
         params,
         threadId,
         callerKey: gate.caller.key,
+        requireExecutableCapability: true,
       });
       res.json({ ok: true, ...result, taskPlan: result.plan });
     } catch (err) {
@@ -1862,15 +1881,37 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
       typeof req.body?.threadId === 'string' && req.body.threadId.trim()
         ? req.body.threadId.trim().slice(0, 128)
         : 'default_thread';
-    const goal = typeof req.body?.goal === 'string' ? req.body.goal.trim() : undefined;
-    const stepUpdates = Array.isArray(req.body?.stepUpdates) ? req.body.stepUpdates : undefined;
+    const goal = req.body?.goal !== undefined ? req.body.goal : undefined;
+    const stepUpdates = req.body?.stepUpdates !== undefined ? req.body.stepUpdates : undefined;
+
+    if (req.body?.stepId !== undefined && stepUpdates === undefined) {
+      res.status(400).json({
+        error: 'Invalid payload: pass step modifications inside stepUpdates: [{ stepId, ... }].',
+        code: 'INVALID_MODIFICATION',
+      });
+      return;
+    }
+    if (goal !== undefined && typeof goal !== 'string') {
+      res.status(400).json({
+        error: 'goal must be a non-empty string when provided.',
+        code: 'INVALID_GOAL',
+      });
+      return;
+    }
+    if (stepUpdates !== undefined && !Array.isArray(stepUpdates)) {
+      res.status(400).json({
+        error: 'stepUpdates must be an array of step modification objects.',
+        code: 'INVALID_STEP_UPDATES',
+      });
+      return;
+    }
 
     try {
       const plan = getDefaultOrchestrator().modifyPlan({
         taskId: req.params.taskId,
         threadId,
         callerKey: gate.caller.key,
-        goal,
+        goal: typeof goal === 'string' ? goal.trim() : undefined,
         stepUpdates,
       });
       res.json({ ok: true, plan, taskPlan: plan });
@@ -1985,7 +2026,29 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
         ? req.body.threadId.trim().slice(0, 128)
         : 'default_thread';
     const stepId = typeof req.body?.stepId === 'string' ? req.body.stepId.trim() : '';
-    const outcome: 'success' | 'failed' = req.body?.outcome === 'success' ? 'success' : 'failed';
+    if (!stepId) {
+      res.status(400).json({
+        error: 'A valid stepId is required for reconciliation.',
+        code: 'INVALID_STEP_ID',
+      });
+      return;
+    }
+    if (req.body?.verificationProbe !== undefined) {
+      res.status(400).json({
+        error: 'Client-supplied verificationProbe flags are rejected; outcome verification is strictly server-authoritative.',
+        code: 'INVALID_VERIFICATION_PROBE',
+      });
+      return;
+    }
+    const rawOutcome = req.body?.outcome;
+    if (rawOutcome !== 'success' && rawOutcome !== 'failed') {
+      res.status(400).json({
+        error: 'outcome must be explicitly "success" or "failed".',
+        code: 'INVALID_RECONCILIATION_OUTCOME',
+      });
+      return;
+    }
+    const outcome: 'success' | 'failed' = rawOutcome;
     const details =
       typeof req.body?.details === 'string' ? req.body.details.trim().slice(0, 500) : undefined;
     const executionReceipt =

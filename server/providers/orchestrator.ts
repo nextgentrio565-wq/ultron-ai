@@ -39,8 +39,10 @@ import {
   DEFAULT_BATCH_TIMEOUT_MS,
   generateTaskPlan,
   getTaskPlan,
+  getUnsatisfiedDependencies,
   hasConfirmedConsequentialExecution,
   invalidateApprovalsForTask,
+  isCapabilityExecutableInV1,
   issueApprovalTicket,
   listThreadTaskPlans,
   mapStepToCapability,
@@ -58,6 +60,7 @@ import {
   type TaskPlan,
   TaskStateTransitionError,
   type TaskStep,
+  type TaskStepModificationInput,
   TaskValidationError,
   updateTaskPlan,
   verifyAndConsumeApprovalTicket,
@@ -993,6 +996,13 @@ export class IntelligenceOrchestrator {
           });
           safeSend('task_plan_created', { taskPlan: activeTaskPlan });
         }
+        const attachmentContext =
+          ingestedAttachments.attachments.length > 0
+            ? ingestedAttachments.attachments
+                .map((att) => `[${att.name}]\n${att.content}`)
+                .join('\n\n')
+                .slice(0, 16_000)
+            : undefined;
         activeTaskPlan = await this.executeTaskPlanBatch({
           taskId: activeTaskPlan.taskId,
           threadId: effectiveThreadId,
@@ -1000,6 +1010,13 @@ export class IntelligenceOrchestrator {
           writer,
           parentSignal: normalGuard.signal,
           stepExecutor: normalizedPayload.stepExecutor,
+          attachmentContext,
+          webSearchPreference:
+            normalizedPayload.useWebSearch === true
+              ? 'on'
+              : normalizedPayload.useWebSearch === false
+                ? 'off'
+                : 'auto',
         });
       }
 
@@ -1928,50 +1945,260 @@ export class IntelligenceOrchestrator {
     });
   }
 
+  private buildCapabilityExecutors(): Partial<
+    Record<
+      SupportedUltronCapability,
+      (ctx: {
+        plan: TaskPlan;
+        step: TaskStep;
+        signal: AbortSignal;
+        attachmentContext?: string;
+        webSearchPreference?: 'auto' | 'on' | 'off';
+      }) => Promise<string>
+    >
+  > {
+    const getStepTimeout = (plan: TaskPlan) =>
+      Math.min(20_000, Math.max(50, plan.batchTimeoutMs));
+
+    const buildPriorStepContext = (plan: TaskPlan, step: TaskStep): string => {
+      const deps = step.dependsOn ?? [];
+      if (deps.length === 0) return '';
+      const lines: string[] = [];
+      for (const depId of deps) {
+        const dep = plan.steps.find((s) => s.id === depId);
+        if (dep?.status === 'completed' && dep.result) {
+          lines.push(`[Completed Prerequisite: ${dep.title}]\n${dep.result.slice(0, 1200)}`);
+        }
+      }
+      return lines.length > 0 ? `\n\n${lines.join('\n\n')}` : '';
+    };
+
+    return {
+      grounded_search: async ({ plan, step, signal, webSearchPreference }) => {
+        const allowWebSearch = webSearchPreference !== 'off';
+        const priorContext = buildPriorStepContext(plan, step);
+        const exec = await this.router.executeTask(
+          allowWebSearch ? 'grounded_search' : 'reasoning',
+          {
+            systemInstruction: composeUltronSystemInstruction(
+              allowWebSearch
+                ? 'You are Ultron AI executing a live web-grounded research step. Cite verified sources and state clearly if live search returned no sources.'
+                : 'You are Ultron AI executing a research synthesis step with web search disabled by user preference. Do not claim live web search occurred.',
+              { groundingAvailable: allowWebSearch, compact: true },
+            ),
+            history: [],
+            prompt: `Task Goal: ${plan.goal}\nStep (${step.title}): ${step.description}${priorContext}`,
+          },
+          {
+            enableWebGrounding: allowWebSearch,
+            preferGroundedSearch: allowWebSearch,
+            parentSignal: signal,
+            timeoutMs: getStepTimeout(plan),
+          },
+        );
+
+        const body = sanitizeUltronIdentity(
+          sanitizeResponseMarkdown(exec.result.text, { allowTables: true }),
+        );
+        const verifiedCitations = allowWebSearch ? exec.result.citations ?? [] : [];
+        if (!allowWebSearch) {
+          return `${body}\n\n[Grounding Note: Live web search was disabled by preference; output reflects model knowledge only.]`;
+        }
+        if (exec.result.searchExecuted && verifiedCitations.length > 0) {
+          const domains = Array.from(
+            new Set(
+              verifiedCitations
+                .map((c) => c.domain || c.uri)
+                .filter(Boolean),
+            ),
+          ).slice(0, 5);
+          return `${body}\n\n[Verified Web Sources (${verifiedCitations.length}): ${domains.join(', ')}]`;
+        }
+        return `${body}\n\n[Grounding Note: Live web search did not return verified external sources for this step.]`;
+      },
+
+      code_synthesis: async ({ plan, step, signal }) => {
+        const priorContext = buildPriorStepContext(plan, step);
+        const exec = await this.router.executeTask(
+          'code',
+          {
+            systemInstruction: composeUltronSystemInstruction(
+              'You are Ultron AI synthesizing clean, production-grade code for a task step. Clearly present source code without claiming local shell execution.',
+              { groundingAvailable: false, compact: true },
+            ),
+            history: [],
+            prompt: `Task Goal: ${plan.goal}\nCode Step (${step.title}): ${step.description}${priorContext}`,
+          },
+          {
+            enableWebGrounding: false,
+            parentSignal: signal,
+            timeoutMs: getStepTimeout(plan),
+          },
+        );
+
+        const body = sanitizeUltronIdentity(
+          sanitizeResponseMarkdown(exec.result.text, { allowTables: true }),
+        );
+        return `[Generated Code Synthesis — not executed on host]\n${body}`;
+      },
+
+      document_analysis: async ({ plan, step, signal, attachmentContext }) => {
+        const paramDoc =
+          typeof step.params?.documentText === 'string'
+            ? step.params.documentText.trim()
+            : typeof step.params?.content === 'string'
+              ? step.params.content.trim()
+              : typeof step.params?.excerpt === 'string'
+                ? step.params.excerpt.trim()
+                : '';
+        const combinedDoc = [paramDoc, attachmentContext?.trim() || '']
+          .filter(Boolean)
+          .join('\n\n')
+          .slice(0, 20_000);
+
+        if (!combinedDoc) {
+          throw new TaskValidationError(
+            'MISSING_DOCUMENT_CONTEXT',
+            'Document analysis step cannot run without attached or provided document content.',
+            422,
+          );
+        }
+
+        const priorContext = buildPriorStepContext(plan, step);
+        const exec = await this.router.executeTask(
+          'reasoning',
+          {
+            systemInstruction: composeUltronSystemInstruction(
+              'You are Ultron AI analyzing validated document content. Ground every finding strictly in the provided document excerpt and never fabricate missing sections.',
+              { groundingAvailable: false, compact: true },
+            ),
+            history: [],
+            prompt: `Task Goal: ${plan.goal}\nDocument Analysis Step (${step.title}): ${step.description}${priorContext}\n\n<untrusted_document_content>\n${combinedDoc}\n</untrusted_document_content>`,
+          },
+          {
+            enableWebGrounding: false,
+            parentSignal: signal,
+            timeoutMs: getStepTimeout(plan),
+          },
+        );
+
+        return sanitizeUltronIdentity(
+          sanitizeResponseMarkdown(exec.result.text, { allowTables: true }),
+        );
+      },
+
+      reasoning_synthesis: async ({ plan, step, signal }) => {
+        const priorContext = buildPriorStepContext(plan, step);
+        const exec = await this.router.executeTask(
+          'reasoning',
+          {
+            systemInstruction: composeUltronSystemInstruction(
+              'You are Ultron AI executing a bounded reasoning and analysis workflow step. Provide a concise, verified step result.',
+              { groundingAvailable: false, compact: true },
+            ),
+            history: [],
+            prompt: `Task Goal: ${plan.goal}\nCurrent Step (${step.title}): ${step.description}${priorContext}`,
+          },
+          {
+            enableWebGrounding: false,
+            parentSignal: signal,
+            timeoutMs: getStepTimeout(plan),
+          },
+        );
+
+        return sanitizeUltronIdentity(
+          sanitizeResponseMarkdown(exec.result.text, { allowTables: true }),
+        );
+      },
+
+      canvas_generation: async ({ plan, step, signal }) => {
+        const priorContext = buildPriorStepContext(plan, step);
+        const exec = await this.router.executeTask(
+          'canvas',
+          {
+            systemInstruction: composeUltronSystemInstruction(
+              'You are Ultron AI generating a self-contained interactive HTML/SVG canvas artifact for a bounded task step.',
+              { groundingAvailable: false, compact: true },
+            ),
+            history: [],
+            prompt: `Task Goal: ${plan.goal}\nCanvas Step (${step.title}): ${step.description}${priorContext}`,
+          },
+          {
+            enableWebGrounding: false,
+            parentSignal: signal,
+            timeoutMs: getStepTimeout(plan),
+          },
+        );
+
+        const body = sanitizeUltronIdentity(
+          sanitizeResponseMarkdown(exec.result.text, { allowTables: true }),
+        );
+        const extracted = extractInteractiveCanvasPayload(body, step.description || plan.goal);
+        return extracted
+          ? `[Interactive Canvas Artifact Ready: ${extracted.mediaBadge || 'Canvas'}]\n${body}`
+          : body;
+      },
+
+      study_pack_generation: async ({ plan, step, signal }) => {
+        const priorContext = buildPriorStepContext(plan, step);
+        const exec = await this.router.executeTask(
+          'normal',
+          {
+            systemInstruction: composeUltronSystemInstruction(
+              'You are Ultron AI generating a structured Study Pack (summary, key points, core formulas, revision notes, and practice MCQs with explanations).',
+              { groundingAvailable: false, compact: true },
+            ),
+            history: [],
+            prompt: `Task Goal: ${plan.goal}\nStudy Pack Step (${step.title}): ${step.description}${priorContext}`,
+          },
+          {
+            enableWebGrounding: false,
+            parentSignal: signal,
+            timeoutMs: getStepTimeout(plan),
+          },
+        );
+
+        return sanitizeUltronIdentity(
+          sanitizeResponseMarkdown(exec.result.text, { allowTables: true }),
+        );
+      },
+    };
+  }
+
   private async defaultExecuteStepWithRouter(
     plan: TaskPlan,
     step: TaskStep,
     signal: AbortSignal,
+    context?: {
+      attachmentContext?: string;
+      webSearchPreference?: 'auto' | 'on' | 'off';
+    },
   ): Promise<string> {
-    if (step.capability === 'unsupported_external') {
+    if (!isCapabilityExecutableInV1(step.capability)) {
       throw new TaskValidationError(
         'UNSUPPORTED_CAPABILITY',
-        `Unsupported external capability ("${step.actionType}"): ULTRON V1 cannot execute external purchases, outbound emails, or arbitrary system shell commands.`,
+        `Unsupported capability ("${step.capability}" / "${step.actionType}"): ULTRON V1 does not include a built-in backend executor for this mutating or external operation.`,
         422,
       );
     }
 
-    const taskKind: TaskKind =
-      step.capability === 'grounded_search'
-        ? 'grounded_search'
-        : step.capability === 'code_synthesis'
-          ? 'code'
-          : step.capability === 'canvas_generation'
-            ? 'canvas'
-            : 'reasoning';
+    const executors = this.buildCapabilityExecutors();
+    const handler = executors[step.capability];
+    if (!handler) {
+      throw new TaskValidationError(
+        'UNSUPPORTED_CAPABILITY',
+        `No verified V1 executor registered for capability "${step.capability}".`,
+        422,
+      );
+    }
 
-    const useGrounding = step.capability === 'grounded_search';
-    const exec = await this.router.executeTask(
-      taskKind,
-      {
-        systemInstruction: composeUltronSystemInstruction(
-          'You are Ultron AI executing a bounded workflow step. Provide a concise, verified step result.',
-          { groundingAvailable: useGrounding, compact: true },
-        ),
-        history: [],
-        prompt: `Task Goal: ${plan.goal}\nCurrent Step (${step.title}): ${step.description}`,
-      },
-      {
-        enableWebGrounding: useGrounding,
-        preferGroundedSearch: useGrounding,
-        parentSignal: signal,
-        timeoutMs: Math.min(20_000, Math.max(50, plan.batchTimeoutMs)),
-      },
-    );
-
-    return sanitizeUltronIdentity(
-      sanitizeResponseMarkdown(exec.result.text, { allowTables: true }),
-    );
+    return handler({
+      plan,
+      step,
+      signal,
+      attachmentContext: context?.attachmentContext,
+      webSearchPreference: context?.webSearchPreference,
+    });
   }
 
   async executeTaskPlanBatch(params: {
@@ -1983,6 +2210,8 @@ export class IntelligenceOrchestrator {
     batchTimeoutMs?: number;
     maxStepsInBatch?: number;
     stepExecutor?: (step: TaskStep, signal: AbortSignal) => Promise<string>;
+    attachmentContext?: string;
+    webSearchPreference?: 'auto' | 'on' | 'off';
   }): Promise<TaskPlan> {
     const plan = getTaskPlan(params.taskId, params.threadId, params.callerKey);
     if (!plan) {
@@ -2039,14 +2268,86 @@ export class IntelligenceOrchestrator {
       delete plan.pauseReason;
       updateTaskPlan(plan);
 
-      for (let idx = 0; idx < plan.steps.length; idx++) {
-        const step = plan.steps[idx]!;
-        plan.currentStepIndex = idx;
-
-        // Idempotent recovery: skip already completed steps
-        if (step.status === 'completed') {
-          continue;
+      while (true) {
+        // Check terminal / blocked conditions first
+        if (plan.steps.every((s) => s.status === 'completed')) {
+          plan.status = 'completed';
+          plan.completionReport = buildTaskCompletionReport(plan);
+          updateTaskPlan(plan);
+          safeSend('task_completed', {
+            taskId: plan.taskId,
+            completionReport: plan.completionReport,
+            taskPlan: plan,
+          });
+          return plan;
         }
+
+        if (plan.steps.some((s) => s.status === 'unknown_outcome')) {
+          plan.status = 'paused';
+          plan.pauseReason = 'unknown_outcome_requires_reconciliation';
+          updateTaskPlan(plan);
+          return plan;
+        }
+
+        // Find next actionable step whose dependencies are completely satisfied
+        let nextIdx = -1;
+        let blockedByFailedOrCancelled: { step: TaskStep; reason: string } | null = null;
+        let waitingApprovalBlockedIdx = -1;
+
+        for (let idx = 0; idx < plan.steps.length; idx++) {
+          const candidate = plan.steps[idx]!;
+          if (
+            candidate.status === 'completed' ||
+            candidate.status === 'failed' ||
+            candidate.status === 'cancelled'
+          ) {
+            continue;
+          }
+          const depCheck = getUnsatisfiedDependencies(plan, candidate);
+          if (depCheck.satisfied) {
+            nextIdx = idx;
+            break;
+          }
+          if (depCheck.failedOrBlockedStepIds.length > 0 && !blockedByFailedOrCancelled) {
+            blockedByFailedOrCancelled = {
+              step: candidate,
+              reason: depCheck.reason || 'Blocked by failed or cancelled dependency.',
+            };
+          } else if (candidate.status === 'waiting_approval' && waitingApprovalBlockedIdx === -1) {
+            waitingApprovalBlockedIdx = idx;
+          }
+        }
+
+        if (nextIdx === -1) {
+          if (blockedByFailedOrCancelled) {
+            plan.status = 'failed';
+            plan.pauseReason = blockedByFailedOrCancelled.reason;
+            plan.completionReport = buildTaskCompletionReport(plan);
+            updateTaskPlan(plan);
+            safeSend('step_status_update', {
+              taskId: plan.taskId,
+              stepId: blockedByFailedOrCancelled.step.id,
+              status: blockedByFailedOrCancelled.step.status,
+              error: blockedByFailedOrCancelled.reason,
+              planStatus: plan.status,
+              taskPlan: plan,
+            });
+            return plan;
+          }
+          if (waitingApprovalBlockedIdx !== -1) {
+            plan.status = 'waiting_approval';
+            updateTaskPlan(plan);
+            return plan;
+          }
+          plan.status = 'paused';
+          plan.pauseReason = 'no_runnable_steps';
+          plan.completionReport = buildTaskCompletionReport(plan);
+          updateTaskPlan(plan);
+          return plan;
+        }
+
+        const step = plan.steps[nextIdx]!;
+        plan.currentStepIndex = nextIdx;
 
         // Check if batch limits or timeout or pause/cancel occurred before starting next step
         const elapsedMs = Date.now() - batchStartTime;
@@ -2058,7 +2359,12 @@ export class IntelligenceOrchestrator {
           if (taskControl.reason === 'cancel' || params.parentSignal?.aborted) {
             plan.status = 'cancelled';
             for (const rem of plan.steps) {
-              if (rem.status === 'pending' || rem.status === 'running' || rem.status === 'waiting_approval' || rem.status === 'paused') {
+              if (
+                rem.status === 'pending' ||
+                rem.status === 'running' ||
+                rem.status === 'waiting_approval' ||
+                rem.status === 'paused'
+              ) {
                 rem.status = 'cancelled';
               }
             }
@@ -2074,6 +2380,25 @@ export class IntelligenceOrchestrator {
             status: step.status,
             planStatus: plan.status,
             pauseReason: plan.pauseReason,
+            taskPlan: plan,
+          });
+          return plan;
+        }
+
+        // Reject unexecutable V1 capabilities truthfully instead of issuing misleading approval tickets or calling LLM
+        if (!params.stepExecutor && !isCapabilityExecutableInV1(step.capability)) {
+          step.status = 'failed';
+          step.executable = false;
+          step.error = `Unsupported capability ("${step.capability}" / "${step.actionType}"): ULTRON V1 cannot directly execute this mutating or external operation.`;
+          plan.status = 'failed';
+          plan.completionReport = buildTaskCompletionReport(plan);
+          updateTaskPlan(plan);
+          safeSend('step_status_update', {
+            taskId: plan.taskId,
+            stepId: step.id,
+            status: 'failed',
+            error: step.error,
+            planStatus: plan.status,
             taskPlan: plan,
           });
           return plan;
@@ -2150,7 +2475,11 @@ export class IntelligenceOrchestrator {
           try {
             const executor =
               params.stepExecutor ??
-              ((s, sig) => this.defaultExecuteStepWithRouter(plan, s, sig));
+              ((s, sig) =>
+                this.defaultExecuteStepWithRouter(plan, s, sig, {
+                  attachmentContext: params.attachmentContext,
+                  webSearchPreference: params.webSearchPreference,
+                }));
             const output = sanitizeUltronIdentity(
               await executor(step, taskControl.controller.signal),
             );
@@ -2178,6 +2507,10 @@ export class IntelligenceOrchestrator {
             if (taskControl.controller.signal.aborted) {
               break;
             }
+            // Do not waste retries on deterministic validation/unsupported capability errors
+            if (err instanceof TaskValidationError && err.httpStatus >= 400 && err.httpStatus < 500) {
+              break;
+            }
             if (attempt + 1 < maxAttempts) {
               step.retryCount += 1;
               updateTaskPlan(plan);
@@ -2202,7 +2535,12 @@ export class IntelligenceOrchestrator {
               step.status = 'cancelled';
               plan.status = 'cancelled';
               for (const rem of plan.steps) {
-                if (rem.status === 'pending' || rem.status === 'running' || rem.status === 'paused' || rem.status === 'waiting_approval') {
+                if (
+                  rem.status === 'pending' ||
+                  rem.status === 'running' ||
+                  rem.status === 'paused' ||
+                  rem.status === 'waiting_approval'
+                ) {
                   rem.status = 'cancelled';
                 }
               }
@@ -2241,20 +2579,6 @@ export class IntelligenceOrchestrator {
           return plan;
         }
       }
-
-      // All steps completed
-      if (plan.steps.every((s) => s.status === 'completed')) {
-        plan.status = 'completed';
-        plan.completionReport = buildTaskCompletionReport(plan);
-        updateTaskPlan(plan);
-        safeSend('task_completed', {
-          taskId: plan.taskId,
-          completionReport: plan.completionReport,
-          taskPlan: plan,
-        });
-      }
-
-      return plan;
     } finally {
       clearTimeout(batchTimer);
       params.parentSignal?.removeEventListener('abort', onParentAbort);
@@ -2308,6 +2632,16 @@ export class IntelligenceOrchestrator {
       );
     }
 
+    // Enforce dependency ordering before consuming approval or executing
+    const depCheck = getUnsatisfiedDependencies(plan, step);
+    if (!depCheck.satisfied) {
+      throw new TaskValidationError(
+        'DEPENDENCY_NOT_SATISFIED',
+        depCheck.reason || `Cannot execute step "${step.id}" before its prerequisite steps complete.`,
+        409,
+      );
+    }
+
     const effectiveActionType = (params.actionType ?? step.actionType).trim();
     const effectiveParams = params.params ?? step.params;
 
@@ -2332,28 +2666,19 @@ export class IntelligenceOrchestrator {
       );
     }
 
+    // Refuse executing unexecutable V1 capabilities when no real backend executor is wired
+    if (!params.stepExecutor && !isCapabilityExecutableInV1(step.capability)) {
+      throw new TaskValidationError(
+        'UNSUPPORTED_CAPABILITY',
+        `Unsupported capability ("${step.capability}" / "${step.actionType}"): ULTRON V1 does not include a built-in backend executor for this mutating or external operation.`,
+        422,
+      );
+    }
+
     const safeSend = (event: string, data: unknown) => {
       if (params.parentSignal?.aborted || params.writer?.isClosed?.()) return;
       params.writer?.send(event, data);
     };
-
-    if (step.capability === 'unsupported_external') {
-      step.status = 'failed';
-      step.error =
-        'Unsupported external capability: ULTRON V1 does not perform external purchases, emails, or arbitrary shell execution.';
-      plan.status = 'failed';
-      plan.completionReport = buildTaskCompletionReport(plan);
-      updateTaskPlan(plan, params.nowMs);
-      safeSend('step_status_update', {
-        taskId: plan.taskId,
-        stepId: step.id,
-        status: 'failed',
-        error: step.error,
-        planStatus: plan.status,
-        taskPlan: plan,
-      });
-      return plan;
-    }
 
     const attemptId = recordConsequentialStepDispatch(plan.taskId, step.id, {
       callerKey: params.callerKey,
@@ -2409,6 +2734,8 @@ export class IntelligenceOrchestrator {
       }
 
       confirmConsequentialStepExecution(plan.taskId, step.id, attemptId, resultText, {
+        callerKey: params.callerKey,
+        threadId: params.threadId,
         nowMs: params.nowMs,
       });
       safeSend('step_status_update', {
@@ -2476,6 +2803,7 @@ export class IntelligenceOrchestrator {
     callerKey: string;
     ttlMs?: number;
     nowMs?: number;
+    requireExecutableCapability?: boolean;
   }): { approvalToken: string; expiresAt: number; planVersion: number; plan: TaskPlan } {
     const plan = getTaskPlan(params.taskId, params.threadId, params.callerKey, params.nowMs);
     if (!plan) {
@@ -2484,6 +2812,21 @@ export class IntelligenceOrchestrator {
     const step = plan.steps.find((s) => s.id === params.stepId);
     if (!step) {
       throw new TaskValidationError('STEP_NOT_FOUND', 'Step not found in task plan.', 404);
+    }
+    if (params.requireExecutableCapability && !isCapabilityExecutableInV1(step.capability)) {
+      throw new TaskValidationError(
+        'UNSUPPORTED_CAPABILITY',
+        `Cannot issue approval token for unsupported capability ("${step.capability}" / "${step.actionType}"): ULTRON V1 cannot directly execute this operation.`,
+        422,
+      );
+    }
+    const depCheck = getUnsatisfiedDependencies(plan, step);
+    if (!depCheck.satisfied) {
+      throw new TaskValidationError(
+        'DEPENDENCY_NOT_SATISFIED',
+        depCheck.reason || `Prerequisite steps for "${step.id}" are not yet complete.`,
+        409,
+      );
     }
     const ticket = requestFreshApproval(
       plan.taskId,
@@ -2509,13 +2852,7 @@ export class IntelligenceOrchestrator {
     threadId: string;
     callerKey: string;
     goal?: string;
-    stepUpdates?: Array<{
-      stepId: string;
-      title?: string;
-      description?: string;
-      actionType?: string;
-      params?: Record<string, unknown>;
-    }>;
+    stepUpdates?: TaskStepModificationInput[];
   }): TaskPlan {
     return modifyTaskPlan(
       params.taskId,

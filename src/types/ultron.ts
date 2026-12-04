@@ -104,6 +104,8 @@ export interface TaskStepUI {
   description: string;
   actionType: string;
   capability?: string;
+  executable?: boolean;
+  dependsOn?: string[];
   risk: 'safe' | 'consequential';
   status:
     | 'pending'
@@ -122,6 +124,7 @@ export interface TaskStepUI {
   approvalToken?: string;
   approvalExpiresAt?: number;
   executionReceipt?: string;
+  reconciledBy?: 'server_ledger' | 'state_probe' | 'manual_failure_ack';
   startedAt?: number;
   completedAt?: number;
   updatedAt?: number;

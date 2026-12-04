@@ -185,6 +185,7 @@ export interface ResolvedMediaAsset {
   ext: string;
   size: number;
   ownerKey?: string;
+  metadataStatus?: 'valid' | 'missing' | 'corrupted';
 }
 
 export async function resolveMediaAssetPath(
@@ -208,14 +209,19 @@ export async function resolveMediaAssetPath(
     if (!mimeType) return null;
 
     let ownerKey: string | undefined;
+    let metadataStatus: 'valid' | 'missing' | 'corrupted' = 'missing';
     try {
       const metaRaw = await fs.readFile(getMetadataPath(assetId), 'utf8');
       const parsed = JSON.parse(metaRaw) as Partial<MediaAssetMetadata>;
-      if (typeof parsed.ownerKey === 'string' && parsed.ownerKey.trim()) {
+      if (parsed && typeof parsed === 'object' && typeof parsed.ownerKey === 'string' && parsed.ownerKey.trim()) {
         ownerKey = parsed.ownerKey.trim();
+        metadataStatus = 'valid';
+      } else {
+        metadataStatus = 'corrupted';
       }
-    } catch {
-      // Legacy cached asset without sidecar metadata
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      metadataStatus = code === 'ENOENT' ? 'missing' : 'corrupted';
     }
 
     return {
@@ -224,6 +230,7 @@ export async function resolveMediaAssetPath(
       mimeType,
       ext,
       size: stat.size,
+      metadataStatus,
       ...(ownerKey ? { ownerKey } : {}),
     };
   } catch {

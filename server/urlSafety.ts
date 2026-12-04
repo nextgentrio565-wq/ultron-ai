@@ -260,6 +260,127 @@ export function isBlockedBinaryContentType(rawContentType: string | string[] | u
   return !isAllowedTextContentType(rawContentType);
 }
 
+/**
+ * Inspects raw response bytes to detect binary payloads (images, PDFs, archives,
+ * executables, media, NUL bytes, control characters, or invalid UTF-8) when a remote
+ * server omits its Content-Type header.
+ */
+export function isLikelyBinaryPayload(body: Buffer): boolean {
+  if (!Buffer.isBuffer(body) || body.length === 0) return false;
+  const sample = body.subarray(0, Math.min(body.length, 8192));
+
+  // Common binary magic numbers
+  if (
+    sample.length >= 8 &&
+    sample[0] === 0x89 &&
+    sample[1] === 0x50 &&
+    sample[2] === 0x4e &&
+    sample[3] === 0x47 &&
+    sample[4] === 0x0d &&
+    sample[5] === 0x0a &&
+    sample[6] === 0x1a &&
+    sample[7] === 0x0a
+  ) {
+    return true; // PNG
+  }
+  if (sample.length >= 3 && sample[0] === 0xff && sample[1] === 0xd8 && sample[2] === 0xff) {
+    return true; // JPEG
+  }
+  if (
+    sample.length >= 4 &&
+    sample[0] === 0x47 &&
+    sample[1] === 0x49 &&
+    sample[2] === 0x46 &&
+    sample[3] === 0x38
+  ) {
+    return true; // GIF8
+  }
+  if (
+    sample.length >= 5 &&
+    sample[0] === 0x25 &&
+    sample[1] === 0x50 &&
+    sample[2] === 0x44 &&
+    sample[3] === 0x46 &&
+    sample[4] === 0x2d
+  ) {
+    return true; // %PDF-
+  }
+  if (
+    sample.length >= 4 &&
+    sample[0] === 0x50 &&
+    sample[1] === 0x4b &&
+    (sample[2] === 0x03 || sample[2] === 0x05) &&
+    (sample[3] === 0x04 || sample[3] === 0x06)
+  ) {
+    return true; // ZIP / DOCX / JAR
+  }
+  if (sample.length >= 2 && sample[0] === 0x1f && sample[1] === 0x8b) {
+    return true; // GZIP
+  }
+  if (
+    sample.length >= 4 &&
+    sample[0] === 0x7f &&
+    sample[1] === 0x45 &&
+    sample[2] === 0x4c &&
+    sample[3] === 0x46
+  ) {
+    return true; // ELF
+  }
+  if (
+    sample.length >= 4 &&
+    sample[0] === 0x00 &&
+    sample[1] === 0x61 &&
+    sample[2] === 0x73 &&
+    sample[3] === 0x6d
+  ) {
+    return true; // WebAssembly
+  }
+  if (
+    sample.length >= 8 &&
+    sample[4] === 0x66 &&
+    sample[5] === 0x74 &&
+    sample[6] === 0x79 &&
+    sample[7] === 0x70
+  ) {
+    return true; // MP4 / ISO BMFF (ftyp)
+  }
+  if (
+    sample.length >= 12 &&
+    sample[0] === 0x52 &&
+    sample[1] === 0x49 &&
+    sample[2] === 0x46 &&
+    sample[3] === 0x46
+  ) {
+    const fourcc = sample.subarray(8, 12).toString('ascii');
+    if (fourcc === 'WEBP' || fourcc === 'WAVE' || fourcc === 'AVI ') {
+      return true;
+    }
+  }
+
+  // NUL bytes and disallowed ASCII control characters indicate binary data
+  let controlBytes = 0;
+  for (let i = 0; i < sample.length; i++) {
+    const b = sample[i]!;
+    if (b === 0x00) return true;
+    if (b < 0x20 && b !== 0x09 && b !== 0x0a && b !== 0x0d && b !== 0x0c) {
+      controlBytes += 1;
+    }
+  }
+  if (controlBytes / sample.length > 0.1) {
+    return true;
+  }
+
+  // Missing-Content-Type responses must also be valid UTF-8 text (use a safe boundary slice)
+  try {
+    const utf8CheckSlice = sample.length < body.length ? sample.subarray(0, Math.max(0, sample.length - 4)) : sample;
+    new TextDecoder('utf-8', { fatal: true }).decode(utf8CheckSlice);
+  } catch {
+    return true;
+  }
+
+  return false;
+}
+
 async function lookupWithTimeout(
   hostname: string,
   lookupAll: DnsAllLookupFn,
@@ -721,14 +842,21 @@ export async function safeFetchText(
     }
 
     const rawContentType = res.headers['content-type'];
+    const headerValue = Array.isArray(rawContentType) ? rawContentType[0] : rawContentType;
+    const normalizedMime = headerValue?.split(';')[0]?.trim().toLowerCase() || '';
     if (isBlockedBinaryContentType(rawContentType)) {
       throw new UrlFetchError(
         'unsupported_content',
         'Unsupported binary content type. Only text, HTML, Markdown, and JSON pages can be read.',
       );
     }
-    const contentType =
-      (Array.isArray(rawContentType) ? rawContentType[0] : rawContentType) || 'text/plain';
+    if (!normalizedMime && isLikelyBinaryPayload(res.body)) {
+      throw new UrlFetchError(
+        'unsupported_content',
+        'Unsupported binary payload detected with missing Content-Type header. Only UTF-8 text, HTML, Markdown, and JSON pages can be read.',
+      );
+    }
+    const contentType = headerValue || 'text/plain';
     const decoder = new TextDecoder('utf-8', { fatal: false });
     const text = decoder.decode(res.body);
     return { text, finalUrl: validated.toString(), contentType };

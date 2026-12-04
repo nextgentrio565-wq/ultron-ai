@@ -376,6 +376,7 @@ export default function App() {
     setEnableTaskPlanning,
     taskPlansById,
     setTaskPlansById,
+    activeThreadTaskPlans,
     handleApproveTaskStep,
     handleRequestFreshTaskApproval,
     handleReconcileTaskStep,
@@ -4954,6 +4955,31 @@ export default function App() {
               )}
 
               {renderedCompletedMessages}
+
+              {/* Hydrated thread task plans restored from server checkpoints after reload or thread switch */}
+              {activeThreadTaskPlans
+                .filter((hydratedPlan) => {
+                  if (streamingMsg?.taskPlan?.taskId === hydratedPlan.taskId) return false;
+                  return !displayedMessages.some(
+                    (m) =>
+                      m.taskPlan?.taskId === hydratedPlan.taskId ||
+                      msgVerificationMetaById[m.id]?.taskPlan?.taskId === hydratedPlan.taskId,
+                  );
+                })
+                .map((hydratedPlan) => (
+                  <TaskExecutionPanel
+                    key={`hydrated-${hydratedPlan.taskId}`}
+                    plan={hydratedPlan}
+                    capabilityBadges={hydratedPlan.capabilityBadges}
+                    onApproveStep={handleApproveTaskStep}
+                    onRequestFreshApproval={handleRequestFreshTaskApproval}
+                    onReconcile={handleReconcileTaskStep}
+                    onCancelTask={handleCancelTask}
+                    onPauseTask={handlePauseTask}
+                    onResumeTask={handleResumeTask}
+                    onModifyStep={handleModifyTaskStep}
+                  />
+                ))}
 
               {/* Active Streaming Assistant Reply — Crisp Spring Entrance + Layout-Stabilized Transition */}
               {streamingMsg && (

@@ -1,13 +1,41 @@
-import { useCallback, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
-import { normalizeTaskPlan } from '../lib/debateSse';
+import {
+  fetchThreadTaskPlans,
+  mergeHydratedTaskPlans,
+  normalizeTaskPlan,
+} from '../lib/debateSse';
 import type { TaskPlanUI } from '../types/ultron';
 import { buildAuthApiHeaders } from '../lib/storage';
+
+export { mergeHydratedTaskPlans, fetchThreadTaskPlans };
 
 export interface UseTaskPlansParams {
   user: User | null;
   activeThreadId: string | null;
   onSyncStreamingTaskPlan?: (plan: TaskPlanUI) => void;
+}
+
+/**
+ * Fetches persisted caller-scoped task plans for a given thread via GET /api/tasks?threadId=...
+ */
+export async function hydrateThreadTaskPlans(params: {
+  threadId: string;
+  user: User | null;
+  signal?: AbortSignal;
+  fetchImpl?: typeof fetch;
+  headersOverride?: Record<string, string>;
+}): Promise<TaskPlanUI[]> {
+  const cleanThreadId = params.threadId.trim();
+  if (!cleanThreadId) return [];
+
+  const authHeaders = params.headersOverride ?? (await buildAuthApiHeaders(params.user));
+  return fetchThreadTaskPlans({
+    threadId: cleanThreadId,
+    headers: authHeaders,
+    signal: params.signal,
+    fetchImpl: params.fetchImpl,
+  });
 }
 
 export function useTaskPlans({
@@ -17,6 +45,66 @@ export function useTaskPlans({
 }: UseTaskPlansParams) {
   const [enableTaskPlanning, setEnableTaskPlanning] = useState<boolean>(false);
   const [taskPlansById, setTaskPlansById] = useState<Record<string, TaskPlanUI>>({});
+  const [isHydratingTaskPlans, setIsHydratingTaskPlans] = useState<boolean>(false);
+
+  const authKey = user?.uid ?? 'guest';
+  const prevAuthKeyRef = useRef<string>(authKey);
+  const hydrationGenRef = useRef<number>(0);
+
+  // Clear stale task plan state whenever the authenticated caller identity changes (sign-in, sign-out, account switch)
+  useEffect(() => {
+    if (prevAuthKeyRef.current !== authKey) {
+      prevAuthKeyRef.current = authKey;
+      hydrationGenRef.current += 1;
+      setTaskPlansById({});
+    }
+  }, [authKey]);
+
+  // Hydrate persisted task plans from server whenever activeThreadId or caller identity changes
+  useEffect(() => {
+    const cleanThreadId = (activeThreadId || '').trim();
+    const generation = ++hydrationGenRef.current;
+
+    if (!cleanThreadId) {
+      setIsHydratingTaskPlans(false);
+      return;
+    }
+
+    const controller = new AbortController();
+    setIsHydratingTaskPlans(true);
+
+    void (async () => {
+      try {
+        const hydrated = await hydrateThreadTaskPlans({
+          threadId: cleanThreadId,
+          user,
+          signal: controller.signal,
+        });
+        if (controller.signal.aborted || hydrationGenRef.current !== generation) {
+          return;
+        }
+        setTaskPlansById((prev) => mergeHydratedTaskPlans(prev, hydrated, cleanThreadId));
+      } catch {
+        // Fail gracefully on transient network/abort errors without breaking chat UI
+      } finally {
+        if (!controller.signal.aborted && hydrationGenRef.current === generation) {
+          setIsHydratingTaskPlans(false);
+        }
+      }
+    })();
+
+    return () => {
+      controller.abort();
+    };
+  }, [activeThreadId, authKey, user]);
+
+  const activeThreadTaskPlans = useMemo(() => {
+    const cleanThreadId = (activeThreadId || '').trim();
+    if (!cleanThreadId) return [];
+    return Object.values(taskPlansById)
+      .filter((plan) => !plan.threadId || plan.threadId === cleanThreadId)
+      .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
+  }, [taskPlansById, activeThreadId]);
 
   const syncUpdatedTaskPlan = useCallback(
     (updatedRaw: unknown) => {
@@ -59,7 +147,7 @@ export function useTaskPlans({
           actionType,
           params,
           approvalToken,
-          autoResume: true,
+          continueBatch: true,
         }),
       });
       const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
@@ -108,7 +196,7 @@ export function useTaskPlans({
       stepId: string,
       outcome: 'success' | 'failed',
       details?: string,
-      evidence?: { executionReceipt?: string; verificationProbe?: boolean },
+      evidence?: { executionReceipt?: string },
     ) => {
       const threadId = resolveTaskThreadId(taskId);
       const authHeaders = await buildAuthApiHeaders(user);
@@ -177,7 +265,7 @@ export function useTaskPlans({
       const res = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/resume`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...authHeaders },
-        body: JSON.stringify({ threadId, autoExecute: true }),
+        body: JSON.stringify({ threadId }),
       });
       const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
       if (!res.ok) {
@@ -197,6 +285,7 @@ export function useTaskPlans({
         description?: string;
         actionType?: string;
         params?: Record<string, unknown>;
+        dependsOn?: string[];
       },
     ) => {
       const threadId = resolveTaskThreadId(taskId);
@@ -206,8 +295,12 @@ export function useTaskPlans({
         headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: JSON.stringify({
           threadId,
-          stepId,
-          ...updates,
+          stepUpdates: [
+            {
+              stepId,
+              ...updates,
+            },
+          ],
         }),
       });
       const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
@@ -224,6 +317,8 @@ export function useTaskPlans({
     setEnableTaskPlanning,
     taskPlansById,
     setTaskPlansById,
+    activeThreadTaskPlans,
+    isHydratingTaskPlans,
     syncUpdatedTaskPlan,
     handleApproveTaskStep,
     handleRequestFreshTaskApproval,
