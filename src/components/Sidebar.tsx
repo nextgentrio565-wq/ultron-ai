@@ -1,13 +1,15 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { AnimatePresence, motion } from 'motion/react';
+import { AnimatePresence, LayoutGroup, motion, useReducedMotion } from 'motion/react';
 import {
   BookOpen,
   Brain,
   Check,
   ChevronDown,
   ChevronRight,
+  FolderKanban,
   GraduationCap,
   HardDrive,
+  History,
   Loader2,
   LogIn,
   LogOut,
@@ -21,10 +23,11 @@ import {
   SlidersHorizontal,
   Tag,
   Trash2,
+  Wrench,
   X,
 } from 'lucide-react';
 import type { User } from 'firebase/auth';
-import { UltronEmblem } from './UltronEmblem';
+import { UltronLogo } from './UltronLogo';
 import {
   ChatMessage,
   ChatThread,
@@ -35,7 +38,12 @@ import {
   ThreadLabelId,
   UserSettings,
 } from '../types/ultron';
-import { TAB_SPRING } from '../lib/motionPresets';
+import {
+  EASE_OUT_EXPO,
+  STAGGER_ITEM_VARIANTS,
+  STAGGER_LIST_VARIANTS,
+  TAB_SPRING,
+} from '../lib/motionPresets';
 import { filterVisibleMemories } from '../lib/evolutionLoop';
 import {
   escapeRegExp,
@@ -78,6 +86,8 @@ interface SidebarProps {
   settings: UserSettings;
   logoLayoutId?: string;
   introHidden?: boolean;
+  rightPanelOpen?: boolean;
+  onToggleRightPanel?: () => void;
   onSignInGoogle: () => void;
   onSignOut: () => void;
 }
@@ -181,9 +191,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
   settings,
   logoLayoutId,
   introHidden = false,
+  rightPanelOpen = false,
+  onToggleRightPanel,
   onSignInGoogle,
   onSignOut,
 }) => {
+  const prefersReducedMotion = Boolean(useReducedMotion());
+  const [activeRailItem, setActiveRailItem] = useState<
+    'chat' | 'workspace' | 'tools' | 'history' | 'settings'
+  >('chat');
   const [localSearchQuery, setLocalSearchQuery] = useState('');
   const [localSenderFilter, setLocalSenderFilter] = useState<SearchSenderFilter>('all');
   const [searchScope, setSearchScope] = useState<SearchScope>('all');
@@ -221,8 +237,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   // Reset back to Threads list view when search query is cleared
   useEffect(() => {
     if (!searchQuery.trim()) {
-      setResultView('threads');
-      setExpandedHitThreads({});
+      setResultView((prev) => (prev === 'threads' ? prev : 'threads'));
+      setExpandedHitThreads((prev) => (Object.keys(prev).length === 0 ? prev : {}));
     }
   }, [searchQuery]);
 
@@ -523,10 +539,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
       <aside
         aria-hidden={!isOpen}
-        className={`fixed lg:static inset-y-0 left-0 z-40 flex flex-col overflow-hidden transition-all duration-200 ease-out shrink-0 ${
+        className={`fixed lg:static inset-y-0 left-0 z-40 flex flex-col overflow-hidden transition-[width,transform,opacity] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] shrink-0 ${
           isOpen
-            ? 'w-[276px] max-w-[84vw] translate-x-0 border-r shadow-2xl lg:shadow-none pointer-events-auto visible'
-            : 'w-[276px] max-w-[84vw] -translate-x-full border-r-0 pointer-events-none invisible lg:w-0 lg:translate-x-0'
+            ? 'w-[252px] max-w-[82vw] translate-x-0 border-r shadow-2xl lg:shadow-none pointer-events-auto visible opacity-100'
+            : 'w-[252px] max-w-[82vw] -translate-x-full border-r-0 pointer-events-none invisible opacity-0 lg:w-0 lg:translate-x-0'
         }`}
         style={{
           backgroundColor: 'var(--bg-sidebar)',
@@ -534,57 +550,180 @@ export const Sidebar: React.FC<SidebarProps> = ({
         }}
       >
         <motion.div
-          initial={{ opacity: 0, x: -12 }}
-          animate={introHidden ? { opacity: 0, x: -12 } : { opacity: 1, x: 0 }}
-          transition={{ duration: 0.28, delay: introHidden ? 0 : 0.05, ease: [0.16, 1, 0.3, 1] }}
-          className="w-[276px] max-w-[84vw] h-full flex flex-col"
+          initial={{ opacity: 0, x: -10 }}
+          animate={introHidden ? { opacity: 0, x: -10 } : { opacity: 1, x: 0 }}
+          transition={{ duration: 0.26, delay: introHidden ? 0 : 0.04, ease: [0.22, 1, 0.36, 1] }}
+          className="w-[252px] max-w-[82vw] h-full flex flex-col"
         >
           {/* Brand & Collapse */}
-          <div className="px-4 pt-4 pb-3 flex items-center justify-between">
+          <div className="h-13 px-4 flex items-center justify-between shrink-0">
             <button
               type="button"
               onClick={onNewChat}
               className="flex items-center gap-2.5 text-left group cursor-pointer"
             >
-              <motion.div
-                layoutId={logoLayoutId}
-                transition={{ type: 'spring', stiffness: 360, damping: 32 }}
-                className="shrink-0"
-              >
-                <UltronEmblem size="sm" glowColor={settings.coreGlowColor} />
-              </motion.div>
+              <div className="shrink-0">
+                <UltronLogo size="sm" glowColor={settings.coreGlowColor} />
+              </div>
               <span
-                className="font-display text-[15px] font-semibold tracking-tight whitespace-nowrap"
+                className="font-display text-[14px] font-semibold tracking-[0.06em] whitespace-nowrap"
                 style={{ color: 'var(--text-primary)' }}
               >
-                Ultron AI
+                ULTRON A.I.
               </span>
             </button>
-            <button
+            <motion.button
               type="button"
               onClick={onToggleOpen}
+              whileHover={prefersReducedMotion ? undefined : { y: -0.5 }}
+              whileTap={prefersReducedMotion ? undefined : { scale: 0.92 }}
               aria-label="Collapse sidebar"
-              className="p-1.5 rounded-lg transition-colors hover:opacity-100 opacity-75"
+              title="Collapse sidebar"
+              className="w-7 h-7 rounded-lg flex items-center justify-center transition-colors hover:bg-black/[0.05] dark:hover:bg-white/[0.08] cursor-pointer"
               style={{ color: 'var(--text-muted)' }}
             >
               <PanelLeftClose className="w-4 h-4" />
-            </button>
+            </motion.button>
           </div>
 
-          {/* + New Chat & Search */}
-          <div className="px-3 pb-3 space-y-2">
-            <button
+          {/* + New Chat, Staggered Primary Rail Navigation & Search */}
+          <div className="px-3 pb-3 space-y-2.5">
+            <motion.button
               type="button"
-              onClick={onNewChat}
-              className="w-full flex items-center justify-center gap-2 py-2.5 px-3.5 rounded-xl text-sm font-semibold transition-opacity hover:opacity-90 whitespace-nowrap"
+              onClick={() => {
+                setActiveRailItem('chat');
+                onNewChat();
+              }}
+              whileHover={prefersReducedMotion ? undefined : { y: -0.5, scale: 1.01 }}
+              whileTap={prefersReducedMotion ? undefined : { scale: 0.975 }}
+              transition={{ duration: 0.14 }}
+              className="w-full h-9.5 flex items-center justify-center gap-2 px-3.5 rounded-xl text-[13px] font-semibold transition-opacity hover:opacity-92 whitespace-nowrap cursor-pointer shadow-xs"
               style={{
                 backgroundColor: 'var(--cta-bg)',
                 color: 'var(--cta-text)',
               }}
             >
-              <Plus className="w-4 h-4" />
+              <Plus className="w-3.5 h-3.5" />
               New Chat
-            </button>
+            </motion.button>
+
+            {/* Animated Primary Left Rail Nav (Chat, Workspace, Tools, History, Settings) */}
+            <LayoutGroup id="left-rail-primary-nav" inherit={false}>
+              <motion.nav
+                aria-label="Workspace rail"
+                variants={STAGGER_LIST_VARIANTS}
+                initial={prefersReducedMotion ? false : 'hidden'}
+                animate={isOpen && !introHidden ? 'visible' : 'hidden'}
+                className="space-y-0.5 pt-0.5"
+              >
+                {(
+                  [
+                    {
+                      id: 'chat' as const,
+                      label: 'Chat',
+                      icon: <MessageSquare className="w-3.5 h-3.5 shrink-0" />,
+                      onClick: () => {
+                        setActiveRailItem('chat');
+                        onNewChat();
+                      },
+                    },
+                    {
+                      id: 'workspace' as const,
+                      label: 'Workspace',
+                      icon: <FolderKanban className="w-3.5 h-3.5 shrink-0" />,
+                      badge: rightPanelOpen ? 'Open' : undefined,
+                      onClick: () => {
+                        setActiveRailItem('workspace');
+                        onToggleRightPanel?.();
+                      },
+                    },
+                    {
+                      id: 'tools' as const,
+                      label: 'Tools',
+                      icon: <Wrench className="w-3.5 h-3.5 shrink-0" />,
+                      badge: enabledSkillsCount > 0 ? String(enabledSkillsCount) : undefined,
+                      onClick: () => {
+                        setActiveRailItem('tools');
+                        onOpenDrawer('roles');
+                      },
+                    },
+                    {
+                      id: 'history' as const,
+                      label: 'History',
+                      icon: <History className="w-3.5 h-3.5 shrink-0" />,
+                      badge: threads.length > 0 ? String(threads.length) : undefined,
+                      onClick: () => {
+                        setActiveRailItem('history');
+                        onEnsureSearchIndex?.();
+                        searchInputRef.current?.focus();
+                      },
+                    },
+                    {
+                      id: 'settings' as const,
+                      label: 'Settings',
+                      icon: <Settings className="w-3.5 h-3.5 shrink-0" />,
+                      onClick: () => {
+                        setActiveRailItem('settings');
+                        onOpenSettings();
+                      },
+                    },
+                  ]
+                ).map((item) => {
+                  const isActive =
+                    activeRailItem === item.id ||
+                    (item.id === 'workspace' && rightPanelOpen && activeRailItem === 'workspace');
+                  return (
+                    <motion.button
+                      key={item.id}
+                      type="button"
+                      variants={prefersReducedMotion ? undefined : STAGGER_ITEM_VARIANTS}
+                      whileHover={prefersReducedMotion ? undefined : { x: 3 }}
+                      whileTap={prefersReducedMotion ? undefined : { scale: 0.985 }}
+                      transition={{ duration: 0.14, ease: EASE_OUT_EXPO }}
+                      onClick={item.onClick}
+                      className="relative w-full min-h-[34px] flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl text-[13px] font-medium cursor-pointer touch-manipulation select-none transition-colors"
+                      style={{
+                        color: isActive ? 'var(--text-primary)' : 'var(--text-secondary)',
+                        willChange: 'transform',
+                      }}
+                    >
+                      {isActive && (
+                        <motion.span
+                          layoutId="railActivePill"
+                          transition={prefersReducedMotion ? { duration: 0.08 } : TAB_SPRING}
+                          className="absolute inset-0 rounded-xl border"
+                          style={{
+                            backgroundColor: 'var(--bg-elevated)',
+                            borderColor: 'var(--border-strong)',
+                          }}
+                        />
+                      )}
+                      <span className="relative z-10 inline-flex items-center gap-2.5 min-w-0">
+                        <span
+                          style={{
+                            color: isActive ? 'var(--accent-primary)' : 'var(--text-muted)',
+                          }}
+                          aria-hidden="true"
+                        >
+                          {item.icon}
+                        </span>
+                        <span className="truncate">{item.label}</span>
+                      </span>
+                      {item.badge && (
+                        <span
+                          className="relative z-10 text-[10.5px] font-mono tabular-nums"
+                          style={{
+                            color: isActive ? 'var(--accent-primary)' : 'var(--text-muted)',
+                          }}
+                        >
+                          {item.badge}
+                        </span>
+                      )}
+                    </motion.button>
+                  );
+                })}
+              </motion.nav>
+            </LayoutGroup>
 
             <div className="space-y-1.5">
               <div className="relative">
@@ -901,59 +1040,80 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
               {/* Compact Color-Coded Label Filter Strip */}
               {threads.length > 0 && (
-                <div
-                  className="flex flex-wrap items-center gap-1 pt-0.5"
-                  role="group"
-                  aria-label="Filter threads by label"
-                >
-                  <button
-                    type="button"
-                    onClick={() => setActiveLabelFilter('all')}
-                    className="px-2 py-0.5 rounded-md border text-[10.5px] font-medium transition-colors cursor-pointer"
-                    style={{
-                      backgroundColor:
-                        activeLabelFilter === 'all' ? 'var(--bg-elevated)' : 'transparent',
-                      borderColor:
-                        activeLabelFilter === 'all'
-                          ? 'var(--border-strong)'
-                          : 'var(--border-subtle)',
-                      color:
-                        activeLabelFilter === 'all'
-                          ? 'var(--text-primary)'
-                          : 'var(--text-muted)',
-                    }}
+                <LayoutGroup id="sidebar-label-filters" inherit={false}>
+                  <div
+                    className="flex flex-wrap items-center gap-1 pt-0.5"
+                    role="group"
+                    aria-label="Filter threads by label"
                   >
-                    All
-                  </button>
-                  {THREAD_LABELS.map((lbl) => {
-                    const count = labelCounts[lbl.id] || 0;
-                    const isSelected = activeLabelFilter === lbl.id;
-                    return (
-                      <button
-                        key={lbl.id}
-                        type="button"
-                        onClick={() =>
-                          setActiveLabelFilter((prev) => (prev === lbl.id ? 'all' : lbl.id))
-                        }
-                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[10.5px] font-medium transition-colors cursor-pointer"
-                        style={{
-                          backgroundColor: isSelected ? lbl.bg : 'transparent',
-                          borderColor: isSelected ? lbl.border : 'var(--border-subtle)',
-                          color: isSelected ? lbl.color : 'var(--text-muted)',
-                        }}
-                      >
-                        <span
-                          className="w-1.5 h-1.5 rounded-full shrink-0"
-                          style={{ backgroundColor: lbl.color }}
+                    <motion.button
+                      type="button"
+                      whileHover={prefersReducedMotion ? undefined : { y: -1, scale: 1.03 }}
+                      whileTap={prefersReducedMotion ? undefined : { scale: 0.95 }}
+                      onClick={() => setActiveLabelFilter('all')}
+                      className="relative px-2 py-0.5 rounded-md border text-[10.5px] font-medium transition-colors cursor-pointer"
+                      style={{
+                        borderColor:
+                          activeLabelFilter === 'all'
+                            ? 'var(--border-strong)'
+                            : 'var(--border-subtle)',
+                        color:
+                          activeLabelFilter === 'all'
+                            ? 'var(--text-primary)'
+                            : 'var(--text-muted)',
+                      }}
+                    >
+                      {activeLabelFilter === 'all' && (
+                        <motion.span
+                          layoutId="labelFilterPill"
+                          transition={prefersReducedMotion ? { duration: 0.08 } : TAB_SPRING}
+                          className="absolute inset-0 rounded-md"
+                          style={{ backgroundColor: 'var(--bg-elevated)' }}
                         />
-                        <span>{lbl.name}</span>
-                        {count > 0 && (
-                          <span className="font-mono text-[9.5px] opacity-75">{count}</span>
-                        )}
-                      </button>
-                    );
-                  })}
-                </div>
+                      )}
+                      <span className="relative z-10">All</span>
+                    </motion.button>
+                    {THREAD_LABELS.map((lbl) => {
+                      const count = labelCounts[lbl.id] || 0;
+                      const isSelected = activeLabelFilter === lbl.id;
+                      return (
+                        <motion.button
+                          key={lbl.id}
+                          type="button"
+                          whileHover={prefersReducedMotion ? undefined : { y: -1, scale: 1.03 }}
+                          whileTap={prefersReducedMotion ? undefined : { scale: 0.95 }}
+                          onClick={() =>
+                            setActiveLabelFilter((prev) => (prev === lbl.id ? 'all' : lbl.id))
+                          }
+                          className="relative inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[10.5px] font-medium transition-colors cursor-pointer"
+                          style={{
+                            borderColor: isSelected ? lbl.border : 'var(--border-subtle)',
+                            color: isSelected ? lbl.color : 'var(--text-muted)',
+                          }}
+                        >
+                          {isSelected && (
+                            <motion.span
+                              layoutId="labelFilterPill"
+                              transition={prefersReducedMotion ? { duration: 0.08 } : TAB_SPRING}
+                              className="absolute inset-0 rounded-md"
+                              style={{ backgroundColor: lbl.bg }}
+                            />
+                          )}
+                          <span className="relative z-10 inline-flex items-center gap-1">
+                            <span
+                              className="w-1.5 h-1.5 rounded-full shrink-0"
+                              style={{ backgroundColor: lbl.color }}
+                            />
+                            <span>{lbl.name}</span>
+                            {count > 0 && (
+                              <span className="font-mono text-[9.5px] opacity-75">{count}</span>
+                            )}
+                          </span>
+                        </motion.button>
+                      );
+                    })}
+                  </div>
+                </LayoutGroup>
               )}
             </div>
           </div>
@@ -1441,246 +1601,192 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </div>
 
           {/* Structured Workspace & Intelligence Navigation Hub */}
+          {/* Minimalist Icon-Led Quick Tools Strip */}
           <div
-            className="px-3 py-3 border-t space-y-2"
+            className="px-3 py-2 border-t flex items-center justify-between gap-1 shrink-0"
+            style={{ borderColor: 'var(--border-subtle)' }}
+            role="toolbar"
+            aria-label="Workspace quick tools"
+          >
+            <motion.button
+              type="button"
+              onClick={() => onOpenDrawer('roles')}
+              whileHover={prefersReducedMotion ? undefined : { y: -1 }}
+              whileTap={prefersReducedMotion ? undefined : { scale: 0.94 }}
+              title={`Workspace Role: ${activeRoleName}`}
+              aria-label={`Workspace Role: ${activeRoleName}`}
+              className="flex-1 h-8 rounded-lg flex items-center justify-center transition-colors hover:bg-black/[0.045] cursor-pointer touch-manipulation"
+              style={{ color: 'var(--text-secondary)' }}
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5" style={{ color: 'var(--accent-primary)' }} />
+            </motion.button>
+
+            {onOpenMemoryInspector && (
+              <motion.button
+                type="button"
+                onClick={onOpenMemoryInspector}
+                whileHover={prefersReducedMotion ? undefined : { y: -1 }}
+                whileTap={prefersReducedMotion ? undefined : { scale: 0.94 }}
+                title={`Memory Bank (${filterVisibleMemories(settings.memories).length}/40)`}
+                aria-label="Open Memory Bank"
+                className="relative flex-1 h-8 rounded-lg flex items-center justify-center transition-colors hover:bg-black/[0.045] cursor-pointer touch-manipulation"
+                style={{ color: 'var(--text-secondary)' }}
+              >
+                <Brain className="w-3.5 h-3.5" />
+                {filterVisibleMemories(settings.memories).length > 0 && (
+                  <span
+                    className="ml-1 text-[10px] font-mono tabular-nums"
+                    style={{ color: 'var(--text-muted)' }}
+                  >
+                    {filterVisibleMemories(settings.memories).length}
+                  </span>
+                )}
+              </motion.button>
+            )}
+
+            <motion.button
+              type="button"
+              onClick={() => onOpenDrawer('skills')}
+              whileHover={prefersReducedMotion ? undefined : { y: -1 }}
+              whileTap={prefersReducedMotion ? undefined : { scale: 0.94 }}
+              title={`GitHub Skills (${enabledSkillsCount} active)`}
+              aria-label="Open GitHub Skills"
+              className="flex-1 h-8 rounded-lg flex items-center justify-center transition-colors hover:bg-black/[0.045] cursor-pointer touch-manipulation"
+              style={{ color: 'var(--text-secondary)' }}
+            >
+              <BookOpen className="w-3.5 h-3.5" />
+            </motion.button>
+
+            <motion.button
+              type="button"
+              onClick={() => onOpenDrawer('connectors')}
+              whileHover={prefersReducedMotion ? undefined : { y: -1 }}
+              whileTap={prefersReducedMotion ? undefined : { scale: 0.94 }}
+              title={`Connectors${attachmentsCount > 0 ? ` (${attachmentsCount} queued)` : ''}`}
+              aria-label="Open Connectors"
+              className="flex-1 h-8 rounded-lg flex items-center justify-center transition-colors hover:bg-black/[0.045] cursor-pointer touch-manipulation"
+              style={{ color: attachmentsCount > 0 ? 'var(--accent-primary)' : 'var(--text-secondary)' }}
+            >
+              <Plug className="w-3.5 h-3.5" />
+            </motion.button>
+
+            <motion.button
+              type="button"
+              onClick={() => onOpenDrawer('drive')}
+              whileHover={prefersReducedMotion ? undefined : { y: -1 }}
+              whileTap={prefersReducedMotion ? undefined : { scale: 0.94 }}
+              title={driveConnected ? 'Google Drive (Connected)' : 'Connect Google Drive'}
+              aria-label="Google Drive"
+              className="flex-1 h-8 rounded-lg flex items-center justify-center transition-colors hover:bg-black/[0.045] cursor-pointer touch-manipulation"
+              style={{ color: driveConnected ? '#16A34A' : 'var(--text-secondary)' }}
+            >
+              <HardDrive className="w-3.5 h-3.5" />
+            </motion.button>
+
+            {onOpenStudyPack && (
+              <motion.button
+                type="button"
+                onClick={onOpenStudyPack}
+                whileHover={prefersReducedMotion ? undefined : { y: -1 }}
+                whileTap={prefersReducedMotion ? undefined : { scale: 0.94 }}
+                title="Study Pack Studio (PDF)"
+                aria-label="Open Study Pack Studio"
+                className="flex-1 h-8 rounded-lg flex items-center justify-center transition-colors hover:bg-black/[0.045] cursor-pointer touch-manipulation"
+                style={{ color: 'var(--text-secondary)' }}
+              >
+                <GraduationCap className="w-3.5 h-3.5" />
+              </motion.button>
+            )}
+          </div>
+
+          {/* Flat Minimalist Profile Footer (No nested card-in-card) */}
+          <div
+            className="px-3 py-2.5 border-t shrink-0"
             style={{ borderColor: 'var(--border-subtle)' }}
           >
-            <div className="px-2 flex items-center justify-between">
-              <span
-                className="text-[11px] font-mono uppercase tracking-wider font-semibold select-none"
-                style={{ color: 'var(--text-muted)' }}
-              >
-                Workspace & Intelligence
-              </span>
-            </div>
-
-            <div className="space-y-0.5">
-              <button
-                type="button"
-                onClick={() => onOpenDrawer('roles')}
-                className="w-full min-h-[38px] flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl text-[13px] font-medium transition-colors hover:bg-white/[0.05] cursor-pointer touch-manipulation"
-                style={{ color: 'var(--text-primary)' }}
-              >
-                <span className="flex items-center gap-2.5 whitespace-nowrap">
-                  <SlidersHorizontal className="w-4 h-4 shrink-0" style={{ color: 'var(--accent-primary)' }} />
-                  <span>Workspace Role</span>
-                </span>
-                <span
-                  className="text-xs font-mono truncate max-w-[112px]"
-                  style={{ color: 'var(--text-secondary)' }}
-                >
-                  {activeRoleName}
-                </span>
-              </button>
-
-              {onOpenMemoryInspector && (
-                <button
-                  type="button"
-                  onClick={onOpenMemoryInspector}
-                  className="w-full min-h-[38px] flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl text-[13px] font-medium transition-colors hover:bg-white/[0.05] cursor-pointer touch-manipulation"
-                  style={{ color: 'var(--text-primary)' }}
-                >
-                  <span className="flex items-center gap-2.5 whitespace-nowrap">
-                    <Brain className="w-4 h-4 shrink-0 text-purple-400" />
-                    <span>Memory Bank</span>
-                  </span>
-                  <span
-                    className="text-xs font-mono tabular-nums"
-                    style={{ color: 'var(--text-secondary)' }}
-                  >
-                    {filterVisibleMemories(settings.memories).length}/40
-                  </span>
-                </button>
-              )}
-
-              <button
-                type="button"
-                onClick={() => onOpenDrawer('skills')}
-                className="w-full min-h-[38px] flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl text-[13px] font-medium transition-colors hover:bg-white/[0.05] cursor-pointer touch-manipulation"
-                style={{ color: 'var(--text-primary)' }}
-              >
-                <span className="flex items-center gap-2.5 whitespace-nowrap">
-                  <BookOpen className="w-4 h-4 shrink-0 text-emerald-400" />
-                  <span>GitHub Skills</span>
-                </span>
-                <span
-                  className="text-xs font-mono tabular-nums"
-                  style={{ color: 'var(--text-secondary)' }}
-                >
-                  {enabledSkillsCount} active
-                </span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => onOpenDrawer('connectors')}
-                className="w-full min-h-[38px] flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl text-[13px] font-medium transition-colors hover:bg-white/[0.05] cursor-pointer touch-manipulation"
-                style={{ color: 'var(--text-primary)' }}
-              >
-                <span className="flex items-center gap-2.5 whitespace-nowrap">
-                  <Plug className="w-4 h-4 shrink-0 text-sky-400" />
-                  <span>Connectors</span>
-                </span>
-                <span
-                  className="text-xs font-mono tabular-nums"
-                  style={{ color: 'var(--text-secondary)' }}
-                >
-                  {attachmentsCount > 0 ? `${attachmentsCount} queued` : 'Ready'}
-                </span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => onOpenDrawer('drive')}
-                className="w-full min-h-[38px] flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl text-[13px] font-medium transition-colors hover:bg-white/[0.05] cursor-pointer touch-manipulation"
-                style={{ color: 'var(--text-primary)' }}
-              >
-                <span className="flex items-center gap-2.5 whitespace-nowrap">
-                  <HardDrive
-                    className="w-4 h-4 shrink-0"
-                    style={{ color: driveConnected ? '#34D399' : 'var(--text-muted)' }}
-                  />
-                  <span>Google Drive</span>
-                </span>
-                <span
-                  className="text-xs font-mono tabular-nums"
-                  style={{ color: driveConnected ? '#34D399' : 'var(--text-muted)' }}
-                >
-                  {driveConnected ? 'Connected' : 'Connect'}
-                </span>
-              </button>
-
-              {onOpenStudyPack && (
-                <button
-                  type="button"
-                  onClick={onOpenStudyPack}
-                  className="w-full min-h-[38px] flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl text-[13px] font-medium transition-colors hover:bg-white/[0.05] cursor-pointer touch-manipulation"
-                  style={{ color: 'var(--text-primary)' }}
-                >
-                  <span className="flex items-center gap-2.5 whitespace-nowrap">
-                    <GraduationCap className="w-4 h-4 shrink-0 text-amber-400" />
-                    <span>Study Pack Studio</span>
-                  </span>
-                  <span className="text-xs font-mono" style={{ color: 'var(--text-muted)' }}>
-                    PDF
-                  </span>
-                </button>
-              )}
-
+            <div className="flex items-center justify-between gap-2">
               <button
                 type="button"
                 onClick={onOpenSettings}
-                className="w-full min-h-[38px] flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl text-[13px] font-medium transition-colors hover:bg-white/[0.05] cursor-pointer touch-manipulation"
-                style={{ color: 'var(--text-primary)' }}
+                className="flex items-center gap-2.5 min-w-0 text-left group cursor-pointer rounded-lg p-1 -ml-1 transition-colors hover:bg-black/[0.035] flex-1"
+                title="Account, themes & preferences (⌘,)"
               >
-                <span className="flex items-center gap-2.5 whitespace-nowrap">
-                  <Settings className="w-4 h-4 shrink-0" style={{ color: 'var(--accent-primary)' }} />
-                  <span>Settings & Themes</span>
-                </span>
-                <span
-                  className="text-xs font-mono"
-                  style={{ color: 'var(--text-muted)' }}
-                >
-                  ⌘,
-                </span>
-              </button>
-            </div>
-          </div>
-
-          {/* Bottom Profile Card */}
-          <div
-            className="p-3 border-t"
-            style={{ borderColor: 'var(--border-subtle)' }}
-          >
-            <div
-              className="p-3 rounded-xl border"
-              style={{
-                backgroundColor: 'var(--bg-surface-solid)',
-                borderColor: 'var(--border-subtle)',
-              }}
-            >
-              <div className="flex items-center justify-between gap-2">
-                <button
-                  type="button"
-                  onClick={onOpenSettings}
-                  className="flex items-center gap-2.5 min-w-0 text-left group cursor-pointer"
-                  title="Customize avatar, theme & personal intelligence"
-                >
-                  {settings.customAvatarData ? (
-                    <img
-                      src={settings.customAvatarData}
-                      alt="Profile avatar"
-                      className="w-8 h-8 rounded-full object-cover border shrink-0"
-                      style={{ borderColor: 'var(--border-strong)' }}
-                    />
-                  ) : settings.avatarId !== 'crimson-core' ? (
-                    <div
-                      className={`w-8 h-8 rounded-full bg-gradient-to-br ${presetAvatar.bg} flex items-center justify-center text-xs font-bold shrink-0`}
-                      style={{ color: presetAvatar.fg }}
-                    >
-                      {presetAvatar.glyph}
-                    </div>
-                  ) : user?.photoURL ? (
-                    <img
-                      src={user.photoURL}
-                      alt={user.displayName || 'User avatar'}
-                      referrerPolicy="no-referrer"
-                      className="w-8 h-8 rounded-full object-cover border shrink-0"
-                      style={{ borderColor: 'var(--border-strong)' }}
-                    />
-                  ) : (
-                    <div
-                      className={`w-8 h-8 rounded-full bg-gradient-to-br ${presetAvatar.bg} flex items-center justify-center text-xs font-bold shrink-0`}
-                      style={{ color: presetAvatar.fg }}
-                    >
-                      {presetAvatar.glyph}
-                    </div>
-                  )}
-
-                  <div className="min-w-0">
-                    <div
-                      className="text-[13px] font-medium truncate group-hover:underline"
-                      style={{ color: 'var(--text-primary)' }}
-                    >
-                      {user ? user.displayName || 'Google Account' : 'Guest Session'}
-                    </div>
-                    <div
-                      className="text-xs truncate"
-                      style={{ color: 'var(--text-muted)' }}
-                    >
-                      {user ? 'Cloud synced' : 'Local workspace'}
-                    </div>
+                {settings.customAvatarData ? (
+                  <img
+                    src={settings.customAvatarData}
+                    alt="Profile avatar"
+                    className="w-7.5 h-7.5 rounded-full object-cover border shrink-0"
+                    style={{ borderColor: 'var(--border-strong)' }}
+                  />
+                ) : settings.avatarId !== 'crimson-core' ? (
+                  <div
+                    className={`w-7.5 h-7.5 rounded-full bg-gradient-to-br ${presetAvatar.bg} flex items-center justify-center text-xs font-bold shrink-0`}
+                    style={{ color: presetAvatar.fg }}
+                  >
+                    {presetAvatar.glyph}
                   </div>
-                </button>
+                ) : user?.photoURL ? (
+                  <img
+                    src={user.photoURL}
+                    alt={user.displayName || 'User avatar'}
+                    referrerPolicy="no-referrer"
+                    className="w-7.5 h-7.5 rounded-full object-cover border shrink-0"
+                    style={{ borderColor: 'var(--border-strong)' }}
+                  />
+                ) : (
+                  <div
+                    className={`w-7.5 h-7.5 rounded-full bg-gradient-to-br ${presetAvatar.bg} flex items-center justify-center text-xs font-bold shrink-0`}
+                    style={{ color: presetAvatar.fg }}
+                  >
+                    {presetAvatar.glyph}
+                  </div>
+                )}
 
-                {user ? (
-                  <button
-                    type="button"
-                    onClick={onSignOut}
-                    title="Sign Out"
-                    aria-label="Sign Out"
-                    className="min-h-[36px] min-w-[36px] inline-flex items-center justify-center rounded-lg transition-colors hover:bg-white/10 shrink-0 cursor-pointer"
+                <div className="min-w-0">
+                  <div
+                    className="text-[12.5px] font-medium truncate"
+                    style={{ color: 'var(--text-primary)' }}
+                  >
+                    {user ? user.displayName || 'Google Account' : 'Guest Session'}
+                  </div>
+                  <div
+                    className="text-[11px] truncate"
                     style={{ color: 'var(--text-muted)' }}
                   >
-                    <LogOut className="w-4 h-4" />
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={onSignInGoogle}
-                    title="Sign in with Google"
-                    className="min-h-[36px] inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                    style={{
-                      backgroundColor: 'var(--bg-elevated)',
-                      borderColor: 'var(--border-subtle)',
-                      color: 'var(--text-primary)',
-                    }}
-                  >
-                    <LogIn className="w-3.5 h-3.5" />
-                    <span>Sign in</span>
-                  </button>
-                )}
-              </div>
+                    {user ? 'Synced' : 'Local'}
+                  </div>
+                </div>
+              </button>
+
+              {user ? (
+                <motion.button
+                  type="button"
+                  onClick={onSignOut}
+                  whileTap={prefersReducedMotion ? undefined : { scale: 0.92 }}
+                  title="Sign Out"
+                  aria-label="Sign Out"
+                  className="w-8 h-8 inline-flex items-center justify-center rounded-lg transition-colors hover:bg-black/[0.05] shrink-0 cursor-pointer"
+                  style={{ color: 'var(--text-muted)' }}
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                </motion.button>
+              ) : (
+                <motion.button
+                  type="button"
+                  onClick={onSignInGoogle}
+                  whileTap={prefersReducedMotion ? undefined : { scale: 0.94 }}
+                  title="Sign in with Google"
+                  className="h-7.5 inline-flex items-center gap-1.5 px-2.5 rounded-lg border text-[11.5px] font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer hover:border-[var(--accent-border)]"
+                  style={{
+                    backgroundColor: 'var(--bg-surface-solid)',
+                    borderColor: 'var(--border-subtle)',
+                    color: 'var(--text-primary)',
+                  }}
+                >
+                  <LogIn className="w-3 h-3" />
+                  <span>Sign in</span>
+                </motion.button>
+              )}
             </div>
           </div>
         </motion.div>

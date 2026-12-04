@@ -1,6 +1,7 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { useReducedMotion } from 'motion/react';
+import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
+import { EASE_OUT_EXPO, SPATIAL_CAMERA_SPRING } from '../lib/motionPresets';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
@@ -38,9 +39,11 @@ interface MarkdownRendererProps {
   allowTables?: boolean;
   onSubmitClarification?: (followUpPrompt: string) => void;
   clarificationDisabled?: boolean;
+  onCodeFocusZoom?: () => void;
 }
 
 const StreamingContext = createContext<boolean>(false);
+const CodeFocusContext = createContext<(() => void) | undefined>(undefined);
 
 const PREVIEWABLE_LANGS = new Set(['html', 'htm', 'svg', 'css', 'javascript', 'js']);
 
@@ -156,6 +159,8 @@ const FullWidthModal: React.FC<{
   headerActions?: React.ReactNode;
   children: React.ReactNode;
 }> = ({ title, subtitle, onClose, headerActions, children }) => {
+  const prefersReducedMotion = Boolean(useReducedMotion());
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();
@@ -167,7 +172,11 @@ const FullWidthModal: React.FC<{
   if (typeof document === 'undefined') return null;
 
   return createPortal(
-    <div
+    <motion.div
+      initial={{ opacity: 0 }}
+      animate={{ opacity: 1 }}
+      exit={{ opacity: 0 }}
+      transition={{ duration: prefersReducedMotion ? 0.08 : 0.2, ease: EASE_OUT_EXPO }}
       className="fixed inset-0 z-[120] flex items-center justify-center p-3 sm:p-6 bg-black/75"
       role="dialog"
       aria-modal="true"
@@ -176,11 +185,16 @@ const FullWidthModal: React.FC<{
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div
+      <motion.div
+        initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.9, y: 18 }}
+        animate={{ opacity: 1, scale: 1, y: 0 }}
+        exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.93, y: 12 }}
+        transition={prefersReducedMotion ? { duration: 0.1 } : SPATIAL_CAMERA_SPRING}
         className="w-full max-w-[96vw] xl:max-w-[1400px] max-h-[88vh] rounded-2xl border shadow-2xl flex flex-col overflow-hidden"
         style={{
           backgroundColor: 'var(--bg-surface-solid)',
           borderColor: 'var(--border-strong)',
+          willChange: 'transform, opacity',
         }}
       >
         <div
@@ -208,9 +222,10 @@ const FullWidthModal: React.FC<{
           </div>
           <div className="flex items-center gap-1.5 shrink-0">
             {headerActions}
-            <button
+            <motion.button
               type="button"
               onClick={onClose}
+              whileTap={prefersReducedMotion ? undefined : { scale: 0.92 }}
               className="inline-flex items-center justify-center w-7 h-7 rounded-lg border transition-colors cursor-pointer"
               style={{
                 backgroundColor: 'var(--bg-surface)',
@@ -221,18 +236,20 @@ const FullWidthModal: React.FC<{
               title="Close (Esc)"
             >
               <X className="w-3.5 h-3.5" />
-            </button>
+            </motion.button>
           </div>
         </div>
         <div className="flex-1 min-h-0 overflow-auto p-4">{children}</div>
-      </div>
-    </div>,
+      </motion.div>
+    </motion.div>,
     document.body,
   );
 };
 
 const CodeBlock: React.FC<{ language: string; code: string }> = React.memo(({ language, code }) => {
   const isStreaming = useContext(StreamingContext);
+  const onCodeFocusZoom = useContext(CodeFocusContext);
+  const prefersReducedMotion = Boolean(useReducedMotion());
   const [copied, setCopied] = useState(false);
   const [showPreview, setShowPreview] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
@@ -284,69 +301,98 @@ const CodeBlock: React.FC<{ language: string; code: string }> = React.memo(({ la
     }
   }, [code]);
 
-  const renderHighlightedCode = (expandedView: boolean) => (
-    <div
-      className={`min-w-0 max-w-full overflow-x-auto p-3.5 sm:p-4 text-[13px] leading-relaxed font-mono ${
-        !expandedView && collapsed && isCollapsible ? 'max-h-[220px] overflow-y-hidden relative' : ''
-      }`}
-    >
-      <Highlight theme={themes.nightOwl} code={code} language={prismLang}>
-        {({ tokens, getLineProps, getTokenProps }) => (
-          <pre className="m-0 bg-transparent min-w-max">
-            {tokens.map((line, i) => (
-              <div key={i} {...getLineProps({ line })} className="table-row">
-                <span className="table-cell pr-4 text-right select-none text-slate-600 text-xs tabular-nums">
-                  {i + 1}
-                </span>
-                <span className="table-cell">
-                  {line.map((token, key) => (
-                    <span key={key} {...getTokenProps({ token })} />
-                  ))}
-                </span>
-              </div>
-            ))}
-          </pre>
-        )}
-      </Highlight>
-      {!expandedView && collapsed && isCollapsible && (
-        <div
-          className="absolute inset-x-0 bottom-0 h-16 flex items-end justify-center pb-2.5 pointer-events-none"
-          style={{
-            background: 'linear-gradient(180deg, rgba(12,15,22,0) 0%, rgba(12,15,22,0.96) 72%)',
-          }}
-        >
-          <button
-            type="button"
-            onClick={() => setCollapsed(false)}
-            className="pointer-events-auto inline-flex items-center gap-1.5 px-3 py-1 rounded-full border text-xs font-medium text-slate-200 bg-[#181D2B] border-white/15 hover:bg-[#22293C] transition-colors cursor-pointer"
-          >
-            <ChevronDown className="w-3.5 h-3.5" />
-            <span>Expand all {lineCount} lines</span>
-          </button>
+  const handleOpenFocus = useCallback(() => {
+    onCodeFocusZoom?.();
+    setFullWidth(true);
+  }, [onCodeFocusZoom]);
+
+  const isCollapsedActive = !showPreview && collapsed && isCollapsible;
+
+  const renderHighlightedCode = (expandedView: boolean) => {
+    const applyCollapsedHeight = !expandedView && isCollapsedActive;
+    return (
+      <motion.div
+        initial={false}
+        animate={{ height: applyCollapsedHeight ? 176 : 'auto' }}
+        transition={
+          prefersReducedMotion ? { duration: 0.08 } : { duration: 0.28, ease: EASE_OUT_EXPO }
+        }
+        className="min-w-0 max-w-full overflow-hidden relative"
+      >
+        <div className="min-w-0 max-w-full overflow-x-auto p-3.5 sm:p-4 text-[13px] leading-relaxed font-mono">
+          <Highlight theme={themes.nightOwl} code={code} language={prismLang}>
+            {({ tokens, getLineProps, getTokenProps }) => (
+              <pre className="m-0 bg-transparent min-w-max">
+                {tokens.map((line, i) => (
+                  <div key={i} {...getLineProps({ line })} className="table-row">
+                    <span className="table-cell pr-4 text-right select-none text-slate-600 text-xs tabular-nums">
+                      {i + 1}
+                    </span>
+                    <span className="table-cell">
+                      {line.map((token, key) => (
+                        <span key={key} {...getTokenProps({ token })} />
+                      ))}
+                    </span>
+                  </div>
+                ))}
+              </pre>
+            )}
+          </Highlight>
         </div>
-      )}
-    </div>
-  );
+        <AnimatePresence initial={false}>
+          {applyCollapsedHeight && (
+            <motion.div
+              key="code-collapse-scrim"
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              transition={{ duration: 0.18, ease: EASE_OUT_EXPO }}
+              className="absolute inset-x-0 bottom-0 h-16 flex items-end justify-center pb-2.5 pointer-events-none"
+              style={{
+                background: 'linear-gradient(180deg, rgba(20,18,17,0) 0%, rgba(20,18,17,0.97) 72%)',
+              }}
+            >
+              <motion.button
+                type="button"
+                whileHover={prefersReducedMotion ? undefined : { y: -1, scale: 1.02 }}
+                whileTap={prefersReducedMotion ? undefined : { scale: 0.96 }}
+                onClick={() => setCollapsed(false)}
+                className="pointer-events-auto inline-flex items-center gap-1.5 px-3 py-1 rounded-full border text-xs font-medium text-stone-200 bg-[#1F1B19] border-white/15 hover:bg-[#2A2421] transition-colors cursor-pointer"
+              >
+                <ChevronDown className="w-3.5 h-3.5" />
+                <span>Expand all {lineCount} lines</span>
+              </motion.button>
+            </motion.div>
+          )}
+        </AnimatePresence>
+      </motion.div>
+    );
+  };
 
   return (
     <>
-      <div
-        className="my-4 min-w-0 max-w-full rounded-xl border overflow-hidden"
-        style={{ borderColor: 'var(--border-subtle)', backgroundColor: '#0C0F16' }}
+      <motion.div
+        onDoubleClick={handleOpenFocus}
+        whileHover={prefersReducedMotion ? undefined : { y: -1 }}
+        transition={{ duration: 0.16, ease: EASE_OUT_EXPO }}
+        className="my-4 min-w-0 max-w-full rounded-xl border overflow-hidden shadow-[0_12px_32px_-16px_rgba(0,0,0,0.6)]"
+        style={{ borderColor: 'var(--border-subtle)', backgroundColor: '#141211' }}
       >
-        <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 bg-[#141824] border-b border-white/10">
+        <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 bg-[#1C1917] border-b border-white/10">
           <div className="flex items-center gap-2 min-w-0">
-            <span className="text-xs font-mono text-slate-300 lowercase select-none">
+            <span className="text-xs font-mono text-stone-200 lowercase select-none">
               {normalizedLang}
             </span>
-            <span className="text-[11px] font-mono text-slate-500 tabular-nums select-none">
+            <span className="text-[11px] font-mono text-stone-400 tabular-nums select-none">
               · {lineCount} {lineCount === 1 ? 'line' : 'lines'}
             </span>
           </div>
           <div className="flex items-center gap-1">
             {canPreview && (
-              <button
+              <motion.button
                 type="button"
+                whileHover={prefersReducedMotion ? undefined : { y: -0.5 }}
+                whileTap={prefersReducedMotion ? undefined : { scale: 0.94 }}
                 onClick={() => {
                   setCollapsed(false);
                   setShowPreview((p) => !p);
@@ -354,7 +400,7 @@ const CodeBlock: React.FC<{ language: string; code: string }> = React.memo(({ la
                 className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
                   showPreview
                     ? 'bg-sky-500/20 text-sky-300 border border-sky-500/30'
-                    : 'text-slate-300 hover:text-white hover:bg-white/10'
+                    : 'text-stone-300 hover:text-white hover:bg-white/10'
                 }`}
               >
                 {showPreview ? (
@@ -368,106 +414,128 @@ const CodeBlock: React.FC<{ language: string; code: string }> = React.memo(({ la
                     Preview
                   </>
                 )}
-              </button>
+              </motion.button>
             )}
             {isCollapsible && !showPreview && (
-              <button
+              <motion.button
                 type="button"
+                whileHover={prefersReducedMotion ? undefined : { y: -0.5 }}
+                whileTap={prefersReducedMotion ? undefined : { scale: 0.94 }}
                 onClick={() => setCollapsed((c) => !c)}
-                className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-xs font-medium text-slate-300 hover:text-white hover:bg-white/10 transition-colors whitespace-nowrap cursor-pointer"
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-xs font-medium text-stone-300 hover:text-white hover:bg-white/10 transition-colors whitespace-nowrap cursor-pointer"
                 title={collapsed ? 'Expand code block' : 'Collapse code block'}
               >
-                {collapsed ? (
-                  <>
-                    <ChevronDown className="w-3.5 h-3.5" />
-                    Expand
-                  </>
-                ) : (
-                  <>
-                    <ChevronUp className="w-3.5 h-3.5" />
-                    Collapse
-                  </>
-                )}
-              </button>
+                <motion.span
+                  animate={{ rotate: collapsed ? 180 : 0 }}
+                  transition={prefersReducedMotion ? { duration: 0.08 } : { duration: 0.22, ease: EASE_OUT_EXPO }}
+                  className="inline-flex"
+                >
+                  <ChevronUp className="w-3.5 h-3.5" />
+                </motion.span>
+                <span>{collapsed ? 'Expand' : 'Collapse'}</span>
+              </motion.button>
             )}
-            <button
+            <motion.button
               type="button"
-              onClick={() => setFullWidth(true)}
-              className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-xs font-medium text-slate-300 hover:text-white hover:bg-white/10 transition-colors whitespace-nowrap cursor-pointer"
-              title="Open in full-width view"
+              onClick={handleOpenFocus}
+              whileHover={prefersReducedMotion ? undefined : { y: -0.5 }}
+              whileTap={prefersReducedMotion ? undefined : { scale: 0.94 }}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-xs font-medium text-stone-300 hover:text-white hover:bg-white/10 transition-colors whitespace-nowrap cursor-pointer"
+              title="Spatial focus view (or double-click code block)"
             >
               <Maximize2 className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Full width</span>
-            </button>
-            <button
+              <span className="hidden sm:inline">Focus</span>
+            </motion.button>
+            <motion.button
               type="button"
               onClick={handleCopy}
-              className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-xs font-medium text-slate-300 hover:text-white hover:bg-white/10 transition-colors whitespace-nowrap cursor-pointer"
+              whileHover={prefersReducedMotion ? undefined : { y: -0.5 }}
+              whileTap={prefersReducedMotion ? undefined : { scale: 0.94 }}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-xs font-medium text-stone-300 hover:text-white hover:bg-white/10 transition-colors whitespace-nowrap cursor-pointer"
             >
-              {copied ? (
-                <>
-                  <Check className="w-3.5 h-3.5 text-emerald-400" />
-                  Copied
-                </>
-              ) : (
-                <>
-                  <Copy className="w-3.5 h-3.5" />
-                  Copy
-                </>
-              )}
-            </button>
+              <AnimatePresence mode="wait" initial={false}>
+                {copied ? (
+                  <motion.span
+                    key="copied-icon"
+                    initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.55, rotate: -22 }}
+                    animate={{ opacity: 1, scale: 1, rotate: 0 }}
+                    exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.65 }}
+                    transition={{ type: 'spring', stiffness: 520, damping: 24 }}
+                    className="inline-flex items-center gap-1 text-emerald-400"
+                  >
+                    <Check className="w-3.5 h-3.5" />
+                    <span>Copied</span>
+                  </motion.span>
+                ) : (
+                  <motion.span
+                    key="copy-icon"
+                    initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.7 }}
+                    animate={{ opacity: 1, scale: 1 }}
+                    exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.7 }}
+                    transition={{ duration: 0.14 }}
+                    className="inline-flex items-center gap-1"
+                  >
+                    <Copy className="w-3.5 h-3.5" />
+                    <span>Copy</span>
+                  </motion.span>
+                )}
+              </AnimatePresence>
+            </motion.button>
           </div>
         </div>
 
         {showPreview && canPreview ? (
-          <div className="bg-[#0B0D10]">
+          <div className="bg-[#141211]">
             <iframe
               title={`Live preview (${normalizedLang})`}
               sandbox="allow-scripts"
               srcDoc={buildPreviewDocument(normalizedLang, code)}
-              className="w-full h-[360px] border-0 bg-[#0B0D10]"
+              className="w-full h-[360px] border-0 bg-[#141211]"
             />
           </div>
         ) : (
           renderHighlightedCode(false)
         )}
-      </div>
+      </motion.div>
 
-      {fullWidth && (
-        <FullWidthModal
-          title={`${normalizedLang.toUpperCase()} Code`}
-          subtitle={`${lineCount} ${lineCount === 1 ? 'line' : 'lines'}`}
-          onClose={() => setFullWidth(false)}
-          headerActions={
-            <button
-              type="button"
-              onClick={handleCopy}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-medium transition-colors cursor-pointer"
-              style={{
-                backgroundColor: 'var(--bg-surface)',
-                borderColor: 'var(--border-subtle)',
-                color: 'var(--text-primary)',
-              }}
-            >
-              {copied ? (
-                <>
-                  <Check className="w-3.5 h-3.5 text-emerald-400" />
-                  Copied
-                </>
-              ) : (
-                <>
-                  <Copy className="w-3.5 h-3.5" />
-                  Copy
-                </>
-              )}
-            </button>
-          }
-        >
-          <div className="rounded-xl border overflow-hidden" style={{ backgroundColor: '#0C0F16', borderColor: 'var(--border-subtle)' }}>
-            {renderHighlightedCode(true)}
-          </div>
-        </FullWidthModal>
-      )}
+      <AnimatePresence>
+        {fullWidth && (
+          <FullWidthModal
+            title={`${normalizedLang.toUpperCase()} Code`}
+            subtitle={`${lineCount} ${lineCount === 1 ? 'line' : 'lines'}`}
+            onClose={() => setFullWidth(false)}
+            headerActions={
+              <motion.button
+                type="button"
+                onClick={handleCopy}
+                whileTap={prefersReducedMotion ? undefined : { scale: 0.94 }}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-medium transition-colors cursor-pointer"
+                style={{
+                  backgroundColor: 'var(--bg-surface)',
+                  borderColor: 'var(--border-subtle)',
+                  color: 'var(--text-primary)',
+                }}
+              >
+                {copied ? (
+                  <>
+                    <Check className="w-3.5 h-3.5 text-emerald-400" />
+                    Copied
+                  </>
+                ) : (
+                  <>
+                    <Copy className="w-3.5 h-3.5" />
+                    Copy
+                  </>
+                )}
+              </motion.button>
+            }
+          >
+            <div className="rounded-xl border overflow-hidden" style={{ backgroundColor: '#141211', borderColor: 'var(--border-subtle)' }}>
+              {renderHighlightedCode(true)}
+            </div>
+          </FullWidthModal>
+        )}
+      </AnimatePresence>
     </>
   );
 });
@@ -878,6 +946,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(
     allowTables = true,
     onSubmitClarification,
     clarificationDisabled = false,
+    onCodeFocusZoom,
   }) => {
     const containerRef = useRef<HTMLDivElement | null>(null);
     const [activeSlug, setActiveSlug] = useState<string | null>(null);
@@ -960,7 +1029,8 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(
     }, [parsedMentor.segments]);
 
     return (
-      <StreamingContext.Provider value={isStreaming}>
+      <CodeFocusContext.Provider value={onCodeFocusZoom}>
+        <StreamingContext.Provider value={isStreaming}>
         <div ref={containerRef} className="min-w-0 max-w-full">
           {sectionNavItems.length >= 2 && (
             <nav
@@ -1072,6 +1142,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(
           </div>
         </div>
       </StreamingContext.Provider>
+      </CodeFocusContext.Provider>
     );
   },
 );

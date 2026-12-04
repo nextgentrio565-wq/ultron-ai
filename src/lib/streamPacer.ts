@@ -40,6 +40,13 @@ export interface StreamRevealOptions {
   sentencePauseMs?: number;
   /** When true (e.g. prefers-reduced-motion), render chunks immediately with no pacing. */
   immediate?: boolean;
+  /**
+   * When true, eliminate all artificial CPS throttling and sentence pauses:
+   * - Very first chunk renders immediately (0ms delay after first backend token)
+   * - Subsequent rapid chunks coalesce cleanly on requestAnimationFrame (smooth 60fps)
+   * - Stream completion flushes immediately with zero drain delay
+   */
+  realtime?: boolean;
   /** Callback fired whenever displayed text or reveal status updates. */
   onUpdate: (snapshot: StreamRevealSnapshot) => void;
   /** Optional custom scheduler for deterministic testing in Node. */
@@ -276,6 +283,7 @@ export class StreamRevealBuffer {
   private skipped = false;
   private cancelled = false;
   private immediate: boolean;
+  private readonly realtime: boolean;
 
   private readonly proseMinCps: number;
   private readonly proseBaseCps: number;
@@ -300,6 +308,7 @@ export class StreamRevealBuffer {
     this.longCatchupMaxCps = options.longCatchupMaxCps ?? 440;
     this.sentencePauseMs = options.sentencePauseMs ?? 42;
     this.immediate = Boolean(options.immediate);
+    this.realtime = Boolean(options.realtime);
     this.onUpdate = options.onUpdate;
     this.scheduleFrame =
       options.scheduleFrame ??
@@ -332,9 +341,10 @@ export class StreamRevealBuffer {
   /** Append an incoming streamed delta chunk from SSE. */
   push(chunk: string): void {
     if (!chunk || this.cancelled) return;
+    const wasEmpty = this.revealedLength === 0;
     this.targetText += chunk;
 
-    if (this.immediate || this.skipped) {
+    if (this.immediate || this.skipped || (this.realtime && wasEmpty)) {
       this.revealedLength = this.targetText.length;
       this.emit();
       return;
@@ -354,7 +364,8 @@ export class StreamRevealBuffer {
       this.revealedLength = this.targetText.length;
     }
 
-    if (this.immediate || this.skipped) {
+    if (this.immediate || this.skipped || this.realtime) {
+      this.stopLoop();
       this.revealedLength = this.targetText.length;
       this.emit();
       return;
@@ -399,7 +410,12 @@ export class StreamRevealBuffer {
     }
     this.streamComplete = true;
 
-    if (this.immediate || this.skipped || this.revealedLength >= this.targetText.length) {
+    if (
+      this.immediate ||
+      this.skipped ||
+      this.realtime ||
+      this.revealedLength >= this.targetText.length
+    ) {
       this.revealedLength = this.targetText.length;
       this.stopLoop();
       this.emit();
@@ -476,6 +492,17 @@ export class StreamRevealBuffer {
   private tick = (timestamp: number): void => {
     this.rafId = null;
     if (this.cancelled) return;
+
+    if (this.realtime) {
+      if (this.revealedLength < this.targetText.length) {
+        this.revealedLength = this.targetText.length;
+        this.emit();
+      }
+      if (this.streamComplete) {
+        this.resolveDrainWaiters();
+      }
+      return;
+    }
 
     let activeZone: RevealContentZone = detectRevealZone(this.targetText, this.revealedLength);
 

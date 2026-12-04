@@ -1,28 +1,26 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useMemo } from 'react';
 import type { User } from 'firebase/auth';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import {
   BookOpen,
   Check,
-  ChevronDown,
   Link2,
+  Maximize2,
+  Minimize2,
+  Moon,
   PanelLeftOpen,
+  PanelRightClose,
+  PanelRightOpen,
   Settings,
+  Sun,
 } from 'lucide-react';
-import {
-  ChatMessage,
-  ChatThread,
-  DrawerType,
-  THEMES,
-  ThemeId,
-} from '../types/ultron';
-import { UltronEmblem } from './UltronEmblem';
+import { ChatMessage, ChatThread, DrawerType } from '../types/ultron';
+import type { AppearanceMode } from '../lib/theme';
+import { UltronLogo } from './UltronLogo';
 import { ExportThreadMenu } from './ExportThreadMenu';
 import type { SettingsTab } from './SettingsModal';
-import type { ThemeOriginPoint } from './InteractiveFrontPage';
 import {
   EASE_OUT_EXPO,
-  POPOVER_VARIANTS,
   TACTILE_TAP,
   TACTILE_TRANSITION,
 } from '../lib/motionPresets';
@@ -31,10 +29,10 @@ interface FloatingNavbarProps {
   showWelcome: boolean;
   sidebarOpen: boolean;
   isKeyboardOpen: boolean;
-  threadCount: number;
   activeThread: ChatThread | null;
   activeMessages: ChatMessage[];
-  activeThemeId: ThemeId;
+  appearance: AppearanceMode;
+  onToggleAppearance: () => void;
   coreGlowColor: string;
   user: User | null;
   authReady: boolean;
@@ -43,28 +41,24 @@ interface FloatingNavbarProps {
   onOpenDrawer: (drawer: Exclude<DrawerType, null>) => void;
   onOpenStudyPack: () => void;
   onOpenSettings: (tab?: SettingsTab) => void;
-  onSelectTheme: (themeId: ThemeId, origin?: ThemeOriginPoint) => void;
   onOpenShareGuard: () => void;
   onGoogleSignIn: () => void;
+  rightPanelOpen?: boolean;
+  onToggleRightPanel?: () => void;
+  attachedContextCount?: number;
+  spatialFocused?: boolean;
+  onToggleSpatialFocus?: () => void;
 }
-
-const THEME_SHORT_LABELS: Record<ThemeId, string> = {
-  'ultron-crimson': 'Crimson',
-  'gemini-nebula': 'Nebula',
-  'emerald-matrix': 'Emerald',
-  'solar-obsidian': 'Obsidian',
-  'pure-daylight': 'Daylight',
-};
 
 export const FloatingNavbar: React.FC<FloatingNavbarProps> = React.memo(
   ({
     showWelcome,
     sidebarOpen,
     isKeyboardOpen,
-    threadCount,
     activeThread,
     activeMessages,
-    activeThemeId,
+    appearance,
+    onToggleAppearance,
     coreGlowColor,
     user,
     authReady,
@@ -73,18 +67,16 @@ export const FloatingNavbar: React.FC<FloatingNavbarProps> = React.memo(
     onOpenDrawer,
     onOpenStudyPack,
     onOpenSettings,
-    onSelectTheme,
     onOpenShareGuard,
     onGoogleSignIn,
+    rightPanelOpen = false,
+    onToggleRightPanel,
+    attachedContextCount = 0,
+    spatialFocused = false,
+    onToggleSpatialFocus,
   }) => {
     const prefersReducedMotion = Boolean(useReducedMotion());
-    const [themeMenuOpen, setThemeMenuOpen] = useState(false);
-    const themeMenuRef = useRef<HTMLDivElement | null>(null);
-
-    const activeTheme = useMemo(
-      () => THEMES.find((t) => t.id === activeThemeId) || THEMES[0],
-      [activeThemeId],
-    );
+    const isDark = appearance === 'dark';
 
     const userDisplayName = useMemo(() => {
       if (!user) return '';
@@ -98,196 +90,61 @@ export const FloatingNavbar: React.FC<FloatingNavbarProps> = React.memo(
       return src.charAt(0).toUpperCase();
     }, [user]);
 
-    useEffect(() => {
-      if (!themeMenuOpen) return;
-      const handlePointerDown = (e: PointerEvent) => {
-        if (themeMenuRef.current && !themeMenuRef.current.contains(e.target as Node)) {
-          setThemeMenuOpen(false);
-        }
-      };
-      const handleKeyDown = (e: KeyboardEvent) => {
-        if (e.key === 'Escape') setThemeMenuOpen(false);
-      };
-      window.addEventListener('pointerdown', handlePointerDown);
-      window.addEventListener('keydown', handleKeyDown);
-      return () => {
-        window.removeEventListener('pointerdown', handlePointerDown);
-        window.removeEventListener('keydown', handleKeyDown);
-      };
-    }, [themeMenuOpen]);
-
-    const navDestinations = useMemo(
-      () => [
-        {
-          id: 'workspace',
-          label: 'Workspace',
-          onClick: onOpenSidebar,
-          title: 'Open threads and workspace sidebar',
-        },
-        {
-          id: 'roles',
-          label: 'Roles',
-          onClick: () => onOpenDrawer('roles'),
-          title: 'Configure AI roles and custom skills',
-        },
-        {
-          id: 'study',
-          label: 'Study Pack',
-          onClick: onOpenStudyPack,
-          title: 'Open structured Study Pack & PDF generator',
-        },
-        {
-          id: 'settings',
-          label: 'Settings',
-          onClick: () => onOpenSettings('themes'),
-          title: 'Settings, themes, voice & intelligence (⌘,)',
-        },
-      ],
-      [onOpenDrawer, onOpenSettings, onOpenSidebar, onOpenStudyPack],
-    );
-
-    const themeSelectorControl = (
-      <div ref={themeMenuRef} className="relative shrink-0">
-        <motion.button
-          type="button"
-          onClick={() => setThemeMenuOpen((prev) => !prev)}
-          aria-haspopup="menu"
-          aria-expanded={themeMenuOpen}
-          aria-label={`Select theme. Current theme: ${activeTheme.name}`}
-          title={`Theme: ${activeTheme.name}`}
-          whileTap={prefersReducedMotion ? undefined : TACTILE_TAP}
-          transition={TACTILE_TRANSITION}
-          className="h-9 px-2.5 sm:px-3 rounded-xl border inline-flex items-center gap-2 text-xs font-medium transition-colors cursor-pointer touch-manipulation hover:border-[var(--border-strong)]"
-          style={{
-            backgroundColor: themeMenuOpen ? 'var(--bg-elevated)' : 'transparent',
-            borderColor: themeMenuOpen ? 'var(--accent-border)' : 'var(--border-subtle)',
-            color: 'var(--text-primary)',
-          }}
-        >
-          <span
-            aria-hidden="true"
-            className="w-3.5 h-3.5 rounded-full border shrink-0"
-            style={{
-              borderColor: 'var(--border-strong)',
-              background: `radial-gradient(circle at 30% 30%, ${activeTheme.swatches[2]}, ${activeTheme.swatches[1]} 58%, ${activeTheme.swatches[0]})`,
-            }}
-          />
-          <span className="hidden sm:inline tracking-[-0.01em]">
-            {THEME_SHORT_LABELS[activeTheme.id]}
-          </span>
-          <motion.span
-            animate={{ rotate: themeMenuOpen ? 180 : 0 }}
-            transition={prefersReducedMotion ? { duration: 0.08 } : { duration: 0.18 }}
-            className="inline-flex opacity-70"
-            aria-hidden="true"
-          >
-            <ChevronDown className="w-3.5 h-3.5" />
-          </motion.span>
-        </motion.button>
-
-        <AnimatePresence>
-          {themeMenuOpen && (
-            <motion.div
-              role="menu"
-              aria-label="Choose visual theme"
-              variants={POPOVER_VARIANTS}
-              initial="hidden"
-              animate="visible"
-              exit="exit"
-              className="absolute right-0 mt-2 w-72 rounded-2xl border p-1.5 z-50 ultron-dock-glass"
-              style={{
-                borderColor: 'var(--border-strong)',
-                willChange: 'transform, opacity',
-              }}
+    // Animated Sun / Moon Appearance Toggle — ONLY Light (Sun) & Dark (Moon)
+    const appearanceToggle = (
+      <motion.button
+        type="button"
+        onClick={onToggleAppearance}
+        whileHover={prefersReducedMotion ? undefined : { y: -0.5, scale: 1.04 }}
+        whileTap={prefersReducedMotion ? undefined : TACTILE_TAP}
+        transition={TACTILE_TRANSITION}
+        title={isDark ? 'Switch to Light mode' : 'Switch to Dark mode'}
+        aria-label={isDark ? 'Switch to Light mode' : 'Switch to Dark mode'}
+        aria-pressed={isDark}
+        className="relative w-8.5 h-8.5 rounded-xl flex items-center justify-center transition-colors cursor-pointer touch-manipulation hover:bg-black/[0.05] dark:hover:bg-white/[0.08]"
+        style={{ color: 'var(--text-secondary)' }}
+      >
+        <AnimatePresence mode="wait" initial={false}>
+          {isDark ? (
+            <motion.span
+              key="appearance-moon"
+              initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, rotate: -48, scale: 0.72 }}
+              animate={{ opacity: 1, rotate: 0, scale: 1 }}
+              exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, rotate: 48, scale: 0.72 }}
+              transition={{ duration: 0.22, ease: EASE_OUT_EXPO }}
+              className="flex items-center justify-center"
+              style={{ color: 'var(--accent-primary)' }}
             >
-              <div className="px-2.5 pt-1.5 pb-1 flex items-center justify-between">
-                <span
-                  className="text-[11px] font-medium tracking-wide"
-                  style={{ color: 'var(--text-muted)' }}
-                >
-                  Appearance
-                </span>
-                <span
-                  className="text-[11px]"
-                  style={{ color: 'var(--text-muted)' }}
-                >
-                  5 themes
-                </span>
-              </div>
-              <div className="space-y-0.5">
-                {THEMES.map((theme) => {
-                  const isSelected = theme.id === activeThemeId;
-                  return (
-                    <button
-                      key={theme.id}
-                      type="button"
-                      role="menuitemradio"
-                      aria-checked={isSelected}
-                      onClick={(e) => {
-                        const rect = e.currentTarget.getBoundingClientRect();
-                        onSelectTheme(theme.id, {
-                          x: rect.left + rect.width / 2,
-                          y: rect.top + rect.height / 2,
-                        });
-                        setThemeMenuOpen(false);
-                      }}
-                      className="w-full flex items-center gap-3 px-2.5 py-2 rounded-xl text-left transition-colors cursor-pointer hover:bg-white/5"
-                      style={{
-                        backgroundColor: isSelected ? 'var(--accent-soft)' : 'transparent',
-                      }}
-                    >
-                      <span
-                        aria-hidden="true"
-                        className="w-5 h-5 rounded-full border shrink-0"
-                        style={{
-                          borderColor: isSelected ? theme.defaultGlow : 'var(--border-strong)',
-                          background: `radial-gradient(circle at 30% 30%, ${theme.swatches[2]}, ${theme.swatches[1]} 58%, ${theme.swatches[0]})`,
-                        }}
-                      />
-                      <span className="min-w-0 flex-1 flex flex-col">
-                        <span
-                          className="text-xs font-medium truncate"
-                          style={{ color: 'var(--text-primary)' }}
-                        >
-                          {theme.name}
-                        </span>
-                        <span
-                          className="text-[11px] truncate"
-                          style={{ color: 'var(--text-muted)' }}
-                        >
-                          {theme.subtitle}
-                        </span>
-                      </span>
-                      {isSelected && (
-                        <Check
-                          className="w-3.5 h-3.5 shrink-0"
-                          style={{ color: theme.defaultGlow }}
-                          aria-hidden="true"
-                        />
-                      )}
-                    </button>
-                  );
-                })}
-              </div>
-            </motion.div>
+              <Moon className="w-[17px] h-[17px]" />
+            </motion.span>
+          ) : (
+            <motion.span
+              key="appearance-sun"
+              initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, rotate: 48, scale: 0.72 }}
+              animate={{ opacity: 1, rotate: 0, scale: 1 }}
+              exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, rotate: -48, scale: 0.72 }}
+              transition={{ duration: 0.22, ease: EASE_OUT_EXPO }}
+              className="flex items-center justify-center"
+              style={{ color: 'var(--accent-primary)' }}
+            >
+              <Sun className="w-[17px] h-[17px]" />
+            </motion.span>
           )}
         </AnimatePresence>
-      </div>
+      </motion.button>
     );
 
     const authControl = user ? (
       <motion.button
         type="button"
         onClick={() => onOpenSettings('avatar-voice')}
+        whileHover={prefersReducedMotion ? undefined : { y: -0.5 }}
         whileTap={prefersReducedMotion ? undefined : TACTILE_TAP}
         transition={TACTILE_TRANSITION}
-        title={`Signed in as ${user.displayName || user.email || 'Account'} · Open profile & settings`}
+        title={`Signed in as ${user.displayName || user.email || 'Account'} · Account & preferences`}
         aria-label="Open account settings"
-        className="h-9 pl-1.5 pr-2.5 rounded-xl border inline-flex items-center gap-2 text-xs font-medium transition-colors cursor-pointer touch-manipulation hover:border-[var(--border-strong)]"
-        style={{
-          borderColor: 'var(--border-subtle)',
-          color: 'var(--text-primary)',
-        }}
+        className="h-8.5 pl-1 pr-2 rounded-xl inline-flex items-center gap-1.5 text-xs font-medium transition-colors cursor-pointer touch-manipulation hover:bg-black/[0.05] dark:hover:bg-white/[0.08]"
+        style={{ color: 'var(--text-primary)' }}
       >
         {user.photoURL ? (
           <img
@@ -307,19 +164,20 @@ export const FloatingNavbar: React.FC<FloatingNavbarProps> = React.memo(
             {userInitial}
           </span>
         )}
-        <span className="hidden lg:inline max-w-[96px] truncate">{userDisplayName}</span>
+        <span className="hidden xl:inline max-w-[88px] truncate">{userDisplayName}</span>
       </motion.button>
     ) : authReady ? (
       <motion.button
         type="button"
         onClick={onGoogleSignIn}
+        whileHover={prefersReducedMotion ? undefined : { y: -0.5 }}
         whileTap={prefersReducedMotion ? undefined : TACTILE_TAP}
         transition={TACTILE_TRANSITION}
-        title="Sign in with Google to sync threads and memories"
-        className="h-9 px-3 rounded-xl border text-xs font-medium inline-flex items-center gap-2 transition-colors whitespace-nowrap cursor-pointer touch-manipulation hover:border-[var(--accent-border)]"
+        title="Sign in with Google to sync workspace threads"
+        className="h-8.5 px-3 rounded-xl border text-xs font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer touch-manipulation hover:border-[var(--accent-border)]"
         style={{
-          backgroundColor: 'var(--bg-elevated)',
-          borderColor: 'var(--border-strong)',
+          backgroundColor: 'var(--bg-surface-solid)',
+          borderColor: 'var(--border-subtle)',
           color: 'var(--text-primary)',
         }}
       >
@@ -345,134 +203,86 @@ export const FloatingNavbar: React.FC<FloatingNavbarProps> = React.memo(
       </motion.button>
     ) : null;
 
+    // Ultra-Minimal Homepage Header: ONLY Sidebar toggle, Sun/Moon toggle, Settings, Account
     if (showWelcome) {
       return (
         <motion.header
-          initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: -8 }}
+          initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: -4 }}
           animate={{ opacity: 1, y: 0 }}
           transition={
             prefersReducedMotion
-              ? { duration: 0.14 }
-              : { duration: 0.28, delay: 0.04, ease: EASE_OUT_EXPO }
+              ? { duration: 0.08 }
+              : { duration: 0.34, ease: EASE_OUT_EXPO }
           }
-          className="relative z-30 shrink-0 w-full px-3 sm:px-6 pt-3 sm:pt-4 pb-1"
-          style={{ willChange: 'transform, opacity' }}
+          className="relative h-14 px-4 sm:px-6 flex items-center justify-between gap-3 shrink-0 z-30 bg-transparent"
         >
-          <nav
-            aria-label="Primary navigation"
-            className="max-w-[1040px] mx-auto h-[54px] px-3 sm:px-4 rounded-2xl border flex items-center justify-between gap-3 ultron-nav-glass"
-            style={{ borderColor: 'var(--border-subtle)' }}
-          >
-            {/* Left: Sidebar Toggle + Protected Untouched Logo Lockup */}
-            <div className="flex items-center gap-2.5 min-w-0">
-              {!sidebarOpen && (
-                <motion.button
-                  type="button"
-                  onClick={onOpenSidebar}
-                  whileTap={prefersReducedMotion ? undefined : TACTILE_TAP}
-                  transition={TACTILE_TRANSITION}
-                  aria-label="Open workspace sidebar"
-                  title={threadCount > 0 ? `Workspace (${threadCount} threads)` : 'Open workspace'}
-                  className="w-9 h-9 rounded-xl flex items-center justify-center transition-colors cursor-pointer touch-manipulation hover:bg-white/5 shrink-0"
-                  style={{ color: 'var(--text-secondary)' }}
-                >
-                  <PanelLeftOpen className="w-4 h-4" />
-                </motion.button>
-              )}
-
-              <div className="flex items-center gap-2.5 min-w-0">
-                <UltronEmblem size="sm" glowColor={coreGlowColor} />
-                <span
-                  className="font-display text-sm font-semibold tracking-[-0.02em] whitespace-nowrap"
-                  style={{ color: 'var(--text-primary)' }}
-                >
-                  Ultron AI
-                </span>
-              </div>
-            </div>
-
-            {/* Center: Clean Typographic OS Navigation Destinations */}
-            <div className="hidden md:flex items-center gap-1">
-              {navDestinations.map((item) => (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={item.onClick}
-                  title={item.title}
-                  className="group relative h-9 px-3 rounded-xl text-[13px] font-medium transition-colors cursor-pointer hover:text-[var(--text-primary)]"
-                  style={{ color: 'var(--text-secondary)' }}
-                >
-                  <span className="inline-flex items-center gap-1.5">
-                    <span>{item.label}</span>
-                    {item.id === 'workspace' && threadCount > 0 && (
-                      <span
-                        className="font-mono text-[10.5px] tabular-nums"
-                        style={{ color: 'var(--text-muted)' }}
-                      >
-                        {threadCount}
-                      </span>
-                    )}
-                  </span>
-                  <span
-                    aria-hidden="true"
-                    className="pointer-events-none absolute inset-x-3 bottom-1.5 h-[1.5px] origin-left scale-x-0 group-hover:scale-x-100 transition-transform duration-200 rounded-full"
-                    style={{ backgroundColor: 'var(--accent-primary)' }}
-                  />
-                </button>
-              ))}
-            </div>
-
-            {/* Right: Theme Selector Popover + Mobile Settings + Auth/Profile */}
-            <div className="flex items-center gap-2 shrink-0">
-              {themeSelectorControl}
-
-              <button
+          <div className="flex items-center gap-2">
+            {!sidebarOpen && (
+              <motion.button
                 type="button"
-                onClick={() => onOpenSettings('themes')}
-                title="Settings (⌘,)"
-                aria-label="Open settings"
-                className="md:hidden w-9 h-9 rounded-xl border flex items-center justify-center transition-colors cursor-pointer touch-manipulation hover:border-[var(--border-strong)]"
-                style={{
-                  borderColor: 'var(--border-subtle)',
-                  color: 'var(--text-secondary)',
-                }}
+                onClick={onOpenSidebar}
+                whileHover={prefersReducedMotion ? undefined : { y: -0.5 }}
+                whileTap={prefersReducedMotion ? undefined : TACTILE_TAP}
+                transition={TACTILE_TRANSITION}
+                aria-label="Open chat history and sidebar"
+                title="Open sidebar"
+                className="w-8.5 h-8.5 rounded-xl flex items-center justify-center transition-colors cursor-pointer touch-manipulation hover:bg-black/[0.05] dark:hover:bg-white/[0.08]"
+                style={{ color: 'var(--text-secondary)' }}
               >
-                <Settings className="w-4 h-4" />
-              </button>
+                <PanelLeftOpen className="w-[18px] h-[18px]" />
+              </motion.button>
+            )}
+          </div>
 
-              {authControl}
-            </div>
-          </nav>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {appearanceToggle}
+            <motion.button
+              type="button"
+              onClick={() => onOpenSettings('themes')}
+              whileHover={prefersReducedMotion ? undefined : { y: -0.5 }}
+              whileTap={prefersReducedMotion ? undefined : TACTILE_TAP}
+              transition={TACTILE_TRANSITION}
+              title="Settings (⌘,)"
+              aria-label="Open settings"
+              className="group w-8.5 h-8.5 rounded-xl inline-flex items-center justify-center transition-colors cursor-pointer touch-manipulation hover:bg-black/[0.05] dark:hover:bg-white/[0.08]"
+              style={{ color: 'var(--text-secondary)' }}
+            >
+              <Settings className="w-[17px] h-[17px] transition-transform duration-300 group-hover:rotate-45" />
+            </motion.button>
+            {authControl}
+          </div>
         </motion.header>
       );
     }
 
-    // Active conversation compact header
+    // Active Chat Workspace Header
     return (
       <motion.header
         initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: -6 }}
         animate={{ opacity: 1, y: 0 }}
         transition={
           prefersReducedMotion
-            ? { duration: 0.12 }
+            ? { duration: 0.1 }
             : { duration: 0.22, ease: EASE_OUT_EXPO }
         }
-        className={`relative ${isKeyboardOpen ? 'h-12' : 'h-14'} px-3.5 sm:px-6 flex items-center justify-between gap-3 shrink-0 z-30 border-b ultron-glass transition-[height] duration-200`}
+        className={`relative ${isKeyboardOpen ? 'h-11' : 'h-13'} px-3.5 sm:px-5 flex items-center justify-between gap-3 shrink-0 z-30 border-b ultron-glass transition-[height] duration-200`}
         style={{
           borderColor: 'var(--border-subtle)',
           willChange: 'transform, opacity',
         }}
       >
-        <div className="flex items-center gap-2.5 min-w-0">
+        {/* Left Zone: Sidebar Reveal + Clean Breadcrumb Thread Title */}
+        <div className="flex items-center gap-2 min-w-0">
           {!sidebarOpen && (
             <motion.button
               type="button"
               onClick={onOpenSidebar}
+              whileHover={prefersReducedMotion ? undefined : { y: -0.5 }}
               whileTap={prefersReducedMotion ? undefined : TACTILE_TAP}
               transition={TACTILE_TRANSITION}
-              aria-label="Open workspace sidebar"
-              title="Open workspace"
-              className="w-9 h-9 rounded-xl flex items-center justify-center transition-colors cursor-pointer touch-manipulation hover:bg-white/5 shrink-0"
+              aria-label="Open navigation sidebar"
+              title="Open sidebar"
+              className="w-8 h-8 rounded-lg flex items-center justify-center transition-colors cursor-pointer touch-manipulation hover:bg-black/[0.05] dark:hover:bg-white/[0.08] shrink-0"
               style={{ color: 'var(--text-secondary)' }}
             >
               <PanelLeftOpen className="w-4 h-4" />
@@ -480,41 +290,50 @@ export const FloatingNavbar: React.FC<FloatingNavbarProps> = React.memo(
           )}
 
           {!sidebarOpen && (
-            <div className="shrink-0">
-              <UltronEmblem size="sm" glowColor={coreGlowColor} />
+            <div className="shrink-0 mr-0.5">
+              <UltronLogo size="sm" glowColor={coreGlowColor} />
             </div>
           )}
 
           <AnimatePresence mode="wait" initial={false}>
-            <motion.span
-              key={activeThread ? activeThread.id : 'ultron-home'}
-              initial={{ opacity: 0, y: 4 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: -4 }}
-              transition={{ duration: 0.16, ease: EASE_OUT_EXPO }}
-              className="text-sm font-medium truncate"
-              style={{ color: 'var(--text-primary)' }}
-            >
-              {activeThread ? activeThread.title : 'Ultron AI'}
-            </motion.span>
+            {activeThread ? (
+              <motion.div
+                key={activeThread.id}
+                initial={{ opacity: 0, y: 3 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -3 }}
+                transition={{ duration: 0.16, ease: EASE_OUT_EXPO }}
+                className="flex items-center gap-2 min-w-0"
+              >
+                <span
+                  className="font-display text-[13.5px] font-semibold tracking-[-0.015em] truncate"
+                  style={{ color: 'var(--text-primary)' }}
+                >
+                  {activeThread.title}
+                </span>
+              </motion.div>
+            ) : (
+              <motion.div
+                key="ultron-active-session"
+                initial={{ opacity: 0, y: 3 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -3 }}
+                transition={{ duration: 0.16, ease: EASE_OUT_EXPO }}
+                className="flex items-center gap-2 min-w-0"
+              >
+                <span
+                  className="font-display text-[13.5px] font-semibold tracking-[0.04em] truncate"
+                  style={{ color: 'var(--text-primary)' }}
+                >
+                  ULTRON A.I.
+                </span>
+              </motion.div>
+            )}
           </AnimatePresence>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
-          <button
-            type="button"
-            onClick={onOpenStudyPack}
-            title="Generate structured Study Pack & PDF"
-            className="hidden sm:inline-flex items-center gap-1.5 h-9 px-3 rounded-xl border text-xs font-medium transition-colors whitespace-nowrap cursor-pointer hover:border-[var(--border-strong)]"
-            style={{
-              borderColor: 'var(--border-subtle)',
-              color: 'var(--text-secondary)',
-            }}
-          >
-            <BookOpen className="w-3.5 h-3.5" style={{ color: 'var(--accent-primary)' }} />
-            <span>Study Pack</span>
-          </button>
-
+        {/* Right Zone: Icon-Led Minimalist Utilities + Sun/Moon Toggle + File Explorer + Account */}
+        <div className="flex items-center gap-1 shrink-0">
           {activeThread && activeMessages.length > 0 && (
             <>
               <ExportThreadMenu
@@ -522,47 +341,127 @@ export const FloatingNavbar: React.FC<FloatingNavbarProps> = React.memo(
                 messages={activeMessages}
                 onOpenDrive={() => onOpenDrawer('drive')}
               />
-              <button
+              <motion.button
                 type="button"
                 onClick={onOpenShareGuard}
-                title="Share conversation with Privacy Guard & Expiry"
-                className="inline-flex items-center gap-1.5 h-9 px-3 rounded-xl border text-xs font-medium transition-colors whitespace-nowrap cursor-pointer hover:border-[var(--border-strong)]"
-                style={{
-                  borderColor: 'var(--border-subtle)',
-                  color: 'var(--text-secondary)',
-                }}
+                whileHover={prefersReducedMotion ? undefined : { y: -0.5 }}
+                whileTap={prefersReducedMotion ? undefined : TACTILE_TAP}
+                transition={TACTILE_TRANSITION}
+                title="Share conversation"
+                aria-label="Share conversation"
+                className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap cursor-pointer hover:bg-black/[0.05] dark:hover:bg-white/[0.08]"
+                style={{ color: 'var(--text-secondary)' }}
               >
                 {headerShareCopied ? (
                   <>
-                    <Check className="w-3.5 h-3.5 text-emerald-400" />
-                    <span>Link Copied</span>
+                    <Check className="w-3.5 h-3.5 text-emerald-500" />
+                    <span className="hidden sm:inline">Copied</span>
                   </>
                 ) : (
                   <>
                     <Link2 className="w-3.5 h-3.5" />
-                    <span>Share</span>
+                    <span className="hidden sm:inline">Share</span>
                   </>
                 )}
-              </button>
+              </motion.button>
             </>
           )}
 
-          {themeSelectorControl}
+          <motion.button
+            type="button"
+            onClick={onOpenStudyPack}
+            whileHover={prefersReducedMotion ? undefined : { y: -0.5 }}
+            whileTap={prefersReducedMotion ? undefined : TACTILE_TAP}
+            transition={TACTILE_TRANSITION}
+            title="Study Pack & PDF Studio"
+            aria-label="Open Study Pack Studio"
+            className="hidden sm:inline-flex items-center justify-center w-8 h-8 rounded-lg transition-colors cursor-pointer touch-manipulation hover:bg-black/[0.05] dark:hover:bg-white/[0.08]"
+            style={{ color: 'var(--text-secondary)' }}
+          >
+            <BookOpen className="w-4 h-4" />
+          </motion.button>
 
-          <button
+          {onToggleSpatialFocus && (
+            <motion.button
+              type="button"
+              onClick={onToggleSpatialFocus}
+              whileHover={prefersReducedMotion ? undefined : { y: -0.5 }}
+              whileTap={prefersReducedMotion ? undefined : TACTILE_TAP}
+              transition={TACTILE_TRANSITION}
+              title={
+                spatialFocused
+                  ? 'Exit Focus Zoom (Esc)'
+                  : 'Spatial Focus Zoom (double-click canvas)'
+              }
+              aria-label={spatialFocused ? 'Exit spatial focus view' : 'Enter spatial focus view'}
+              aria-pressed={spatialFocused}
+              className="hidden sm:inline-flex items-center justify-center w-8 h-8 rounded-lg transition-colors cursor-pointer touch-manipulation hover:bg-black/[0.05] dark:hover:bg-white/[0.08]"
+              style={{
+                backgroundColor: spatialFocused ? 'var(--accent-soft)' : 'transparent',
+                color: spatialFocused ? 'var(--accent-primary)' : 'var(--text-secondary)',
+              }}
+            >
+              {spatialFocused ? (
+                <Minimize2 className="w-4 h-4 shrink-0" />
+              ) : (
+                <Maximize2 className="w-4 h-4 shrink-0" />
+              )}
+            </motion.button>
+          )}
+
+          <motion.button
             type="button"
             onClick={() => onOpenSettings('themes')}
-            title="Settings, Themes & Personal Intelligence (⌘,)"
+            whileHover={prefersReducedMotion ? undefined : { y: -0.5 }}
+            whileTap={prefersReducedMotion ? undefined : TACTILE_TAP}
+            transition={TACTILE_TRANSITION}
+            title="Settings & Preferences (⌘,)"
             aria-label="Open settings"
-            className="h-9 px-2.5 sm:px-3 rounded-xl border inline-flex items-center justify-center gap-1.5 text-xs font-medium transition-colors cursor-pointer touch-manipulation hover:border-[var(--border-strong)]"
-            style={{
-              borderColor: 'var(--border-subtle)',
-              color: 'var(--text-secondary)',
-            }}
+            className="group inline-flex items-center justify-center w-8 h-8 rounded-lg transition-colors cursor-pointer touch-manipulation hover:bg-black/[0.05] dark:hover:bg-white/[0.08]"
+            style={{ color: 'var(--text-secondary)' }}
           >
-            <Settings className="w-3.5 h-3.5" style={{ color: 'var(--accent-primary)' }} />
-            <span className="hidden lg:inline">Settings</span>
-          </button>
+            <Settings className="w-4 h-4 transition-transform duration-300 group-hover:rotate-45" />
+          </motion.button>
+
+          <span
+            aria-hidden="true"
+            className="hidden sm:block w-px h-4 mx-1"
+            style={{ backgroundColor: 'var(--border-subtle)' }}
+          />
+
+          {appearanceToggle}
+
+          {onToggleRightPanel && (
+            <motion.button
+              type="button"
+              onClick={onToggleRightPanel}
+              whileHover={prefersReducedMotion ? undefined : { y: -0.5 }}
+              whileTap={prefersReducedMotion ? undefined : TACTILE_TAP}
+              transition={TACTILE_TRANSITION}
+              title={rightPanelOpen ? 'Hide file explorer' : 'Show file explorer'}
+              aria-label={rightPanelOpen ? 'Hide file explorer' : 'Show file explorer'}
+              aria-pressed={rightPanelOpen}
+              className="relative h-8 px-2 rounded-lg inline-flex items-center justify-center gap-1 text-xs font-medium transition-colors cursor-pointer touch-manipulation hover:bg-black/[0.05] dark:hover:bg-white/[0.08]"
+              style={{
+                backgroundColor: rightPanelOpen ? 'var(--accent-soft)' : 'transparent',
+                color: rightPanelOpen ? 'var(--accent-primary)' : 'var(--text-secondary)',
+              }}
+            >
+              {rightPanelOpen ? (
+                <PanelRightClose className="w-4 h-4 shrink-0" />
+              ) : (
+                <PanelRightOpen className="w-4 h-4 shrink-0" />
+              )}
+              {attachedContextCount > 0 && (
+                <span
+                  className="font-mono text-[10.5px] font-semibold tabular-nums"
+                  style={{ color: 'var(--accent-primary)' }}
+                >
+                  {attachedContextCount}
+                </span>
+              )}
+            </motion.button>
+          )}
 
           {authControl}
         </div>

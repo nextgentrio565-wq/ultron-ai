@@ -10,20 +10,20 @@ import {
 } from 'motion/react';
 import {
   AlertCircle,
-  ArrowUpRight,
-  BookOpen,
   ChevronDown,
   Code2,
   Film,
-  Globe,
+  GitBranch,
   Image as ImageIcon,
+  Layers,
   LayoutGrid,
-  ListChecks,
+  Orbit,
   Scale,
-  SlidersHorizontal,
+  Search,
   Sparkles,
   Volume2,
   Wand2,
+  Waves,
   Zap,
 } from 'lucide-react';
 import {
@@ -32,7 +32,7 @@ import {
   type OutputType,
   type ThemeId,
 } from '../types/ultron';
-import { UltronEmblem } from './UltronEmblem';
+import { UltronLogo } from './UltronLogo';
 import { EASE_OUT_EXPO } from '../lib/motionPresets';
 
 export type VisualFrontMode = 'normal' | 'fast' | 'debate' | 'image' | 'video';
@@ -88,11 +88,9 @@ interface EnergyPulse {
   tint: string;
 }
 
-interface StarterTileDef {
+interface CompactStarterChip {
   id: string;
   label: string;
-  description: string;
-  tooltip: string;
   action: FrontQuickActionPayload['action'];
   icon: React.ReactNode;
 }
@@ -100,119 +98,83 @@ interface StarterTileDef {
 const MODE_OPTIONS: Array<{
   id: VisualFrontMode;
   label: string;
-  tooltip: string;
   tint: string;
   icon: React.ReactNode;
 }> = [
   {
     id: 'normal',
     label: 'Normal',
-    tooltip: 'Balanced reasoning & synthesis',
     tint: 'var(--accent-primary)',
     icon: <Sparkles className="w-3.5 h-3.5" />,
   },
   {
     id: 'fast',
     label: 'Fast',
-    tooltip: 'Low-latency instant response',
     tint: '#06B6D4',
     icon: <Zap className="w-3.5 h-3.5" />,
   },
   {
     id: 'debate',
     label: 'Debate',
-    tooltip: '4-AI multi-round council synthesis',
     tint: '#A855F7',
     icon: <Scale className="w-3.5 h-3.5" />,
   },
   {
     id: 'image',
     label: 'Image',
-    tooltip: 'Visual & SVG diagram studio',
     tint: '#10B981',
     icon: <ImageIcon className="w-3.5 h-3.5" />,
   },
   {
     id: 'video',
     label: 'Video',
-    tooltip: 'Cinematic motion synthesis',
     tint: '#F59E0B',
     icon: <Film className="w-3.5 h-3.5" />,
   },
 ];
 
-const SMART_CAPABILITY_LAUNCHERS: StarterTileDef[] = [
-  {
-    id: 'deep-research',
-    label: 'Deep Research',
-    description: 'Live web grounding & citations',
-    tooltip: 'Enable live web research with verified source citations',
-    action: 'research',
-    icon: <Globe className="w-4 h-4" />,
-  },
-  {
-    id: 'code-debug',
-    label: 'Code & Debug',
-    description: 'Architecture, fixes & sandbox',
-    tooltip: 'Configure Senior Architect role for coding and debugging',
-    action: 'code-debug',
-    icon: <Code2 className="w-4 h-4" />,
-  },
-  {
-    id: 'strong-debate',
-    label: '4-AI Strong Debate',
-    description: 'Multi-round council verdict',
-    tooltip: 'Switch to 4-AI Strong Debate with cross-examination and verdict',
-    action: 'strong-debate',
-    icon: <Scale className="w-4 h-4" />,
-  },
-  {
-    id: 'adaptive-task-plan',
-    label: 'Adaptive Task Plan',
-    description: 'Stepwise plan & approval gates',
-    tooltip: 'Enable Adaptive Task Planning with safe checkpoints',
-    action: 'task-plan',
-    icon: <ListChecks className="w-4 h-4" />,
-  },
-  {
-    id: 'study-pack',
-    label: 'Study Pack',
-    description: 'Structured notes, MCQs & PDF',
-    tooltip: 'Open the Study Pack and PDF generator',
-    action: 'study',
-    icon: <BookOpen className="w-4 h-4" />,
-  },
-  {
-    id: 'media-studio',
-    label: 'Media Studio',
-    description: 'Vector diagrams & visuals',
-    tooltip: 'Switch to Media Studio for SVG diagrams and visual synthesis',
-    action: 'media-studio',
-    icon: <ImageIcon className="w-4 h-4" />,
-  },
-];
-
-const THEME_SHORT_LABELS: Record<ThemeId, string> = {
-  'ultron-crimson': 'Crimson',
-  'gemini-nebula': 'Nebula',
-  'emerald-matrix': 'Emerald',
-  'solar-obsidian': 'Obsidian',
-  'pure-daylight': 'Daylight',
+const STARTER_CHIPS_BY_MODE: Record<VisualFrontMode, CompactStarterChip[]> = {
+  normal: [
+    { id: 'deep-analysis', label: 'Deep Analysis', action: 'analyze', icon: <Search className="w-3.5 h-3.5" /> },
+    { id: 'write-code', label: 'Write Code', action: 'code', icon: <Code2 className="w-3.5 h-3.5" /> },
+    { id: 'architecture-audit', label: 'Architecture Audit', action: 'audit', icon: <Scale className="w-3.5 h-3.5" /> },
+  ],
+  fast: [
+    { id: 'quick-analysis', label: 'Deep Analysis', action: 'analyze', icon: <Zap className="w-3.5 h-3.5" /> },
+    { id: 'fast-code', label: 'Write Code', action: 'code', icon: <Code2 className="w-3.5 h-3.5" /> },
+    { id: 'fast-audit', label: 'Architecture Audit', action: 'audit', icon: <Scale className="w-3.5 h-3.5" /> },
+  ],
+  debate: [
+    { id: 'debate-audit', label: 'Architecture Audit', action: 'audit', icon: <Scale className="w-3.5 h-3.5" /> },
+    { id: 'debate-analysis', label: 'Deep Analysis', action: 'analyze', icon: <Search className="w-3.5 h-3.5" /> },
+    { id: 'debate-code', label: 'Code Review', action: 'code', icon: <Code2 className="w-3.5 h-3.5" /> },
+  ],
+  image: [
+    { id: 'img-diagram', label: 'System Diagram', action: 'diagram', icon: <Layers className="w-3.5 h-3.5" /> },
+    { id: 'img-flowchart', label: 'Visual Flowchart', action: 'flowchart', icon: <GitBranch className="w-3.5 h-3.5" /> },
+    { id: 'img-concept', label: 'Product Concept', action: 'concept', icon: <ImageIcon className="w-3.5 h-3.5" /> },
+  ],
+  video: [
+    { id: 'vid-orbit', label: 'Orbital Motion', action: 'video-orbit', icon: <Orbit className="w-3.5 h-3.5" /> },
+    { id: 'vid-waves', label: 'Kinetic Waves', action: 'video-waves', icon: <Waves className="w-3.5 h-3.5" /> },
+    { id: 'vid-network', label: 'Neural Network', action: 'video-network', icon: <Film className="w-3.5 h-3.5" /> },
+  ],
 };
 
+// Zero-blur 4-beat entrance (~560ms total) using compositor transform & opacity only
 const STAGE_CONTAINER_VARIANTS = {
   hidden: { opacity: 0 },
   visible: {
     opacity: 1,
     transition: {
-      staggerChildren: 0.055,
-      delayChildren: 0.02,
+      staggerChildren: 0.08,
+      delayChildren: 0,
     },
   },
   exit: {
     opacity: 0,
     scale: 0.99,
-    y: -6,
+    y: -8,
     transition: { duration: 0.18, ease: EASE_OUT_EXPO },
   },
 };
@@ -222,7 +184,7 @@ const BEAT_VARIANTS = {
   visible: {
     opacity: 1,
     y: 0,
-    transition: { duration: 0.34, ease: EASE_OUT_EXPO },
+    transition: { duration: 0.32, ease: EASE_OUT_EXPO },
   },
 };
 
@@ -230,33 +192,32 @@ const REDUCED_BEAT_VARIANTS = {
   hidden: { opacity: 0 },
   visible: {
     opacity: 1,
-    transition: { duration: 0.14 },
+    transition: { duration: 0.12 },
   },
 };
 
 const THUMB_SPRING = {
   type: 'spring' as const,
-  stiffness: 500,
+  stiffness: 520,
   damping: 32,
-  mass: 0.7,
+  mass: 0.65,
 };
 
 const CAPSULE_SPRING = {
   type: 'spring' as const,
-  stiffness: 420,
+  stiffness: 430,
   damping: 32,
-  mass: 0.75,
+  mass: 0.72,
 };
 
 const POINTER_SPRING = {
   stiffness: 150,
-  damping: 28,
-  mass: 0.75,
+  damping: 26,
+  mass: 0.72,
 };
 
-interface TactileSwitchProps {
+interface CompactSwitchProps {
   label: string;
-  tooltip: string;
   icon: React.ReactNode;
   checked: boolean;
   accentColor: string;
@@ -264,9 +225,9 @@ interface TactileSwitchProps {
   onToggle: (next: boolean) => void;
 }
 
-const TactileSwitch: React.FC<TactileSwitchProps> = React.memo(
-  ({ label, tooltip, icon, checked, accentColor, reducedMotion, onToggle }) => {
-    const [glowFlash, setGlowFlash] = useState(false);
+const CompactSwitch: React.FC<CompactSwitchProps> = React.memo(
+  ({ label, icon, checked, accentColor, reducedMotion, onToggle }) => {
+    const [flash, setFlash] = useState(false);
     const timerRef = useRef<number | null>(null);
 
     useEffect(() => {
@@ -279,9 +240,9 @@ const TactileSwitch: React.FC<TactileSwitchProps> = React.memo(
       const next = !checked;
       onToggle(next);
       if (next && !reducedMotion) {
-        setGlowFlash(true);
+        setFlash(true);
         if (timerRef.current) window.clearTimeout(timerRef.current);
-        timerRef.current = window.setTimeout(() => setGlowFlash(false), 380);
+        timerRef.current = window.setTimeout(() => setFlash(false), 320);
       }
     };
 
@@ -290,14 +251,13 @@ const TactileSwitch: React.FC<TactileSwitchProps> = React.memo(
         type="button"
         role="switch"
         aria-checked={checked}
-        title={tooltip}
         onClick={handleClick}
-        whileTap={reducedMotion ? undefined : { scale: 0.97 }}
+        whileTap={reducedMotion ? undefined : { scale: 0.96 }}
         transition={{ duration: 0.14, ease: EASE_OUT_EXPO }}
-        className="relative inline-flex items-center justify-between gap-2 min-h-[36px] px-2.5 py-1.5 rounded-xl border text-xs font-medium cursor-pointer select-none touch-manipulation transition-colors"
+        className="inline-flex items-center gap-2 min-h-[32px] px-2.5 py-1 rounded-full border text-xs font-medium cursor-pointer select-none touch-manipulation whitespace-nowrap shrink-0 transition-colors"
         style={{
           backgroundColor: checked ? 'var(--accent-soft)' : 'var(--bg-input)',
-          borderColor: glowFlash
+          borderColor: flash
             ? accentColor
             : checked
               ? 'var(--accent-border)'
@@ -305,27 +265,25 @@ const TactileSwitch: React.FC<TactileSwitchProps> = React.memo(
           color: checked ? 'var(--text-primary)' : 'var(--text-secondary)',
         }}
       >
-        <span className="inline-flex items-center gap-1.5 min-w-0">
-          <span
-            className="shrink-0 transition-colors"
-            style={{ color: checked ? accentColor : 'var(--text-muted)' }}
-            aria-hidden="true"
-          >
-            {icon}
-          </span>
-          <span className="truncate">{label}</span>
+        <span
+          className="shrink-0 transition-colors"
+          style={{ color: checked ? accentColor : 'var(--text-muted)' }}
+          aria-hidden="true"
+        >
+          {icon}
         </span>
+        <span>{label}</span>
         <span
           aria-hidden="true"
-          className="relative inline-flex items-center w-7 h-4 rounded-full p-0.5 shrink-0 transition-colors"
+          className="relative inline-flex items-center w-6 h-3.5 rounded-full p-0.5 shrink-0 transition-colors"
           style={{
             backgroundColor: checked ? accentColor : 'var(--border-strong)',
           }}
         >
           <motion.span
-            animate={{ x: checked ? 12 : 0 }}
+            animate={{ x: checked ? 10 : 0 }}
             transition={reducedMotion ? { duration: 0.08 } : THUMB_SPRING}
-            className="block w-3 h-3 rounded-full bg-white shadow-sm"
+            className="block w-2.5 h-2.5 rounded-full bg-white shadow-sm"
             style={{ willChange: 'transform' }}
           />
         </span>
@@ -333,89 +291,7 @@ const TactileSwitch: React.FC<TactileSwitchProps> = React.memo(
     );
   },
 );
-TactileSwitch.displayName = 'TactileSwitch';
-
-interface SuggestionTileProps {
-  tile: StarterTileDef;
-  accentColor: string;
-  isSelected: boolean;
-  reducedMotion: boolean;
-  onSelect: (tile: StarterTileDef) => void;
-}
-
-const SuggestionTile: React.FC<SuggestionTileProps> = React.memo(
-  ({ tile, accentColor, isSelected, reducedMotion, onSelect }) => {
-    const [hovered, setHovered] = useState(false);
-
-    return (
-      <motion.button
-        type="button"
-        title={tile.tooltip}
-        aria-pressed={isSelected}
-        onClick={() => onSelect(tile)}
-        onHoverStart={() => setHovered(true)}
-        onHoverEnd={() => setHovered(false)}
-        whileHover={reducedMotion ? undefined : { y: -2 }}
-        whileTap={reducedMotion ? undefined : { scale: 0.985 }}
-        transition={{ duration: 0.18, ease: EASE_OUT_EXPO }}
-        className="group relative overflow-hidden flex items-center justify-between gap-3 w-full px-3.5 py-3 rounded-2xl border text-left cursor-pointer select-none touch-manipulation ultron-surface-tile transition-colors"
-        style={{
-          borderColor:
-            isSelected || hovered ? 'var(--accent-border)' : 'var(--border-subtle)',
-          color: 'var(--text-primary)',
-          willChange: 'transform',
-        }}
-      >
-        {/* Subtle hairline top accent sheen on hover */}
-        <span
-          aria-hidden="true"
-          className="pointer-events-none absolute inset-x-4 top-0 h-[1px] transition-opacity duration-200"
-          style={{
-            opacity: hovered || isSelected ? 0.85 : 0,
-            background: `linear-gradient(90deg, transparent, ${accentColor}, transparent)`,
-          }}
-        />
-
-        <div className="relative z-10 flex items-center gap-3 min-w-0">
-          <span
-            className="w-8 h-8 rounded-xl flex items-center justify-center shrink-0 border transition-colors duration-150"
-            style={{
-              backgroundColor:
-                hovered || isSelected ? 'var(--accent-soft)' : 'var(--bg-elevated)',
-              borderColor:
-                hovered || isSelected ? 'var(--accent-border)' : 'var(--border-subtle)',
-              color: hovered || isSelected ? accentColor : 'var(--text-secondary)',
-            }}
-            aria-hidden="true"
-          >
-            {tile.icon}
-          </span>
-
-          <div className="min-w-0 flex flex-col">
-            <span className="text-[13px] font-medium tracking-[-0.01em] truncate">
-              {tile.label}
-            </span>
-            <span
-              className="text-[11.5px] truncate"
-              style={{ color: 'var(--text-muted)' }}
-            >
-              {tile.description}
-            </span>
-          </div>
-        </div>
-
-        <ArrowUpRight
-          className="w-3.5 h-3.5 shrink-0 transition-transform duration-150 group-hover:translate-x-0.5 group-hover:-translate-y-0.5"
-          style={{
-            color: hovered || isSelected ? accentColor : 'var(--text-muted)',
-          }}
-          aria-hidden="true"
-        />
-      </motion.button>
-    );
-  },
-);
-SuggestionTile.displayName = 'SuggestionTile';
+CompactSwitch.displayName = 'CompactSwitch';
 
 export const InteractiveFrontPage = React.forwardRef<HTMLDivElement, InteractiveFrontPageProps>(
   (
@@ -428,8 +304,6 @@ export const InteractiveFrontPage = React.forwardRef<HTMLDivElement, Interactive
       autoFixOnSend,
       voiceEnabled,
       cardsEnabled,
-      webSearchMode = 'auto',
-      enableTaskPlanning = false,
       onSelectMode,
       onSelectTheme,
       onToggleAutoFix,
@@ -444,8 +318,7 @@ export const InteractiveFrontPage = React.forwardRef<HTMLDivElement, Interactive
     const stageRef = useRef<HTMLDivElement | null>(null);
     const pulseIdRef = useRef(0);
     const [pulses, setPulses] = useState<EnergyPulse[]>([]);
-    const [panelOpen, setPanelOpen] = useState<boolean>(false);
-    const [selectedTileId, setSelectedTileId] = useState<string | null>(null);
+    const [switchesExpanded, setSwitchesExpanded] = useState<boolean>(true);
 
     const activeVisualMode: VisualFrontMode =
       outputType === 'image'
@@ -463,11 +336,6 @@ export const InteractiveFrontPage = React.forwardRef<HTMLDivElement, Interactive
       [themeId],
     );
 
-    const activeModeMeta = useMemo(
-      () => MODE_OPTIONS.find((m) => m.id === activeVisualMode) || MODE_OPTIONS[0],
-      [activeVisualMode],
-    );
-
     const activeAccentHex = useMemo(() => {
       if (activeVisualMode === 'fast') return '#06B6D4';
       if (activeVisualMode === 'debate') return '#A855F7';
@@ -476,24 +344,9 @@ export const InteractiveFrontPage = React.forwardRef<HTMLDivElement, Interactive
       return coreGlowColor || activeThemeMeta.defaultGlow;
     }, [activeVisualMode, coreGlowColor, activeThemeMeta.defaultGlow]);
 
-    const starterTiles = SMART_CAPABILITY_LAUNCHERS;
+    const starterChips = STARTER_CHIPS_BY_MODE[activeVisualMode];
 
-    const isLauncherActive = useCallback(
-      (tile: StarterTileDef) => {
-        if (tile.id === 'strong-debate') return outputType === 'chat' && mode === 'debate';
-        if (tile.id === 'adaptive-task-plan') return outputType === 'chat' && enableTaskPlanning;
-        if (tile.id === 'deep-research')
-          return outputType === 'chat' && webSearchMode === 'on' && !enableTaskPlanning && mode !== 'debate';
-        if (tile.id === 'media-studio') return outputType === 'image' || outputType === 'video';
-        return selectedTileId === tile.id;
-      },
-      [enableTaskPlanning, mode, outputType, selectedTileId, webSearchMode],
-    );
-
-    const activePrefsCount =
-      (autoFixOnSend ? 1 : 0) + (voiceEnabled ? 1 : 0) + (cardsEnabled ? 1 : 0);
-
-    // Zero-rerender pointer-reactive ambient light (strictly behind hero & UI)
+    // Zero-rerender pointer-reactive magnetic stage (useMotionValue + useSpring)
     const rawPointerX = useMotionValue(0);
     const rawPointerY = useMotionValue(0);
     const rawNormX = useMotionValue(0);
@@ -509,10 +362,10 @@ export const InteractiveFrontPage = React.forwardRef<HTMLDivElement, Interactive
       damping: 26,
     });
 
-    const outerRingX = useTransform(springNormX, [-1, 1], [-12, 12]);
-    const outerRingY = useTransform(springNormY, [-1, 1], [-8, 8]);
-    const innerRingX = useTransform(springNormX, [-1, 1], [-6, 6]);
-    const innerRingY = useTransform(springNormY, [-1, 1], [-4, 4]);
+    const outerOrbitX = useTransform(springNormX, [-1, 1], [-14, 14]);
+    const outerOrbitY = useTransform(springNormY, [-1, 1], [-9, 9]);
+    const innerOrbitX = useTransform(springNormX, [-1, 1], [-7, 7]);
+    const innerOrbitY = useTransform(springNormY, [-1, 1], [-5, 5]);
 
     const setMergedRef = useCallback(
       (node: HTMLDivElement | null) => {
@@ -551,7 +404,7 @@ export const InteractiveFrontPage = React.forwardRef<HTMLDivElement, Interactive
       rawSpotlightOpacity.set(0);
     }, [rawNormX, rawNormY, rawSpotlightOpacity]);
 
-    const triggerEnergyPulse = useCallback(() => {
+    const triggerStageRipple = useCallback(() => {
       if (prefersReducedMotion) return;
       const nextId = ++pulseIdRef.current;
       setPulses((prev) => [...prev.slice(-2), { id: nextId, tint: activeAccentHex }]);
@@ -560,14 +413,6 @@ export const InteractiveFrontPage = React.forwardRef<HTMLDivElement, Interactive
     const handleRemovePulse = useCallback((id: number) => {
       setPulses((prev) => prev.filter((p) => p.id !== id));
     }, []);
-
-    const handleTileSelect = useCallback(
-      (tile: StarterTileDef) => {
-        setSelectedTileId(tile.id);
-        onQuickAction(tile.action);
-      },
-      [onQuickAction],
-    );
 
     const beatVariants = prefersReducedMotion ? REDUCED_BEAT_VARIANTS : BEAT_VARIANTS;
 
@@ -580,25 +425,25 @@ export const InteractiveFrontPage = React.forwardRef<HTMLDivElement, Interactive
         exit={prefersReducedMotion ? { opacity: 0, transition: { duration: 0.12 } } : 'exit'}
         onPointerMove={handleStagePointerMove}
         onPointerLeave={handleStagePointerLeave}
-        className="relative w-full min-h-full flex flex-col items-center justify-center px-3.5 sm:px-6 py-5 sm:py-8 overflow-x-hidden select-none"
+        className="relative w-full min-h-full flex flex-col items-center justify-center px-3.5 sm:px-6 py-4 sm:py-6 overflow-x-hidden select-none"
         style={{ willChange: 'transform, opacity' }}
       >
         {/* Subtle Architectural Hairline Coordinate Grid */}
         <div
           aria-hidden="true"
-          className="pointer-events-none absolute inset-0 z-0 ultron-architectural-grid opacity-80"
+          className="pointer-events-none absolute inset-0 z-0 ultron-architectural-grid opacity-70"
         />
 
-        {/* Composed Zenith Ambient Illumination */}
+        {/* Theme-Tinted Zenith Aura */}
         <div
           aria-hidden="true"
-          className="pointer-events-none absolute inset-x-0 top-0 h-[460px] z-0 transition-all duration-500"
+          className="pointer-events-none absolute inset-x-0 top-0 h-[440px] z-0 transition-all duration-500"
           style={{
-            background: `radial-gradient(ellipse 56% 46% at 50% 22%, ${activeAccentHex}1d 0%, ${activeAccentHex}08 46%, transparent 76%)`,
+            background: `radial-gradient(ellipse 52% 44% at 50% 24%, ${activeAccentHex}1f 0%, ${activeAccentHex}08 48%, transparent 76%)`,
           }}
         />
 
-        {/* Restrained Pointer-Reactive Ambient Light (GPU transform & opacity only) */}
+        {/* Pointer-Reactive Magnetic Radial Spotlight (Zero React Re-Renders) */}
         {!prefersReducedMotion && (
           <motion.div
             aria-hidden="true"
@@ -607,7 +452,7 @@ export const InteractiveFrontPage = React.forwardRef<HTMLDivElement, Interactive
               x: springPointerX,
               y: springPointerY,
               opacity: springSpotlightOpacity,
-              background: `radial-gradient(circle, ${activeAccentHex}18 0%, ${activeAccentHex}07 42%, transparent 72%)`,
+              background: `radial-gradient(circle, ${activeAccentHex}1b 0%, ${activeAccentHex}08 42%, transparent 72%)`,
               willChange: 'transform, opacity',
             }}
           />
@@ -615,7 +460,7 @@ export const InteractiveFrontPage = React.forwardRef<HTMLDivElement, Interactive
 
         {/* Auth Error Notice (if any) */}
         {authError && (
-          <div className="relative z-10 w-full max-w-[760px] flex justify-center mb-3">
+          <div className="relative z-10 w-full max-w-[780px] flex justify-center mb-3">
             <div
               role="alert"
               className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl border text-xs ultron-surface-tile"
@@ -630,128 +475,119 @@ export const InteractiveFrontPage = React.forwardRef<HTMLDivElement, Interactive
           </div>
         )}
 
-        {/* CENTER-STAGE INTELLIGENCE OS COMPOSITION */}
-        <div className="relative z-10 w-full max-w-[780px] flex flex-col items-center gap-5 sm:gap-6 my-auto">
-          {/* HERO SANCTUARY — Subtle Architectural Geometry Strictly Behind the 100% Untouched Logo */}
-          <div className="relative w-full flex flex-col items-center justify-center pt-1 pb-1 sm:pt-2 sm:pb-2">
-            <div className="relative flex flex-col items-center justify-center px-10 py-5 sm:px-14 sm:py-6">
-              {/* Clickable ambient ripple target behind logo */}
-              <button
-                type="button"
-                onClick={triggerEnergyPulse}
-                aria-label="Emit ambient pulse"
-                title="Emit ambient pulse"
-                className="absolute inset-0 rounded-full cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-offset-2 z-0 touch-manipulation"
-                style={{
-                  // @ts-expect-error CSS custom focus ring
-                  '--tw-ring-color': activeAccentHex,
-                }}
-              />
-
-              {/* Layered Subtle Ambient Lighting & Precision Concentric Hairlines (Strictly Behind Logo) */}
-              <motion.div
-                variants={beatVariants}
+        {/* ULTRA-CLEAN CENTER STAGE (4-Beat 60fps Choreography) */}
+        <div className="relative z-10 w-full max-w-[780px] flex flex-col items-center gap-4 sm:gap-5 my-auto">
+          {/* BEAT 1: MAGNETIC HERO STAGE — Custom Vector UltronLogo + ULTRON AI Wordmark */}
+          <motion.div
+            variants={beatVariants}
+            className="relative w-full flex items-center justify-center py-5 sm:py-7"
+          >
+            <div
+              onClick={triggerStageRipple}
+              className="relative flex items-center justify-center px-8 py-4 sm:px-14 sm:py-6 cursor-pointer"
+            >
+              {/* Concentric Orbital Rings & Radial Aura Driven by Pointer MotionValues */}
+              <div
                 aria-hidden="true"
                 className="pointer-events-none absolute inset-0 flex items-center justify-center z-0"
               >
-                {/* Calm Ambient Aura Halo */}
                 <motion.span
                   className="absolute w-64 h-64 sm:w-80 sm:h-80 rounded-full"
                   style={{
-                    x: prefersReducedMotion ? 0 : outerRingX,
-                    y: prefersReducedMotion ? 0 : outerRingY,
-                    background: `radial-gradient(circle, ${activeAccentHex}24 0%, ${activeAccentHex}0a 46%, transparent 72%)`,
+                    x: prefersReducedMotion ? 0 : outerOrbitX,
+                    y: prefersReducedMotion ? 0 : outerOrbitY,
+                    background: `radial-gradient(circle, ${activeAccentHex}26 0%, ${activeAccentHex}09 46%, transparent 72%)`,
                     willChange: 'transform, opacity',
                   }}
                   animate={
                     prefersReducedMotion
                       ? { opacity: 0.85 }
-                      : { scale: [0.97, 1.03, 0.97], opacity: [0.75, 1, 0.75] }
+                      : { scale: [0.97, 1.03, 0.97], opacity: [0.76, 1, 0.76] }
                   }
                   transition={
                     prefersReducedMotion
                       ? { duration: 0.01 }
-                      : { duration: 6.4, repeat: Infinity, ease: 'easeInOut' }
+                      : { duration: 5.8, repeat: Infinity, ease: 'easeInOut' }
                   }
                 />
 
-                {/* Outer Hairline Precision Orbital Ring */}
+                {/* Outer Concentric Orbital Ring */}
                 <motion.div
-                  className="absolute w-56 h-56 sm:w-68 sm:h-68 flex items-center justify-center"
+                  className="absolute w-52 h-52 sm:w-64 sm:h-64 flex items-center justify-center"
                   style={{
-                    x: prefersReducedMotion ? 0 : outerRingX,
-                    y: prefersReducedMotion ? 0 : outerRingY,
+                    x: prefersReducedMotion ? 0 : outerOrbitX,
+                    y: prefersReducedMotion ? 0 : outerOrbitY,
                     willChange: 'transform',
                   }}
                 >
                   <svg
-                    viewBox="0 0 280 280"
+                    viewBox="0 0 260 260"
                     className={`w-full h-full ${prefersReducedMotion ? '' : 'animate-ultron-orbit'}`}
                     fill="none"
                   >
                     <circle
-                      cx="140"
-                      cy="140"
-                      r="132"
+                      cx="130"
+                      cy="130"
+                      r="122"
                       stroke="var(--border-subtle)"
                       strokeWidth="1"
                     />
                     <path
-                      d="M 140 8 A 132 132 0 0 1 234 47"
+                      d="M 130 8 A 122 122 0 0 1 218 45"
                       stroke={activeAccentHex}
-                      strokeOpacity="0.48"
-                      strokeWidth="1.25"
+                      strokeOpacity="0.52"
+                      strokeWidth="1.3"
                       strokeLinecap="round"
                     />
                     <path
-                      d="M 140 272 A 132 132 0 0 1 46 233"
+                      d="M 130 252 A 122 122 0 0 1 42 215"
                       stroke={activeAccentHex}
-                      strokeOpacity="0.32"
-                      strokeWidth="1.25"
+                      strokeOpacity="0.34"
+                      strokeWidth="1.3"
                       strokeLinecap="round"
                     />
                   </svg>
                 </motion.div>
 
-                {/* Inner Reverse Hairline Ring */}
+                {/* Inner Counter-Rotating Precision Ring */}
                 <motion.div
-                  className="absolute w-40 h-40 sm:w-48 sm:h-48 flex items-center justify-center"
+                  className="absolute w-36 h-36 sm:w-44 sm:h-44 flex items-center justify-center"
                   style={{
-                    x: prefersReducedMotion ? 0 : innerRingX,
-                    y: prefersReducedMotion ? 0 : innerRingY,
+                    x: prefersReducedMotion ? 0 : innerOrbitX,
+                    y: prefersReducedMotion ? 0 : innerOrbitY,
                     willChange: 'transform',
                   }}
                 >
                   <svg
-                    viewBox="0 0 200 200"
+                    viewBox="0 0 180 180"
                     className={`w-full h-full ${prefersReducedMotion ? '' : 'animate-ultron-orbit-reverse'}`}
                     fill="none"
                   >
                     <circle
-                      cx="100"
-                      cy="100"
-                      r="94"
+                      cx="90"
+                      cy="90"
+                      r="84"
                       stroke={activeAccentHex}
-                      strokeOpacity="0.22"
+                      strokeOpacity="0.24"
                       strokeWidth="1"
-                      strokeDasharray="3 9"
+                      strokeDasharray="3 8"
                     />
                   </svg>
                 </motion.div>
-              </motion.div>
+              </div>
 
-              {/* Click/Tap Subtle Expanding Ripple Wave (Behind Logo) */}
+              {/* Expanding Ripple Ring on Stage / Logo Click */}
               <AnimatePresence>
                 {pulses.map((pulse) => (
                   <motion.span
                     key={pulse.id}
                     aria-hidden="true"
-                    initial={{ scale: 0.55, opacity: 0.55 }}
-                    animate={{ scale: 2.2, opacity: 0 }}
+                    initial={{ scale: 0.52, opacity: 0.58 }}
+                    animate={{ scale: 2.3, opacity: 0 }}
                     exit={{ opacity: 0 }}
-                    transition={{ duration: 0.85, ease: EASE_OUT_EXPO }}
+                    transition={{ duration: 0.78, ease: EASE_OUT_EXPO }}
                     onAnimationComplete={() => handleRemovePulse(pulse.id)}
-                    className="pointer-events-none absolute w-36 h-36 sm:w-44 sm:h-44 rounded-full border z-0"
+                    className="pointer-events-none absolute w-32 h-32 sm:w-40 sm:h-40 rounded-full border z-0"
                     style={{
                       borderColor: pulse.tint,
                       willChange: 'transform, opacity',
@@ -760,331 +596,256 @@ export const InteractiveFrontPage = React.forwardRef<HTMLDivElement, Interactive
                 ))}
               </AnimatePresence>
 
-              {/* Protected ULTRON AI Logo Lockup — 100% Untouched, Stationary, Original Proportions */}
-              <div className="relative z-10 pointer-events-none flex flex-col items-center gap-3.5 text-center">
-                <UltronEmblem size="lg" glowColor={activeAccentHex} />
-                <div className="flex flex-col items-center gap-1.5">
-                  <h1
-                    className="font-display text-2xl sm:text-[28px] font-semibold tracking-[-0.025em] leading-tight"
-                    style={{ color: 'var(--text-primary)' }}
-                  >
-                    Ultron AI
-                  </h1>
-                  <p
-                    className="text-xs sm:text-[13.5px] max-w-[420px] leading-relaxed"
-                    style={{ color: 'var(--text-muted)' }}
-                  >
-                    Reasoning, code, multi-AI debate, and visual synthesis in one workspace.
-                  </p>
-                </div>
+              {/* Bespoke Geometric Vector Logo + Crisp ULTRON AI Wordmark */}
+              <div className="relative z-10 flex items-center gap-4 sm:gap-5">
+                <UltronLogo
+                  size="lg"
+                  glowColor={activeAccentHex}
+                  onClick={triggerStageRipple}
+                />
+                <h1
+                  className="font-display text-[28px] sm:text-[36px] font-bold tracking-[0.12em] leading-none whitespace-nowrap"
+                  style={{ color: 'var(--text-primary)' }}
+                >
+                  ULTRON{' '}
+                  <span style={{ color: activeAccentHex }}>AI</span>
+                </h1>
               </div>
             </div>
-          </div>
+          </motion.div>
 
-          {/* CENTERPIECE PRECISION COMMAND COMPOSER */}
+          {/* BEAT 2: COLLAPSIBLE GLASSMORPHIC CONTROL PANEL (Above Cyber-Glass Composer Dock) */}
+          <motion.div variants={beatVariants} className="w-full flex flex-col items-center">
+            <LayoutGroup id="front-control-panel">
+              <div
+                className="w-full rounded-2xl border ultron-pill-glass transition-colors"
+                style={{ borderColor: 'var(--border-subtle)' }}
+              >
+                {/* Primary Interactive Row: 5 Live Theme Orbs + 5 Mode Pills + Collapse Toggle */}
+                <div className="flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 px-2.5 py-2">
+                  {/* 5 Live Theme Orbs with Shared layoutId="activeThemeRing" */}
+                  <div
+                    role="radiogroup"
+                    aria-label="Theme"
+                    className="order-1 flex items-center gap-1 px-1.5 py-1 rounded-full border shrink-0"
+                    style={{
+                      backgroundColor: 'var(--bg-input)',
+                      borderColor: 'var(--border-subtle)',
+                    }}
+                  >
+                    {THEMES.map((theme) => {
+                      const selected = theme.id === themeId;
+                      return (
+                        <motion.button
+                          key={theme.id}
+                          type="button"
+                          role="radio"
+                          aria-checked={selected}
+                          aria-label={theme.name}
+                          title={theme.name}
+                          onClick={(e) => {
+                            const rect = e.currentTarget.getBoundingClientRect();
+                            onSelectTheme(theme.id, {
+                              x: rect.left + rect.width / 2,
+                              y: rect.top + rect.height / 2,
+                            });
+                          }}
+                          whileHover={prefersReducedMotion ? undefined : { scale: 1.12 }}
+                          whileTap={prefersReducedMotion ? undefined : { scale: 0.92 }}
+                          transition={{ duration: 0.14 }}
+                          className="relative w-7 h-7 rounded-full flex items-center justify-center cursor-pointer touch-manipulation focus:outline-none"
+                        >
+                          {selected && (
+                            <motion.span
+                              layoutId="activeThemeRing"
+                              transition={
+                                prefersReducedMotion ? { duration: 0.1 } : CAPSULE_SPRING
+                              }
+                              className="absolute inset-0 rounded-full border-2"
+                              style={{ borderColor: theme.defaultGlow }}
+                            />
+                          )}
+                          <span
+                            className="w-4 h-4 rounded-full border"
+                            style={{
+                              borderColor: 'var(--border-strong)',
+                              background: `radial-gradient(circle at 30% 30%, ${theme.swatches[2]}, ${theme.swatches[1]} 58%, ${theme.swatches[0]})`,
+                            }}
+                          />
+                        </motion.button>
+                      );
+                    })}
+                  </div>
+
+                  {/* Mode Pill Switcher (Normal, Fast, Debate, Image, Video) with layoutId="activeModePill" */}
+                  <div
+                    role="tablist"
+                    aria-label="Mode"
+                    className="order-3 sm:order-2 w-full sm:w-auto flex items-center justify-between sm:justify-center gap-0.5 p-1 rounded-full border overflow-x-auto no-scrollbar min-w-0"
+                    style={{
+                      backgroundColor: 'var(--bg-input)',
+                      borderColor: 'var(--border-subtle)',
+                    }}
+                  >
+                    {MODE_OPTIONS.map((opt) => {
+                      const isActive = activeVisualMode === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          role="tab"
+                          aria-selected={isActive}
+                          onClick={() => onSelectMode(opt.id)}
+                          className="relative flex-1 sm:flex-initial min-h-[30px] px-2.5 sm:px-3 py-1 rounded-full text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer touch-manipulation transition-colors"
+                          style={{
+                            color: isActive ? 'var(--text-primary)' : 'var(--text-muted)',
+                          }}
+                        >
+                          {isActive && (
+                            <motion.span
+                              layoutId="activeModePill"
+                              transition={
+                                prefersReducedMotion ? { duration: 0.1 } : CAPSULE_SPRING
+                              }
+                              className="absolute inset-0 rounded-full border"
+                              style={{
+                                backgroundColor: 'var(--bg-elevated)',
+                                borderColor:
+                                  opt.id === 'normal'
+                                    ? 'var(--accent-border)'
+                                    : `${opt.tint}66`,
+                              }}
+                            />
+                          )}
+                          <span
+                            className="relative z-10 inline-flex"
+                            style={{ color: isActive ? opt.tint : undefined }}
+                            aria-hidden="true"
+                          >
+                            {opt.icon}
+                          </span>
+                          <span className="relative z-10">{opt.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* Collapsible Toggle for Behaviour Switches */}
+                  <motion.button
+                    type="button"
+                    onClick={() => setSwitchesExpanded((prev) => !prev)}
+                    aria-expanded={switchesExpanded}
+                    aria-controls="ultron-front-switches"
+                    aria-label={switchesExpanded ? 'Collapse behaviour switches' : 'Expand behaviour switches'}
+                    whileTap={prefersReducedMotion ? undefined : { scale: 0.94 }}
+                    transition={{ duration: 0.14 }}
+                    className="order-2 sm:order-3 w-8 h-8 rounded-full border flex items-center justify-center shrink-0 cursor-pointer touch-manipulation transition-colors hover:border-[var(--border-strong)]"
+                    style={{
+                      backgroundColor: switchesExpanded ? 'var(--accent-soft)' : 'var(--bg-input)',
+                      borderColor: switchesExpanded ? 'var(--accent-border)' : 'var(--border-subtle)',
+                      color: switchesExpanded ? activeAccentHex : 'var(--text-muted)',
+                    }}
+                  >
+                    <motion.span
+                      animate={{ rotate: switchesExpanded ? 180 : 0 }}
+                      transition={prefersReducedMotion ? { duration: 0.08 } : { duration: 0.18 }}
+                      className="inline-flex"
+                      aria-hidden="true"
+                    >
+                      <ChevronDown className="w-3.5 h-3.5" />
+                    </motion.span>
+                  </motion.button>
+                </div>
+
+                {/* Collapsible Compact Behaviour Switches Row (Auto-Fix, Voice, Cards) */}
+                <AnimatePresence initial={false}>
+                  {switchesExpanded && (
+                    <motion.div
+                      id="ultron-front-switches"
+                      key="behaviour-switches-row"
+                      initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: -4 }}
+                      animate={{ opacity: 1, y: 0 }}
+                      exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: -4 }}
+                      transition={
+                        prefersReducedMotion
+                          ? { duration: 0.1 }
+                          : { duration: 0.18, ease: EASE_OUT_EXPO }
+                      }
+                      className="flex flex-wrap items-center justify-center gap-2 px-2.5 py-2 border-t"
+                      style={{
+                        borderColor: 'var(--border-subtle)',
+                        willChange: 'transform, opacity',
+                      }}
+                    >
+                      <CompactSwitch
+                        label="Auto-Fix"
+                        icon={<Wand2 className="w-3.5 h-3.5" />}
+                        checked={autoFixOnSend}
+                        accentColor={activeAccentHex}
+                        reducedMotion={prefersReducedMotion}
+                        onToggle={onToggleAutoFix}
+                      />
+                      <CompactSwitch
+                        label="Voice"
+                        icon={<Volume2 className="w-3.5 h-3.5" />}
+                        checked={voiceEnabled}
+                        accentColor={activeAccentHex}
+                        reducedMotion={prefersReducedMotion}
+                        onToggle={onToggleVoice}
+                      />
+                      <CompactSwitch
+                        label="Cards"
+                        icon={<LayoutGrid className="w-3.5 h-3.5" />}
+                        checked={cardsEnabled}
+                        accentColor={activeAccentHex}
+                        reducedMotion={prefersReducedMotion}
+                        onToggle={onToggleCards}
+                      />
+                    </motion.div>
+                  )}
+                </AnimatePresence>
+              </div>
+            </LayoutGroup>
+          </motion.div>
+
+          {/* BEAT 3: CYBER-GLASS COMPOSER DOCK (Immediate Typing Ready) */}
           {composerSlot && (
             <motion.div variants={beatVariants} className="w-full">
               {composerSlot}
             </motion.div>
           )}
 
-          {/* 6 ONE-TAP SMART CAPABILITY LAUNCHERS */}
+          {/* BEAT 4: 3 ULTRA-COMPACT STARTER CHIPS (Max 2–3 Words Each) */}
           <motion.div
             variants={beatVariants}
-            className="w-full grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5"
+            className="w-full flex flex-wrap items-center justify-center gap-2"
           >
-            {starterTiles.map((tile) => (
-              <SuggestionTile
-                key={tile.id}
-                tile={tile}
-                accentColor={activeAccentHex}
-                isSelected={isLauncherActive(tile)}
-                reducedMotion={prefersReducedMotion}
-                onSelect={handleTileSelect}
-              />
-            ))}
-          </motion.div>
-
-          {/* PROGRESSIVE-DISCLOSURE EXPANDABLE CONTROLS CONSOLE */}
-          <motion.div variants={beatVariants} className="w-full flex flex-col items-center">
-            <LayoutGroup id="front-control-panel">
-              <motion.button
-                type="button"
-                onClick={() => setPanelOpen((prev) => !prev)}
-                aria-expanded={panelOpen}
-                aria-controls="ultron-front-controls"
-                title={
-                  panelOpen
-                    ? 'Hide quick controls'
-                    : `Controls · ${activeModeMeta.label} mode · ${activeThemeMeta.name}`
-                }
-                whileTap={prefersReducedMotion ? undefined : { scale: 0.97 }}
-                transition={{ duration: 0.14 }}
-                className="inline-flex items-center gap-2.5 min-h-[36px] px-3.5 py-1.5 rounded-xl border text-xs font-medium cursor-pointer touch-manipulation ultron-surface-tile transition-colors hover:border-[var(--border-strong)]"
-                style={{
-                  borderColor: panelOpen ? 'var(--accent-border)' : 'var(--border-subtle)',
-                  color: 'var(--text-primary)',
-                }}
-              >
-                <SlidersHorizontal
-                  className="w-3.5 h-3.5 shrink-0"
-                  style={{ color: activeAccentHex }}
-                  aria-hidden="true"
-                />
-                <span>Controls</span>
-
-                <span
-                  aria-hidden="true"
-                  className="h-3.5 w-[1px]"
-                  style={{ backgroundColor: 'var(--border-subtle)' }}
-                />
-
-                <span
-                  className="text-[11.5px] font-normal"
-                  style={{ color: 'var(--text-muted)' }}
+            <AnimatePresence mode="popLayout" initial={false}>
+              {starterChips.map((chip) => (
+                <motion.button
+                  key={`${activeVisualMode}-${chip.id}`}
+                  type="button"
+                  onClick={() => onQuickAction(chip.action)}
+                  initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: 6, scale: 0.97 }}
+                  animate={{ opacity: 1, y: 0, scale: 1 }}
+                  exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: -4, scale: 0.97 }}
+                  whileHover={prefersReducedMotion ? undefined : { y: -1.5, scale: 1.02 }}
+                  whileTap={prefersReducedMotion ? undefined : { scale: 0.96 }}
+                  transition={{ duration: 0.18, ease: EASE_OUT_EXPO }}
+                  className="inline-flex items-center gap-2 min-h-[36px] px-3.5 py-1.5 rounded-full border text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer touch-manipulation ultron-surface-tile transition-colors hover:border-[var(--accent-border)]"
+                  style={{
+                    borderColor: 'var(--border-subtle)',
+                    color: 'var(--text-primary)',
+                    willChange: 'transform, opacity',
+                  }}
                 >
-                  {activeModeMeta.label} · {THEME_SHORT_LABELS[activeThemeMeta.id]}
-                  {activePrefsCount > 0 ? ` · ${activePrefsCount} active` : ''}
-                </span>
-
-                <motion.span
-                  animate={{ rotate: panelOpen ? 180 : 0 }}
-                  transition={prefersReducedMotion ? { duration: 0.08 } : { duration: 0.18 }}
-                  className="inline-flex opacity-70"
-                  aria-hidden="true"
-                >
-                  <ChevronDown className="w-3.5 h-3.5" />
-                </motion.span>
-              </motion.button>
-
-              <AnimatePresence initial={false}>
-                {panelOpen && (
-                  <motion.section
-                    id="ultron-front-controls"
-                    key="control-panel-body"
-                    aria-label="Ultron quick controls"
-                    initial={
-                      prefersReducedMotion
-                        ? { opacity: 0 }
-                        : { opacity: 0, y: 6, scale: 0.985 }
-                    }
-                    animate={{ opacity: 1, y: 0, scale: 1 }}
-                    exit={
-                      prefersReducedMotion
-                        ? { opacity: 0 }
-                        : { opacity: 0, y: 4, scale: 0.985 }
-                    }
-                    transition={
-                      prefersReducedMotion
-                        ? { duration: 0.12 }
-                        : { duration: 0.2, ease: EASE_OUT_EXPO }
-                    }
-                    className="mt-3 w-full rounded-2xl border p-4 ultron-surface-tile"
-                    style={{
-                      borderColor: 'var(--border-strong)',
-                      willChange: 'transform, opacity',
-                    }}
-                  >
-                    <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-center">
-                      {/* Group 1: Intelligence Mode (5 cols) */}
-                      <div className="lg:col-span-5 flex flex-col gap-1.5">
-                        <div className="flex items-center justify-between">
-                          <span
-                            className="text-[11px] font-medium"
-                            style={{ color: 'var(--text-muted)' }}
-                          >
-                            Mode
-                          </span>
-                          <span
-                            className="text-[11px]"
-                            style={{ color: 'var(--text-secondary)' }}
-                          >
-                            {activeModeMeta.tooltip}
-                          </span>
-                        </div>
-                        <div
-                          role="tablist"
-                          aria-label="Mode"
-                          className="flex items-center gap-1 p-1 rounded-xl border overflow-x-auto no-scrollbar"
-                          style={{
-                            backgroundColor: 'var(--bg-input)',
-                            borderColor: 'var(--border-subtle)',
-                          }}
-                        >
-                          {MODE_OPTIONS.map((opt) => {
-                            const isActive = activeVisualMode === opt.id;
-                            return (
-                              <button
-                                key={opt.id}
-                                type="button"
-                                role="tab"
-                                aria-selected={isActive}
-                                title={opt.tooltip}
-                                onClick={() => onSelectMode(opt.id)}
-                                className="relative flex-1 min-h-[30px] px-2.5 py-1 rounded-lg text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer touch-manipulation transition-colors"
-                                style={{
-                                  color: isActive
-                                    ? 'var(--text-primary)'
-                                    : 'var(--text-muted)',
-                                }}
-                              >
-                                {isActive && (
-                                  <motion.span
-                                    layoutId="activeModePill"
-                                    transition={
-                                      prefersReducedMotion ? { duration: 0.1 } : CAPSULE_SPRING
-                                    }
-                                    className="absolute inset-0 rounded-lg border"
-                                    style={{
-                                      backgroundColor: 'var(--bg-elevated)',
-                                      borderColor:
-                                        opt.id === 'normal'
-                                          ? 'var(--accent-border)'
-                                          : `${opt.tint}66`,
-                                    }}
-                                  />
-                                )}
-                                <span
-                                  className="relative z-10 inline-flex"
-                                  style={{ color: isActive ? opt.tint : undefined }}
-                                  aria-hidden="true"
-                                >
-                                  {opt.icon}
-                                </span>
-                                <span className="relative z-10">{opt.label}</span>
-                              </button>
-                            );
-                          })}
-                        </div>
-                      </div>
-
-                      {/* Group 2: Theme Appearance (3 cols) */}
-                      <div className="lg:col-span-3 flex flex-col gap-1.5">
-                        <div className="flex items-center justify-between">
-                          <span
-                            className="text-[11px] font-medium"
-                            style={{ color: 'var(--text-muted)' }}
-                          >
-                            Theme
-                          </span>
-                          <span
-                            className="text-[11px] truncate"
-                            style={{ color: 'var(--text-secondary)' }}
-                          >
-                            {THEME_SHORT_LABELS[activeThemeMeta.id]}
-                          </span>
-                        </div>
-                        <div
-                          role="radiogroup"
-                          aria-label="Theme"
-                          className="flex items-center justify-around gap-1 px-2 py-1.5 rounded-xl border"
-                          style={{
-                            backgroundColor: 'var(--bg-input)',
-                            borderColor: 'var(--border-subtle)',
-                          }}
-                        >
-                          {THEMES.map((theme) => {
-                            const selected = theme.id === themeId;
-                            return (
-                              <motion.button
-                                key={theme.id}
-                                type="button"
-                                role="radio"
-                                aria-checked={selected}
-                                aria-label={theme.name}
-                                title={theme.name}
-                                onClick={(e) => {
-                                  const rect = e.currentTarget.getBoundingClientRect();
-                                  onSelectTheme(theme.id, {
-                                    x: rect.left + rect.width / 2,
-                                    y: rect.top + rect.height / 2,
-                                  });
-                                }}
-                                whileHover={
-                                  prefersReducedMotion ? undefined : { scale: 1.12 }
-                                }
-                                whileTap={
-                                  prefersReducedMotion ? undefined : { scale: 0.94 }
-                                }
-                                transition={{ duration: 0.14 }}
-                                className="relative w-7 h-7 rounded-full flex items-center justify-center cursor-pointer touch-manipulation focus:outline-none"
-                              >
-                                {selected && (
-                                  <motion.span
-                                    layoutId="activeThemeRing"
-                                    transition={
-                                      prefersReducedMotion ? { duration: 0.1 } : CAPSULE_SPRING
-                                    }
-                                    className="absolute inset-0 rounded-full border-2"
-                                    style={{
-                                      borderColor: theme.defaultGlow,
-                                    }}
-                                  />
-                                )}
-                                <span
-                                  className="w-4 h-4 rounded-full border"
-                                  style={{
-                                    borderColor: 'var(--border-strong)',
-                                    background: `radial-gradient(circle at 30% 30%, ${theme.swatches[2]}, ${theme.swatches[1]} 58%, ${theme.swatches[0]})`,
-                                  }}
-                                />
-                              </motion.button>
-                            );
-                          })}
-                        </div>
-                      </div>
-
-                      {/* Group 3: Preferences (4 cols) */}
-                      <div className="lg:col-span-4 flex flex-col gap-1.5">
-                        <div className="flex items-center justify-between">
-                          <span
-                            className="text-[11px] font-medium"
-                            style={{ color: 'var(--text-muted)' }}
-                          >
-                            Preferences
-                          </span>
-                          <span
-                            className="text-[11px] tabular-nums"
-                            style={{ color: 'var(--text-secondary)' }}
-                          >
-                            {activePrefsCount} of 3 on
-                          </span>
-                        </div>
-                        <div className="grid grid-cols-3 gap-1.5">
-                          <TactileSwitch
-                            label="Auto-Fix"
-                            tooltip="Automatically fix typos and grammar on send"
-                            icon={<Wand2 className="w-3.5 h-3.5" />}
-                            checked={autoFixOnSend}
-                            accentColor={activeAccentHex}
-                            reducedMotion={prefersReducedMotion}
-                            onToggle={onToggleAutoFix}
-                          />
-                          <TactileSwitch
-                            label="Voice"
-                            tooltip="Read AI responses aloud automatically"
-                            icon={<Volume2 className="w-3.5 h-3.5" />}
-                            checked={voiceEnabled}
-                            accentColor={activeAccentHex}
-                            reducedMotion={prefersReducedMotion}
-                            onToggle={onToggleVoice}
-                          />
-                          <TactileSwitch
-                            label="Cards"
-                            tooltip="Render interactive structured mentor cards"
-                            icon={<LayoutGrid className="w-3.5 h-3.5" />}
-                            checked={cardsEnabled}
-                            accentColor={activeAccentHex}
-                            reducedMotion={prefersReducedMotion}
-                            onToggle={onToggleCards}
-                          />
-                        </div>
-                      </div>
-                    </div>
-                  </motion.section>
-                )}
-              </AnimatePresence>
-            </LayoutGroup>
+                  <span style={{ color: activeAccentHex }} aria-hidden="true">
+                    {chip.icon}
+                  </span>
+                  <span>{chip.label}</span>
+                </motion.button>
+              ))}
+            </AnimatePresence>
           </motion.div>
         </div>
       </motion.div>

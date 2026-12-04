@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AnimatePresence,
+  LayoutGroup,
   motion,
   useReducedMotion,
 } from 'motion/react';
@@ -10,6 +11,8 @@ import {
   AudioWaveform,
   BookOpen,
   Camera,
+  Check,
+  ChevronDown,
   Feather,
   FileCode2,
   FileUp,
@@ -97,7 +100,7 @@ interface CommandDockProps {
   onOpenDrawer: (drawer: Exclude<DrawerType, null>) => void;
   onOpenStudyPack?: () => void;
   isGenerating: boolean;
-  onSend: () => void;
+  onSend: (promptOverride?: string) => void;
   onStop: () => void;
   autoVoiceMode: AutoVoiceMode;
   onChangeAutoVoiceMode: (mode: AutoVoiceMode) => void;
@@ -129,6 +132,8 @@ interface CommandDockProps {
   onToggleTaskPlanning?: (val: boolean) => void;
   isFrontPage?: boolean;
   user?: User | null;
+  selectedModelId?: StudioModelId;
+  onSelectModel?: (modelId: StudioModelId) => void;
 }
 
 interface SpeechRecognitionEventLike {
@@ -198,6 +203,44 @@ const DOCK_MODES: {
     tooltip: 'Video mode · Cinematic motion synthesis',
     tint: '#F59E0B',
     icon: <Film className="w-3.5 h-3.5" />,
+  },
+];
+
+export type StudioModelId =
+  | 'gemini-4-neon'
+  | 'gemini-4-hydrogen'
+  | 'gemini-3.8-flash'
+  | 'gemini-3.5-flash-lite';
+
+export const STUDIO_MODEL_PILLS: Array<{
+  id: StudioModelId;
+  label: string;
+  shortLabel: string;
+  hint: string;
+}> = [
+  {
+    id: 'gemini-4-neon',
+    label: 'Gemini 4 Neon',
+    shortLabel: '4 Neon',
+    hint: 'Flagship reasoning & code synthesis',
+  },
+  {
+    id: 'gemini-4-hydrogen',
+    label: 'Gemini 4 Hydrogen',
+    shortLabel: '4 Hydrogen',
+    hint: 'Deep architectural & creative balance',
+  },
+  {
+    id: 'gemini-3.8-flash',
+    label: 'Gemini 3.8 Flash',
+    shortLabel: '3.8 Flash',
+    hint: 'Fast, responsive coding & analysis',
+  },
+  {
+    id: 'gemini-3.5-flash-lite',
+    label: '3.5 Flash-Lite',
+    shortLabel: '3.5 Lite',
+    hint: 'Ultra-low-latency quick answers',
   },
 ];
 
@@ -273,28 +316,32 @@ const AnimatedMicButton: React.FC<AnimatedMicButtonProps> = React.memo(({
       {/* Subtle pulsing theme ring when voice dictation is active */}
       <AnimatePresence>
         {showWave && !prefersReducedMotion && (
-          <>
+          <motion.span
+            key="mic-rings-wrapper"
+            aria-hidden="true"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.16 }}
+            className="pointer-events-none absolute inset-0"
+          >
             <motion.span
-              key="mic-ring-outer"
               aria-hidden="true"
               initial={{ opacity: 0, scale: 0.92 }}
               animate={{ opacity: [0.65, 0], scale: [1, 1.56] }}
-              exit={{ opacity: 0, scale: 1.12 }}
               transition={{ duration: 1.45, repeat: Infinity, ease: 'easeOut' }}
               className="pointer-events-none absolute -inset-0.5 rounded-full border-[1.5px]"
               style={{ borderColor: accentColor, willChange: 'transform, opacity' }}
             />
             <motion.span
-              key="mic-ring-inner"
               aria-hidden="true"
               initial={{ opacity: 0, scale: 0.94 }}
               animate={{ opacity: [0.48, 0], scale: [1, 1.34] }}
-              exit={{ opacity: 0, scale: 1.08 }}
               transition={{ duration: 1.45, delay: 0.65, repeat: Infinity, ease: 'easeOut' }}
               className="pointer-events-none absolute -inset-0.5 rounded-full border"
               style={{ borderColor: accentColor, willChange: 'transform, opacity' }}
             />
-          </>
+          </motion.span>
         )}
       </AnimatePresence>
 
@@ -371,7 +418,9 @@ AnimatedMicButton.displayName = 'AnimatedMicButton';
 
 interface LaunchSendButtonProps {
   isGenerating: boolean;
+  isSubmitting?: boolean;
   canSend: boolean;
+  energyLevel: number;
   isPaidMediaPaused: boolean;
   accentColor: string;
   accentGlow: string;
@@ -383,7 +432,9 @@ interface LaunchSendButtonProps {
 
 const LaunchSendButton: React.FC<LaunchSendButtonProps> = React.memo(({
   isGenerating,
+  isSubmitting = false,
   canSend,
+  energyLevel,
   isPaidMediaPaused,
   accentColor,
   accentGlow,
@@ -392,12 +443,16 @@ const LaunchSendButton: React.FC<LaunchSendButtonProps> = React.memo(({
   onSend,
   onStop,
 }) => {
-  const isInteractive = isGenerating || canSend;
+  const isInteractive = isGenerating || (canSend && !isSubmitting);
+  const energizedScale =
+    !isGenerating && !isSubmitting && canSend && !prefersReducedMotion
+      ? 1 + Math.min(0.035, energyLevel * 0.035)
+      : 1;
 
   const handleClick = () => {
     if (isGenerating) {
       onStop();
-    } else if (canSend) {
+    } else if (canSend && !isSubmitting) {
       onSend();
     }
   };
@@ -406,8 +461,9 @@ const LaunchSendButton: React.FC<LaunchSendButtonProps> = React.memo(({
     <motion.button
       type="button"
       onClick={handleClick}
-      disabled={!isGenerating && !canSend}
-      whileHover={isInteractive && !prefersReducedMotion ? { y: -1, scale: 1.03 } : undefined}
+      disabled={!isGenerating && (!canSend || isSubmitting)}
+      animate={{ scale: energizedScale }}
+      whileHover={isInteractive && !prefersReducedMotion ? { y: -1, scale: energizedScale + 0.025 } : undefined}
       whileTap={isInteractive && !prefersReducedMotion ? TACTILE_TAP : undefined}
       transition={TACTILE_TRANSITION}
       title={
@@ -444,10 +500,28 @@ const LaunchSendButton: React.FC<LaunchSendButtonProps> = React.memo(({
         boxShadow: isGenerating
           ? `0 0 20px -2px ${accentGlow}`
           : canSend
-            ? `0 8px 26px -4px ${accentGlow}, inset 0 1px 0 rgba(255,255,255,0.32)`
+            ? `0 ${8 + Math.round(energyLevel * 4)}px ${22 + Math.round(energyLevel * 12)}px -4px ${accentGlow}, inset 0 1px 0 rgba(255,255,255,0.34)`
             : 'none',
       }}
     >
+      {/* Subtle energized charge halo as user types */}
+      <AnimatePresence>
+        {canSend && !isGenerating && !prefersReducedMotion && (
+          <motion.span
+            key="send-charge-halo"
+            aria-hidden="true"
+            initial={{ opacity: 0, scale: 0.94 }}
+            animate={{
+              opacity: [0.22 + energyLevel * 0.25, 0.08, 0.22 + energyLevel * 0.25],
+              scale: [1, 1.09, 1],
+            }}
+            exit={{ opacity: 0, scale: 0.94 }}
+            transition={{ duration: 2.1, repeat: Infinity, ease: 'easeInOut' }}
+            className="pointer-events-none absolute -inset-[2px] rounded-2xl border"
+            style={{ borderColor: accentColor, willChange: 'transform, opacity' }}
+          />
+        )}
+      </AnimatePresence>
       {/* Crisp launch ring pulse emitted on send */}
       <AnimatePresence>
         {launchSeq > 0 && !prefersReducedMotion && (
@@ -497,6 +571,18 @@ const LaunchSendButton: React.FC<LaunchSendButtonProps> = React.memo(({
             >
               <Square className="w-3.5 h-3.5 fill-current" />
               <span className="hidden sm:inline tracking-tight">Stop</span>
+            </motion.span>
+          ) : isSubmitting ? (
+            <motion.span
+              key="submitting-icon"
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              transition={{ duration: 0.12 }}
+              className="flex items-center justify-center gap-1.5"
+            >
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              <span className="hidden sm:inline font-medium tracking-tight">Sending</span>
             </motion.span>
           ) : (
             <motion.span
@@ -586,10 +672,13 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
   onToggleTaskPlanning,
   isFrontPage = false,
   user = null,
+  selectedModelId = 'gemini-4-neon',
+  onSelectModel,
 }) => {
   const prefersReducedMotion = Boolean(useReducedMotion());
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const plusMenuRef = useRef<HTMLDivElement | null>(null);
+  const modelMenuRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
   const cameraInputRef = useRef<HTMLInputElement | null>(null);
@@ -616,12 +705,62 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
   const [isFocused, setIsFocused] = useState(false);
   const [focusSweepSeq, setFocusSweepSeq] = useState(0);
   const [plusMenuOpen, setPlusMenuOpen] = useState(false);
+  const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const [launchSeq, setLaunchSeq] = useState(0);
   const [polishAnimating, setPolishAnimating] = useState(false);
   const [attachNotice, setAttachNotice] = useState('');
   const [isCompactViewport, setIsCompactViewport] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.innerWidth < 640 || window.innerHeight < 640 : false,
   );
+  const sendLockRef = useRef(false);
+  const sendLockTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (!isGenerating && !isAutoFixingBeforeSend) {
+      sendLockRef.current = false;
+    }
+  }, [isGenerating, isAutoFixingBeforeSend]);
+
+  useEffect(() => {
+    return () => {
+      if (sendLockTimerRef.current !== null) {
+        window.clearTimeout(sendLockTimerRef.current);
+      }
+    };
+  }, []);
+
+  // Auto-focus the homepage input cleanly on desktop when a new chat opens
+  useEffect(() => {
+    if (!isFrontPage || typeof window === 'undefined') return;
+    const isCoarsePointer =
+      window.innerWidth < 768 || Boolean(window.matchMedia?.('(pointer: coarse)').matches);
+    if (isCoarsePointer) return;
+    const raf = window.requestAnimationFrame(() => {
+      textareaRef.current?.focus({ preventScroll: true });
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [isFrontPage]);
+
+  useEffect(() => {
+    if (!modelMenuOpen) return;
+    const handlePointerDown = (e: PointerEvent) => {
+      if (modelMenuRef.current && !modelMenuRef.current.contains(e.target as Node)) {
+        setModelMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setModelMenuOpen(false);
+    };
+    window.addEventListener('pointerdown', handlePointerDown);
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('pointerdown', handlePointerDown);
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [modelMenuOpen]);
+
+  const activeStudioModel =
+    STUDIO_MODEL_PILLS.find((m) => m.id === selectedModelId) || STUDIO_MODEL_PILLS[0];
 
   const isMicActive = isListening || isRecordingBackup || isStartingMic;
 
@@ -1329,16 +1468,35 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
   const canSend = Boolean(input.trim() || attachments.length > 0) && !isPaidMediaPaused;
 
   const handleCleanSend = () => {
-    if (isGenerating || isPaidMediaPaused) return;
+    if (
+      isGenerating ||
+      isAutoFixingBeforeSend ||
+      isPolishingPrompt ||
+      isPaidMediaPaused ||
+      sendLockRef.current
+    ) {
+      return;
+    }
     stopAllMicInput(true);
     setVoiceStatus('');
     setAttachNotice('');
     setPlusMenuOpen(false);
-    const cleaned = sanitizeSpokenTranscript(inputRef.current);
+    const liveValue = textareaRef.current?.value ?? inputRef.current;
+    const cleaned = sanitizeSpokenTranscript(liveValue);
     if (!cleaned && attachments.length === 0) {
       onInputChange('');
       return;
     }
+
+    // Synchronous duplicate-submission lock
+    sendLockRef.current = true;
+    if (sendLockTimerRef.current !== null) {
+      window.clearTimeout(sendLockTimerRef.current);
+    }
+    sendLockTimerRef.current = window.setTimeout(() => {
+      sendLockRef.current = false;
+    }, 350);
+
     setLaunchSeq((seq) => seq + 1);
     const isTouchOrCompact =
       isKeyboardOpen ||
@@ -1347,20 +1505,25 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
     if (isTouchOrCompact) {
       textareaRef.current?.blur();
     }
-    onSend();
+    onSend(cleaned || undefined);
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    // Respect IME composition (e.g. CJK / accented input) so Enter doesn't prematurely submit
+    if (e.nativeEvent.isComposing || e.keyCode === 229) {
+      return;
+    }
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
-      if (!isGenerating && canSend) {
+      if (!isGenerating && !isAutoFixingBeforeSend && !isPolishingPrompt && canSend) {
         handleCleanSend();
       }
     }
   };
 
-  const placeholderText =
-    outputType === 'video'
+  const placeholderText = isFrontPage
+    ? 'Ask anything...'
+    : outputType === 'video'
       ? 'Describe a video concept…'
       : outputType === 'image'
         ? imageStyle === 'diagram' || preferSvgDiagram
@@ -1370,7 +1533,17 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
           ? 'Ask the Debate council…'
           : mode === 'fast'
             ? 'Quick answer…'
-            : 'Ask Ultron anything…';
+            : 'Ask anything...';
+
+  const hasVoiceSupport =
+    typeof window !== 'undefined' &&
+    Boolean(
+      (window as unknown as { SpeechRecognition?: unknown; webkitSpeechRecognition?: unknown })
+        .SpeechRecognition ||
+        (window as unknown as { SpeechRecognition?: unknown; webkitSpeechRecognition?: unknown })
+          .webkitSpeechRecognition ||
+        navigator.mediaDevices?.getUserMedia,
+    );
 
   const modeTintColor =
     activeDockMode === 'image'
@@ -1480,11 +1653,13 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
         />
 
         <div
-          className="relative rounded-[24px] border transition-[border-color,box-shadow] duration-200 ultron-dock-glass"
+          className={`relative border transition-[border-color,box-shadow] duration-200 ultron-dock-glass ${
+            isFrontPage ? 'rounded-[28px]' : 'rounded-[24px]'
+          }`}
           style={{
             borderColor: isFocused ? dockBorderColor : 'var(--border-strong)',
             boxShadow: isFocused
-              ? `0 24px 56px -16px rgba(0, 0, 0, 0.48), 0 0 0 1px ${dockBorderColor}, inset 0 1px 0 rgba(255, 255, 255, 0.14)`
+              ? `0 22px 54px -18px var(--core-glow), 0 0 0 1.5px ${dockBorderColor}`
               : undefined,
           }}
         >
@@ -1516,101 +1691,229 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
             )}
           </div>
 
-          {/* TOP MODE RIBBON: 5-Mode Segmented Switcher + Active Role & Live Voice */}
-          <div
-            className="px-3 sm:px-4 py-2 border-b flex items-center justify-between gap-2"
-            style={{ borderColor: 'var(--border-subtle)' }}
-          >
+          {/* SINGLE MINIMALIST COMPOSER BAR: Mode Switcher + Functional Model Dropdown + Icon Tools */}
+          {!isFrontPage && (
             <div
-              role="tablist"
-              aria-label="Composer mode"
-              className="flex items-center gap-0.5 p-0.5 rounded-xl border overflow-x-auto no-scrollbar min-w-0"
-              style={{
-                backgroundColor: 'var(--bg-input)',
-                borderColor: 'var(--border-subtle)',
-              }}
+              className="px-3 sm:px-3.5 py-2 border-b flex items-center justify-between gap-2"
+              style={{ borderColor: 'var(--border-subtle)' }}
             >
-              {DOCK_MODES.map((opt) => {
-                const active = activeDockMode === opt.id;
-                return (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    role="tab"
-                    aria-selected={active}
-                    title={opt.tooltip}
-                    aria-label={opt.label}
-                    onClick={() => handleSelectDockMode(opt.id)}
-                    className={`relative min-h-[28px] ${
-                      active ? 'px-2.5 sm:px-3' : 'px-2 sm:px-2.5'
-                    } py-1 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer touch-manipulation transition-colors`}
-                    style={{
-                      color: active ? 'var(--text-primary)' : 'var(--text-muted)',
-                    }}
-                  >
-                    {active && (
-                      <motion.span
-                        layoutId="dock-mode-selector"
-                        transition={prefersReducedMotion ? { duration: 0.1 } : TAB_SPRING}
-                        className="absolute inset-0 rounded-lg border"
+              <LayoutGroup id="dock-mode-tabs" inherit={false}>
+                <div
+                  role="tablist"
+                  aria-label="Composer mode"
+                  className="flex items-center gap-0.5 p-0.5 rounded-xl overflow-x-auto no-scrollbar min-w-0"
+                  style={{
+                    backgroundColor: 'var(--bg-elevated)',
+                  }}
+                >
+                  {DOCK_MODES.map((opt) => {
+                    const active = activeDockMode === opt.id;
+                    return (
+                      <motion.button
+                        key={opt.id}
+                        type="button"
+                        role="tab"
+                        aria-selected={active}
+                        title={opt.tooltip}
+                        aria-label={opt.label}
+                        whileHover={prefersReducedMotion ? undefined : { y: -0.5 }}
+                        whileTap={prefersReducedMotion ? undefined : TACTILE_TAP}
+                        transition={TACTILE_TRANSITION}
+                        onClick={() => handleSelectDockMode(opt.id)}
+                        className={`relative min-h-[26px] ${
+                          active ? 'px-2.5' : 'px-2'
+                        } py-1 rounded-[9px] text-[11.5px] font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer touch-manipulation transition-colors`}
                         style={{
-                          backgroundColor: 'var(--bg-elevated)',
-                          borderColor:
-                            opt.id === 'normal' ? 'var(--accent-border)' : `${opt.tint}66`,
+                          color: active ? 'var(--text-primary)' : 'var(--text-muted)',
                         }}
+                      >
+                        {active && (
+                          <motion.span
+                            layoutId="dock-mode-selector"
+                            transition={prefersReducedMotion ? { duration: 0.1 } : TAB_SPRING}
+                            className="absolute inset-0 rounded-[9px] border shadow-xs"
+                            style={{
+                              backgroundColor: 'var(--bg-surface-solid)',
+                              borderColor:
+                                opt.id === 'normal' ? 'var(--border-subtle)' : `${opt.tint}55`,
+                            }}
+                          />
+                        )}
+                        <span className="relative z-10 inline-flex items-center gap-1.5">
+                          <span style={{ color: active ? opt.tint : undefined }}>{opt.icon}</span>
+                          <span className={active ? 'inline font-medium' : 'hidden md:inline'}>
+                            {opt.label}
+                          </span>
+                        </span>
+                      </motion.button>
+                    );
+                  })}
+                </div>
+              </LayoutGroup>
+
+              <div className="flex items-center gap-1 shrink-0">
+                {/* Functional Model Selection Dropdown */}
+                {outputType === 'chat' && onSelectModel && (
+                  <div ref={modelMenuRef} className="relative shrink-0">
+                    <motion.button
+                      type="button"
+                      onClick={() => setModelMenuOpen((prev) => !prev)}
+                      aria-haspopup="listbox"
+                      aria-expanded={modelMenuOpen}
+                      aria-label={`Select AI model. Current: ${activeStudioModel.label}`}
+                      title={`Model: ${activeStudioModel.label} — ${activeStudioModel.hint}`}
+                      whileHover={prefersReducedMotion ? undefined : { y: -0.5 }}
+                      whileTap={prefersReducedMotion ? undefined : TACTILE_TAP}
+                      transition={TACTILE_TRANSITION}
+                      className="h-7 px-2.5 rounded-lg inline-flex items-center gap-1.5 text-[11.5px] font-medium cursor-pointer touch-manipulation transition-colors hover:bg-black/[0.045]"
+                      style={{
+                        backgroundColor: modelMenuOpen ? 'var(--bg-elevated)' : 'transparent',
+                        color: 'var(--text-primary)',
+                      }}
+                    >
+                      <span
+                        aria-hidden="true"
+                        className="w-1.5 h-1.5 rounded-full shrink-0"
+                        style={{ backgroundColor: modeTintColor }}
                       />
-                    )}
-                    <span className="relative z-10 inline-flex items-center gap-1.5">
-                      <span style={{ color: active ? opt.tint : undefined }}>{opt.icon}</span>
-                      <span className={active ? 'inline font-medium' : 'hidden sm:inline'}>
-                        {opt.label}
+                      <span className="hidden sm:inline whitespace-nowrap">
+                        {activeStudioModel.label}
                       </span>
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
+                      <span className="sm:hidden whitespace-nowrap">
+                        {activeStudioModel.shortLabel}
+                      </span>
+                      <motion.span
+                        animate={{ rotate: modelMenuOpen ? 180 : 0 }}
+                        transition={prefersReducedMotion ? { duration: 0.08 } : { duration: 0.16 }}
+                        className="inline-flex opacity-55"
+                        aria-hidden="true"
+                      >
+                        <ChevronDown className="w-3 h-3" />
+                      </motion.span>
+                    </motion.button>
 
-            <div className="flex items-center gap-1.5 shrink-0">
-              <button
-                type="button"
-                onClick={() => onOpenDrawer('roles')}
-                title={`Active persona: ${activeRoleName} (click to configure roles & skills)`}
-                className="hidden md:inline-flex items-center gap-1.5 h-7.5 px-2.5 rounded-lg text-[11.5px] font-medium cursor-pointer transition-colors hover:bg-white/5"
-                style={{ color: 'var(--text-secondary)' }}
-              >
-                <SlidersHorizontal className="w-3 h-3 shrink-0" style={{ color: modeTintColor }} />
-                <span className="truncate max-w-[120px]">{activeRoleName}</span>
-                {enabledSkillsCount > 0 && (
-                  <span
-                    className="font-mono text-[10px] tabular-nums"
-                    style={{ color: modeTintColor }}
-                  >
-                    +{enabledSkillsCount}
-                  </span>
+                    <AnimatePresence>
+                      {modelMenuOpen && (
+                        <motion.div
+                          role="listbox"
+                          aria-label="Choose AI model"
+                          variants={POPOVER_VARIANTS}
+                          initial="hidden"
+                          animate="visible"
+                          exit="exit"
+                          className="absolute right-0 bottom-full mb-2 w-64 rounded-2xl border p-1.5 z-50 ultron-dock-glass"
+                          style={{
+                            borderColor: 'var(--border-strong)',
+                            willChange: 'transform, opacity',
+                          }}
+                        >
+                          <div className="px-2.5 pt-1 pb-1.5 flex items-center justify-between">
+                            <span
+                              className="text-[11px] font-medium"
+                              style={{ color: 'var(--text-muted)' }}
+                            >
+                              Model engine
+                            </span>
+                            <span
+                              className="text-[10.5px] font-mono tabular-nums"
+                              style={{ color: 'var(--text-muted)' }}
+                            >
+                              {STUDIO_MODEL_PILLS.length} tiers
+                            </span>
+                          </div>
+                          <div className="space-y-0.5">
+                            {STUDIO_MODEL_PILLS.map((pill) => {
+                              const isSelected = selectedModelId === pill.id;
+                              return (
+                                <button
+                                  key={pill.id}
+                                  type="button"
+                                  role="option"
+                                  aria-selected={isSelected}
+                                  onClick={() => {
+                                    onSelectModel(pill.id);
+                                    setModelMenuOpen(false);
+                                  }}
+                                  className="w-full flex items-center justify-between gap-2.5 px-2.5 py-2 rounded-xl text-left transition-colors cursor-pointer hover:bg-black/[0.045]"
+                                  style={{
+                                    backgroundColor: isSelected
+                                      ? 'var(--accent-soft)'
+                                      : 'transparent',
+                                  }}
+                                >
+                                  <div className="min-w-0">
+                                    <div
+                                      className="text-xs font-medium truncate"
+                                      style={{ color: 'var(--text-primary)' }}
+                                    >
+                                      {pill.label}
+                                    </div>
+                                    <div
+                                      className="text-[11px] truncate"
+                                      style={{ color: 'var(--text-muted)' }}
+                                    >
+                                      {pill.hint}
+                                    </div>
+                                  </div>
+                                  {isSelected && (
+                                    <Check
+                                      className="w-3.5 h-3.5 shrink-0"
+                                      style={{ color: modeTintColor }}
+                                      aria-hidden="true"
+                                    />
+                                  )}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </motion.div>
+                      )}
+                    </AnimatePresence>
+                  </div>
                 )}
-              </button>
 
-              <button
-                type="button"
-                onClick={() => {
-                  stopAllMicInput(true);
-                  setVoiceStatus('');
-                  onOpenLiveVoiceOrb();
-                }}
-                title="Launch full-screen Live Voice Orb"
-                aria-label="Launch Live Voice Mode"
-                className="inline-flex items-center gap-1.5 h-7.5 px-2.5 rounded-lg border text-[11.5px] font-medium cursor-pointer transition-colors hover:border-[var(--accent-border)]"
-                style={{
-                  borderColor: 'var(--border-subtle)',
-                  color: 'var(--text-secondary)',
-                }}
-              >
-                <AudioWaveform className="w-3.5 h-3.5 shrink-0" style={{ color: modeTintColor }} />
-                <span className="hidden sm:inline">Live Voice</span>
-              </button>
+                <motion.button
+                  type="button"
+                  whileHover={prefersReducedMotion ? undefined : { y: -0.5 }}
+                  whileTap={prefersReducedMotion ? undefined : TACTILE_TAP}
+                  transition={TACTILE_TRANSITION}
+                  onClick={() => onOpenDrawer('roles')}
+                  title={`Persona: ${activeRoleName}${enabledSkillsCount > 0 ? ` (+${enabledSkillsCount} skills)` : ''} · Configure roles & tools`}
+                  aria-label={`Configure persona: ${activeRoleName}`}
+                  className="hidden sm:inline-flex items-center justify-center gap-1 h-7 px-2 rounded-lg text-[11px] font-medium cursor-pointer transition-colors hover:bg-black/[0.045]"
+                  style={{ color: 'var(--text-secondary)' }}
+                >
+                  <SlidersHorizontal className="w-3.5 h-3.5 shrink-0" style={{ color: modeTintColor }} />
+                  {enabledSkillsCount > 0 && (
+                    <span
+                      className="font-mono text-[10px] tabular-nums"
+                      style={{ color: modeTintColor }}
+                    >
+                      {enabledSkillsCount}
+                    </span>
+                  )}
+                </motion.button>
+
+                <motion.button
+                  type="button"
+                  whileHover={prefersReducedMotion ? undefined : { y: -0.5 }}
+                  whileTap={prefersReducedMotion ? undefined : TACTILE_TAP}
+                  transition={TACTILE_TRANSITION}
+                  onClick={() => {
+                    stopAllMicInput(true);
+                    setVoiceStatus('');
+                    onOpenLiveVoiceOrb();
+                  }}
+                  title="Live Voice Mode"
+                  aria-label="Launch Live Voice Mode"
+                  className="inline-flex items-center justify-center w-7 h-7 rounded-lg cursor-pointer transition-colors hover:bg-black/[0.045]"
+                  style={{ color: modeTintColor }}
+                >
+                  <AudioWaveform className="w-3.5 h-3.5 shrink-0" />
+                </motion.button>
+              </div>
             </div>
-          </div>
+          )}
 
           {/* Strong Debate Prompt Emphasizer Clarifying Chips */}
           <AnimatePresence initial={false}>
@@ -1725,22 +2028,20 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
                   transition={{ duration: 0.16, ease: EASE_OUT_EXPO }}
                   className="px-4 sm:px-5 pt-3 flex flex-wrap gap-1.5"
                 >
-                  <AnimatePresence mode="popLayout" initial={false}>
+                  <AnimatePresence initial={false}>
                     {attachments.map((att, idx) => (
                       <motion.span
                         key={att.id}
-                        layout={!prefersReducedMotion}
-                        initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.88, y: 6 }}
+                        initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.9, y: 5 }}
                         animate={{ opacity: 1, scale: 1, y: 0 }}
-                        exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.84, y: -4 }}
+                        exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.86, y: -4 }}
                         transition={
                           prefersReducedMotion
                             ? { duration: 0.1 }
                             : {
-                                type: 'spring',
-                                stiffness: 420,
-                                damping: 28,
-                                delay: Math.min(idx * 0.03, 0.12),
+                                duration: 0.18,
+                                ease: EASE_OUT_EXPO,
+                                delay: Math.min(idx * 0.025, 0.1),
                               }
                         }
                         className="inline-flex items-center gap-1.5 pl-2 pr-1.5 py-1 rounded-xl border text-xs ultron-glass"
@@ -1799,7 +2100,10 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
             </AnimatePresence>
 
             {/* Auto-Expanding Fluid Textarea Bay */}
-            <div className="relative px-4 sm:px-5 pt-3.5 sm:pt-4 pb-1.5">
+            <div
+              className="relative px-4 sm:px-5 pt-3.5 sm:pt-4 pb-1.5 cursor-text"
+              onClick={() => textareaRef.current?.focus()}
+            >
               {/* Crisp Zero-Blur Polish Highlight Flash */}
               {polishPulseSeq > 0 && !prefersReducedMotion && (
                 <motion.div
@@ -1844,6 +2148,7 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
                   ref={textareaRef}
                   rows={1}
                   value={input}
+                  enterKeyHint="send"
                   onFocus={() => {
                     setIsFocused(true);
                     if (!prefersReducedMotion) {
@@ -1886,7 +2191,9 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
                     aria-haspopup="menu"
                     aria-label="Attachments and workspace tools"
                     title="Attach files, images, camera, Google Drive, or workspace options"
-                    className="relative h-9 px-2.5 sm:px-3 rounded-xl border inline-flex items-center gap-1.5 text-xs font-medium transition-colors hover:bg-white/10 cursor-pointer touch-manipulation"
+                    className={`relative h-9 ${
+                      isFrontPage ? 'w-9 rounded-full justify-center' : 'px-2.5 sm:px-3 rounded-xl'
+                    } border inline-flex items-center gap-1.5 text-xs font-medium transition-colors hover:bg-black/[0.045] dark:hover:bg-white/10 cursor-pointer touch-manipulation`}
                     style={{
                       backgroundColor: plusMenuOpen ? 'var(--accent-soft)' : 'var(--bg-input)',
                       borderColor: plusMenuOpen ? 'var(--accent-border)' : 'var(--border-subtle)',
@@ -1900,7 +2207,7 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
                     >
                       <Plus className="w-4 h-4" style={{ color: modeTintColor }} />
                     </motion.span>
-                    <span className="hidden sm:inline">Attach</span>
+                    {!isFrontPage && <span className="hidden sm:inline">Attach</span>}
                     {attachments.length > 0 && (
                       <span
                         className="font-mono text-[10px] px-1 rounded-md"
@@ -2192,7 +2499,7 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
                 </div>
 
                 {/* Explicit Web Search Preference Toggle (Auto / On / Off) */}
-                {onChangeWebSearchMode && outputType === 'chat' && (
+                {!isFrontPage && onChangeWebSearchMode && outputType === 'chat' && (
                   <motion.button
                     type="button"
                     data-testid="web-search-toggle"
@@ -2234,7 +2541,7 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
                 )}
 
                 {/* Adaptive Task Planning Toggle on Desktop */}
-                {onToggleTaskPlanning && outputType === 'chat' && mode === 'normal' && (
+                {!isFrontPage && onToggleTaskPlanning && outputType === 'chat' && mode === 'normal' && (
                   <motion.button
                     type="button"
                     data-testid="task-planning-toggle"
@@ -2264,7 +2571,7 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
                 )}
 
                 {/* Quick Tone Preset Pill on Desktop */}
-                {onChangePreferredTone && (
+                {!isFrontPage && onChangePreferredTone && (
                   <motion.button
                     type="button"
                     whileHover={prefersReducedMotion ? undefined : TACTILE_HOVER}
@@ -2283,6 +2590,7 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
                     <span>{activeTonePreset.shortLabel}</span>
                   </motion.button>
                 )}
+
               </div>
 
               {/* Right Cluster: Contextual Polish, Auto-Voice Toggle, Dictation Mic, Sculptural Launch Send */}
@@ -2427,43 +2735,49 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
                   )}
                 </AnimatePresence>
 
-                {/* Compact Icon-Only Auto-Voice Toggle */}
-                <motion.button
-                  type="button"
-                  onClick={cycleAutoVoice}
-                  whileHover={prefersReducedMotion ? undefined : TACTILE_HOVER}
-                  whileTap={prefersReducedMotion ? undefined : TACTILE_TAP}
-                  transition={TACTILE_TRANSITION}
-                  title={`Conversational Voice Output: ${autoVoiceLabel[autoVoiceMode]} (click to cycle)`}
-                  aria-label={`Conversational Voice Output: ${autoVoiceLabel[autoVoiceMode]}`}
-                  className="hidden sm:inline-flex relative w-9 h-9 rounded-full border items-center justify-center transition-colors hover:bg-white/10 shrink-0 cursor-pointer touch-manipulation"
-                  style={{
-                    backgroundColor: autoVoiceMode !== 'off' ? 'var(--accent-soft)' : 'transparent',
-                    borderColor: autoVoiceMode !== 'off' ? 'var(--accent-border)' : 'var(--border-subtle)',
-                    color: autoVoiceMode !== 'off' ? modeTintColor : 'var(--text-muted)',
-                  }}
-                >
-                  {autoVoiceMode === 'off' ? (
-                    <VolumeX className="w-4 h-4 shrink-0" />
-                  ) : (
-                    <Volume2 className="w-4 h-4 shrink-0" />
-                  )}
-                </motion.button>
+                {/* Compact Icon-Only Auto-Voice Toggle (workspace only) */}
+                {!isFrontPage && (
+                  <motion.button
+                    type="button"
+                    onClick={cycleAutoVoice}
+                    whileHover={prefersReducedMotion ? undefined : TACTILE_HOVER}
+                    whileTap={prefersReducedMotion ? undefined : TACTILE_TAP}
+                    transition={TACTILE_TRANSITION}
+                    title={`Conversational Voice Output: ${autoVoiceLabel[autoVoiceMode]} (click to cycle)`}
+                    aria-label={`Conversational Voice Output: ${autoVoiceLabel[autoVoiceMode]}`}
+                    className="hidden sm:inline-flex relative w-9 h-9 rounded-full border items-center justify-center transition-colors hover:bg-black/[0.045] dark:hover:bg-white/10 shrink-0 cursor-pointer touch-manipulation"
+                    style={{
+                      backgroundColor: autoVoiceMode !== 'off' ? 'var(--accent-soft)' : 'transparent',
+                      borderColor: autoVoiceMode !== 'off' ? 'var(--accent-border)' : 'var(--border-subtle)',
+                      color: autoVoiceMode !== 'off' ? modeTintColor : 'var(--text-muted)',
+                    }}
+                  >
+                    {autoVoiceMode === 'off' ? (
+                      <VolumeX className="w-4 h-4 shrink-0" />
+                    ) : (
+                      <Volume2 className="w-4 h-4 shrink-0" />
+                    )}
+                  </motion.button>
+                )}
 
-                <AnimatedMicButton
-                  isMicActive={isMicActive}
-                  isRecordingBackup={isRecordingBackup}
-                  isListening={isListening}
-                  isStartingMic={isStartingMic}
-                  isTranscribingBackup={isTranscribingBackup}
-                  accentColor={modeTintColor}
-                  prefersReducedMotion={prefersReducedMotion}
-                  onClick={handleMicClick}
-                />
+                {hasVoiceSupport && (
+                  <AnimatedMicButton
+                    isMicActive={isMicActive}
+                    isRecordingBackup={isRecordingBackup}
+                    isListening={isListening}
+                    isStartingMic={isStartingMic}
+                    isTranscribingBackup={isTranscribingBackup}
+                    accentColor={modeTintColor}
+                    prefersReducedMotion={prefersReducedMotion}
+                    onClick={handleMicClick}
+                  />
+                )}
 
                 <LaunchSendButton
-                  isGenerating={isGenerating}
+                  isGenerating={isGenerating && !isAutoFixingBeforeSend}
+                  isSubmitting={Boolean(isAutoFixingBeforeSend)}
                   canSend={canSend && !isPolishingPrompt && !isAutoFixingBeforeSend}
+                  energyLevel={Math.min(1, input.trim().length / 48)}
                   isPaidMediaPaused={isPaidMediaPaused}
                   accentColor={modeTintColor}
                   accentGlow={sendButtonGlow}

@@ -18,6 +18,7 @@ import {
   Image as ImageIcon,
   Layers,
   Loader2,
+  Minimize2,
   Pause,
   Pencil,
   Play,
@@ -30,7 +31,15 @@ import {
   Wand2,
   X,
 } from 'lucide-react';
-import { AnimatePresence, LayoutGroup, motion, MotionConfig, useReducedMotion } from 'motion/react';
+import {
+  AnimatePresence,
+  motion,
+  MotionConfig,
+  useMotionValue,
+  useReducedMotion,
+  useSpring,
+  useTransform,
+} from 'motion/react';
 import { clearGoogleDriveAccessToken } from './lib/firebase';
 import {
   buildAuthApiHeaders,
@@ -106,8 +115,6 @@ import {
   IMAGE_STYLE_PRESETS,
   ImageAspectRatio,
   ImageStylePreset,
-  MEDIA_IMAGE_PRESETS,
-  MEDIA_VIDEO_PRESETS,
   MediaType,
   OutputType,
   PublicShareSnapshot,
@@ -116,12 +123,9 @@ import {
   RoleItem,
   ShareExpiryOption,
   SkillItem,
-  STARTER_CARDS,
   stripMemoryPin,
   StudyPackData,
   TaskPlanUI,
-  ThemeId,
-  THEMES,
   ThinkingStep,
   ThreadLabelId,
   UserSettings,
@@ -148,10 +152,10 @@ import {
 } from './lib/debateSse';
 import { serializeAttachmentsForChatRequest } from './lib/attachments';
 import { Sidebar } from './components/Sidebar';
-import { CommandDock } from './components/CommandDock';
+import { CommandDock, STUDIO_MODEL_PILLS, StudioModelId } from './components/CommandDock';
 import { TaskExecutionPanel } from './components/TaskExecutionPanel';
 import { Drawers } from './components/Drawers';
-import { UltronEmblem } from './components/UltronEmblem';
+import { UltronLogo } from './components/UltronLogo';
 import { ActiveTurnIndicator, ThinkingBar } from './components/ThinkingBar';
 import { MarkdownRenderer } from './components/MarkdownRenderer';
 import { MediaViewer } from './components/MediaViewer';
@@ -166,21 +170,39 @@ import { ActiveTextSelection, SelectionToolbar } from './components/SelectionToo
 import { ShareGuardModal } from './components/ShareGuardModal';
 import { FloatingNavbar } from './components/FloatingNavbar';
 import {
-  FrontQuickActionPayload,
-  InteractiveFrontPage,
-  ThemeOriginPoint,
-  VisualFrontMode,
-} from './components/InteractiveFrontPage';
+  RightContextPanel,
+  type WorkspaceFileDef,
+  type WorkspaceFolderDef,
+} from './components/RightContextPanel';
+import { StudioEmptyStage } from './components/StudioEmptyStage';
+import {
+  AppearanceMode,
+  appearanceToFirestoreTheme,
+  applyAppearanceToDocument,
+  getAccentHexForAppearance,
+  hasStoredAppearancePreference,
+  persistAppearancePreference,
+  resolveInitialAppearance,
+} from './lib/theme';
 import {
   EASE_OUT_EXPO,
   EASE_PANEL,
   EASE_SPRING_BADGE,
   MESSAGE_GLIDE_TRANSITION,
+  SPATIAL_CAMERA_SPRING,
   TACTILE_TAP,
   TACTILE_TRANSITION,
 } from './lib/motionPresets';
 import { getPrefersReducedMotion, StreamRevealBuffer } from './lib/streamPacer';
 import { needsComparisonTable } from './lib/responseActions';
+
+// Module-scoped motion configs & ranges (prevents Motion/React 19 useSpring update-depth loops)
+const STAGE_POINTER_SPRING = { stiffness: 160, damping: 24, mass: 0.7 };
+const STAGE_AURA_SPRING = { stiffness: 180, damping: 26 };
+const STAGE_PARALLAX_SPRING = { stiffness: 120, damping: 22 };
+const STAGE_NORM_RANGE: [number, number] = [-1, 1];
+const STAGE_PARALLAX_X_OUT: [number, number] = [-5, 5];
+const STAGE_PARALLAX_Y_OUT: [number, number] = [-4, 4];
 
 interface StreamingAssistantState {
   id: string;
@@ -295,8 +317,10 @@ export default function App() {
     handleSignOut: signOutSession,
   } = useAuthSession();
 
-  // Layout, Drawers & Modals (sidebar starts collapsed on first open so 85%+ of viewport breathes)
+  // Layout, Drawers & Modals (Starts clean on minimal homepage; auto-reveals on desktop in active chats)
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(false);
+  const userToggledSidebarRef = useRef<boolean>(false);
+  const userToggledRightPanelRef = useRef<boolean>(false);
   const [openDrawer, setOpenDrawer] = useState<DrawerType>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab>('themes');
@@ -430,9 +454,9 @@ export default function App() {
   const settingsSaveTimerRef = useRef<number | null>(null);
   const settingsRef = useRef(settings);
   const isEvolvingMemoryRef = useRef(false);
-  const prevThemeRef = useRef<ThemeId>(settings.theme);
+  const [appearance, setAppearance] = useState<AppearanceMode>(() => resolveInitialAppearance());
+  const prevAppearanceRef = useRef<AppearanceMode>(appearance);
   const themeCrossfadeTimerRef = useRef<number | null>(null);
-  const themeOriginRef = useRef<ThemeOriginPoint | null>(null);
   const recentlyCompletedTimerRef = useRef<number | null>(null);
   const [debateEmphasizeChips, setDebateEmphasizeChips] = useState<
     Array<{ label: string; focus: string }>
@@ -459,11 +483,7 @@ export default function App() {
   const [themeCrossfade, setThemeCrossfade] = useState<{
     key: number;
     fromBg: string;
-    fromGlow: string;
     toGlow: string;
-    originX: number;
-    originY: number;
-    rippleSize: number;
   } | null>(null);
   const [autoFixOnSend, setAutoFixOnSend] = useState<boolean>(() => {
     try {
@@ -472,7 +492,7 @@ export default function App() {
       return false;
     }
   });
-  const [mentorCardsEnabled, setMentorCardsEnabled] = useState<boolean>(() => {
+  const [mentorCardsEnabled] = useState<boolean>(() => {
     try {
       const saved = window.localStorage.getItem('ultron_ai_mentor_cards_v1');
       return saved === null ? true : saved === 'true';
@@ -489,6 +509,181 @@ export default function App() {
   const [autoFixedMetaByMsgId, setAutoFixedMetaByMsgId] = useState<
     Record<string, { original: string; polished: string; undone?: boolean }>
   >({});
+
+  // Three-Pane Studio Context Panel, Model Tier Selector & Spatial Camera Zoom/Settle State
+  const [rightPanelOpen, setRightPanelOpen] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 1024 : false,
+  );
+  const rightPanelOpenRef = useRef<boolean>(rightPanelOpen);
+  rightPanelOpenRef.current = rightPanelOpen;
+
+  const [selectedModelId, setSelectedModelId] = useState<StudioModelId>('gemini-4-neon');
+  const [spatialCamera, setSpatialCamera] = useState<{
+    focused: boolean;
+    scale: number;
+    x: number;
+    y: number;
+  }>({ focused: false, scale: 1, x: 0, y: 0 });
+  const spatialIntroZoomTimerRef = useRef<number | null>(null);
+  const spatialSettleTimerRef = useRef<number | null>(null);
+  const prevSpatialThreadRef = useRef<string | null>(null);
+
+  // Zero-rerender Magnetic Pointer Aura & Architectural Grid Micro-Parallax
+  const stageRef = useRef<HTMLElement | null>(null);
+  const stagePointerX = useMotionValue(-600);
+  const stagePointerY = useMotionValue(-600);
+  const stageNormX = useMotionValue(0);
+  const stageNormY = useMotionValue(0);
+  const stageAuraVisible = useMotionValue(0);
+
+  const smoothStageX = useSpring(stagePointerX, STAGE_POINTER_SPRING);
+  const smoothStageY = useSpring(stagePointerY, STAGE_POINTER_SPRING);
+  const smoothStageAuraOpacity = useSpring(stageAuraVisible, STAGE_AURA_SPRING);
+  const stageAuraLeft = useTransform(smoothStageX, (v) => v - 260);
+  const stageAuraTop = useTransform(smoothStageY, (v) => v - 260);
+  const smoothStageNormX = useSpring(stageNormX, STAGE_PARALLAX_SPRING);
+  const smoothStageNormY = useSpring(stageNormY, STAGE_PARALLAX_SPRING);
+  const stageParallaxX = useTransform(smoothStageNormX, STAGE_NORM_RANGE, STAGE_PARALLAX_X_OUT);
+  const stageParallaxY = useTransform(smoothStageNormY, STAGE_NORM_RANGE, STAGE_PARALLAX_Y_OUT);
+
+  const handleStagePointerMove = useCallback(
+    (e: React.PointerEvent<HTMLElement>) => {
+      if (prefersReducedMotionRef.current || e.pointerType === 'touch') return;
+      const rect = stageRef.current?.getBoundingClientRect();
+      if (!rect || rect.width === 0 || rect.height === 0) return;
+      const rx = e.clientX - rect.left;
+      const ry = e.clientY - rect.top;
+      stagePointerX.set(rx);
+      stagePointerY.set(ry);
+      stageNormX.set((rx / rect.width) * 2 - 1);
+      stageNormY.set((ry / rect.height) * 2 - 1);
+      stageAuraVisible.set(1);
+    },
+    [stageAuraVisible, stageNormX, stageNormY, stagePointerX, stagePointerY],
+  );
+
+  const handleStagePointerLeave = useCallback(() => {
+    stageAuraVisible.set(0);
+    stageNormX.set(0);
+    stageNormY.set(0);
+  }, [stageAuraVisible, stageNormX, stageNormY]);
+
+  const clearSpatialTimers = useCallback(() => {
+    if (spatialIntroZoomTimerRef.current) {
+      window.clearTimeout(spatialIntroZoomTimerRef.current);
+      spatialIntroZoomTimerRef.current = null;
+    }
+    if (spatialSettleTimerRef.current) {
+      window.clearTimeout(spatialSettleTimerRef.current);
+      spatialSettleTimerRef.current = null;
+    }
+  }, []);
+
+  const triggerSpatialPullBackSettle = useCallback(
+    (initialScale = 1.032, initialX = 0, initialY = -8, holdMs = 340) => {
+      if (prefersReducedMotionRef.current) return;
+      clearSpatialTimers();
+      setSpatialCamera({ focused: false, scale: initialScale, x: initialX, y: initialY });
+      spatialSettleTimerRef.current = window.setTimeout(() => {
+        setSpatialCamera({ focused: false, scale: 1, x: 0, y: 0 });
+        spatialSettleTimerRef.current = null;
+      }, holdMs);
+    },
+    [clearSpatialTimers],
+  );
+
+  const handleToggleSpatialFocus = useCallback(() => {
+    clearSpatialTimers();
+    setSpatialCamera((prev) =>
+      prev.focused
+        ? { focused: false, scale: 1, x: 0, y: 0 }
+        : {
+            focused: true,
+            scale: prefersReducedMotionRef.current ? 1 : 1.135,
+            x: prefersReducedMotionRef.current ? 0 : -8,
+            y: prefersReducedMotionRef.current ? 0 : -32,
+          },
+    );
+  }, [clearSpatialTimers]);
+
+  const handleCodeFocusZoom = useCallback(() => {
+    triggerSpatialPullBackSettle(1.06, -4, -14, 340);
+  }, [triggerSpatialPullBackSettle]);
+
+  const handleStageDoubleClick = useCallback(
+    (e: React.MouseEvent<HTMLDivElement>) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target?.closest(
+          'button, a, input, textarea, select, pre, code, [role="button"], [role="radio"]',
+        )
+      ) {
+        return;
+      }
+      handleToggleSpatialFocus();
+    },
+    [handleToggleSpatialFocus],
+  );
+
+  const handleSelectStudioModel = useCallback(
+    (modelId: StudioModelId) => {
+      setSelectedModelId(modelId);
+      setOutputType('chat');
+      if (modelId === 'gemini-3.8-flash' || modelId === 'gemini-3.5-flash-lite') {
+        setMode('fast');
+      } else if (mode === 'fast') {
+        setMode('normal');
+      }
+    },
+    [mode],
+  );
+
+  const handleAttachFolderContext = useCallback(
+    (folder: WorkspaceFolderDef) => {
+      const id = `folder-ctx-${folder.id}`;
+      setAttachments((prev) => {
+        if (prev.some((a) => a.id === id)) return prev;
+        const item: AttachmentItem = {
+          id,
+          name: `${folder.name}/`,
+          type: 'file',
+          mimeType: 'text/plain',
+          content: folder.contextSnippet,
+          meta: `${folder.fileCount} files · ${folder.summary}`,
+          byteSize: folder.contextSnippet.length,
+        };
+        return [...prev.slice(-7), item];
+      });
+      triggerSpatialPullBackSettle(1.016, -8, -2, 260);
+    },
+    [triggerSpatialPullBackSettle],
+  );
+
+  const handleInspectFolderFocus = useCallback(
+    (_folder: WorkspaceFolderDef) => {
+      triggerSpatialPullBackSettle(1.012, -5, 0, 220);
+    },
+    [triggerSpatialPullBackSettle],
+  );
+
+  const handleAskAboutWorkspaceFile = useCallback(
+    (folder: WorkspaceFolderDef, file: WorkspaceFileDef) => {
+      handleAttachFolderContext(folder);
+      setInput(`Inspect \`${folder.name}/${file.name}\` and suggest architectural or performance improvements.`);
+      setFocusComposerSeq((seq) => seq + 1);
+      if (window.innerWidth < 1024) {
+        setRightPanelOpen(false);
+      }
+    },
+    [handleAttachFolderContext],
+  );
+
+  const handleToggleRightPanel = useCallback(() => {
+    userToggledRightPanelRef.current = true;
+    const next = !rightPanelOpenRef.current;
+    setRightPanelOpen(next);
+    triggerSpatialPullBackSettle(1.014, next ? -6 : 6, 0, 240);
+  }, [triggerSpatialPullBackSettle]);
 
   const isKeyboardOpen =
     viewportMetrics.keyboardOpen || (composerFocused && viewportMetrics.compactViewport);
@@ -518,6 +713,67 @@ export default function App() {
     [threads, activeThreadId],
   );
 
+  const activeModelLabel = useMemo(
+    () => STUDIO_MODEL_PILLS.find((p) => p.id === selectedModelId)?.label ?? 'Gemini 4 Neon',
+    [selectedModelId],
+  );
+
+  const attachedFolderCount = useMemo(
+    () => attachments.filter((a) => a.id.startsWith('folder-ctx-')).length,
+    [attachments],
+  );
+
+  const estimatedContextTokens = useMemo(() => {
+    const msgChars = activeMessages.reduce((acc, m) => acc + (m.content?.length || 0), 0);
+    const attChars = attachments.reduce(
+      (acc, a) => acc + (a.content?.length || a.name.length || 0),
+      0,
+    );
+    return Math.max(420, Math.round((msgChars + attChars + input.length) / 4));
+  }, [activeMessages, attachments, input]);
+
+  // Smooth spatial pull-back settle choreography when switching between active threads
+  useEffect(() => {
+    if (activeThreadId && activeThreadId !== prevSpatialThreadRef.current && activeMessages.length > 0) {
+      triggerSpatialPullBackSettle(1.045, -4, -10, 360);
+    }
+    prevSpatialThreadRef.current = activeThreadId;
+  }, [activeThreadId, activeMessages.length, triggerSpatialPullBackSettle]);
+
+  // Smoothly reveal desktop three-pane sidebars when transitioning from minimal homepage into an active chat
+  const hasActiveConversation = Boolean(activeThreadId || activeMessages.length > 0 || streamingMsg || retryCard);
+  useEffect(() => {
+    if (!hasActiveConversation) return;
+    if (typeof window !== 'undefined' && window.innerWidth >= 1024) {
+      if (!userToggledSidebarRef.current) {
+        setSidebarOpen(true);
+      }
+      if (!userToggledRightPanelRef.current) {
+        setRightPanelOpen(true);
+      }
+    }
+  }, [hasActiveConversation]);
+
+  // Press Escape to gracefully pull back out of Spatial Focus mode
+  useEffect(() => {
+    if (!spatialCamera.focused) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        clearSpatialTimers();
+        setSpatialCamera({ focused: false, scale: 1, x: 0, y: 0 });
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [spatialCamera.focused, clearSpatialTimers]);
+
+  // Cleanup spatial timers on unmount
+  useEffect(() => {
+    return () => {
+      clearSpatialTimers();
+    };
+  }, [clearSpatialTimers]);
+
   // Keep latest settings accessible to silent background memory reflection callbacks
   useEffect(() => {
     settingsRef.current = settings;
@@ -526,63 +782,50 @@ export default function App() {
   // Clear Debate focus chips if switching out of Debate chat mode
   useEffect(() => {
     if (mode !== 'debate' || outputType !== 'chat') {
-      setDebateEmphasizeChips([]);
+      setDebateEmphasizeChips((prev) => (prev.length === 0 ? prev : []));
     }
   }, [mode, outputType]);
 
-  // Apply live CSS-variable theme & core glow to document root with subtle cross-fade on switch
+  // Listen for OS prefers-color-scheme changes only when user hasn't set an explicit Light/Dark preference
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.matchMedia) return;
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    const onChange = (e: MediaQueryListEvent) => {
+      if (!hasStoredAppearancePreference()) {
+        setAppearance(e.matches ? 'dark' : 'light');
+      }
+    };
+    mq.addEventListener?.('change', onChange);
+    return () => mq.removeEventListener?.('change', onChange);
+  }, []);
+
+  // Apply two-mode Light / Dark appearance cleanly to document root with soft cross-fade
   useEffect(() => {
     const root = document.documentElement;
-    const prevTheme = prevThemeRef.current;
+    const prevMode = prevAppearanceRef.current;
 
-    if (prevTheme !== settings.theme) {
-      const reducedMotion =
-        typeof window !== 'undefined' &&
-        window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-
-      if (!reducedMotion) {
-        const outgoingMeta = THEMES.find((t) => t.id === prevTheme);
-        const incomingMeta = THEMES.find((t) => t.id === settings.theme);
-        const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
-        const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
-        const originX = themeOriginRef.current?.x ?? vw / 2;
-        const originY = themeOriginRef.current?.y ?? vh / 2;
-        themeOriginRef.current = null;
-        const maxDist = Math.hypot(
-          Math.max(originX, vw - originX),
-          Math.max(originY, vh - originY),
-        );
-        const rippleSize = Math.max(320, Math.ceil(maxDist * 2.15));
-
+    if (prevMode !== appearance) {
+      if (!prefersReducedMotionRef.current) {
         if (themeCrossfadeTimerRef.current) {
           window.clearTimeout(themeCrossfadeTimerRef.current);
         }
         root.classList.add('theme-crossfading');
         setThemeCrossfade({
           key: Date.now(),
-          fromBg: outgoingMeta?.swatches[0] || '#090A0F',
-          fromGlow: outgoingMeta?.defaultGlow || '#F43F5E',
-          toGlow: incomingMeta?.defaultGlow || settings.coreGlowColor || '#F43F5E',
-          originX,
-          originY,
-          rippleSize,
+          fromBg: prevMode === 'dark' ? '#111010' : '#F6F2EA',
+          toGlow: getAccentHexForAppearance(appearance),
         });
-
         themeCrossfadeTimerRef.current = window.setTimeout(() => {
           root.classList.remove('theme-crossfading');
           setThemeCrossfade(null);
           themeCrossfadeTimerRef.current = null;
-        }, 560);
-      } else {
-        themeOriginRef.current = null;
+        }, 380);
       }
-
-      prevThemeRef.current = settings.theme;
+      prevAppearanceRef.current = appearance;
     }
 
-    root.setAttribute('data-theme', settings.theme);
-    root.style.setProperty('--core-glow', settings.coreGlowColor);
-  }, [settings.theme, settings.coreGlowColor]);
+    applyAppearanceToDocument(appearance);
+  }, [appearance]);
 
   useEffect(() => {
     return () => {
@@ -867,11 +1110,8 @@ export default function App() {
     const unsub = subscribeThreadMessages(user.uid, subscribedThreadId, (msgs) => {
       indexedSearchThreadsRef.current.add(subscribedThreadId);
       setMessagesByThread((prev) => {
-        if (
-          msgs.length === 0 &&
-          isGeneratingRef.current &&
-          (prev[subscribedThreadId]?.length ?? 0) > 0
-        ) {
+        const prevCount = prev[subscribedThreadId]?.length ?? 0;
+        if (isGeneratingRef.current && msgs.length < prevCount) {
           return prev;
         }
         return {
@@ -1146,7 +1386,7 @@ export default function App() {
     const isNewMessage = activeMessages.length > prevMessageCountRef.current;
     prevMessageCountRef.current = activeMessages.length;
 
-    if (pendingJumpMessageIdRef.current) {
+    if ((activeMessages.length === 0 && !streamingMsg) || pendingJumpMessageIdRef.current) {
       return;
     }
 
@@ -1223,6 +1463,26 @@ export default function App() {
     },
     [user],
   );
+
+  const handleChangeAppearance = useCallback(
+    (nextMode: AppearanceMode) => {
+      setAppearance(nextMode);
+      persistAppearancePreference(nextMode);
+      applyAppearanceToDocument(nextMode);
+      const mappedTheme = appearanceToFirestoreTheme(nextMode);
+      const accentHex = getAccentHexForAppearance(nextMode);
+      handleUpdateSettings({
+        ...settingsRef.current,
+        theme: mappedTheme,
+        coreGlowColor: accentHex,
+      });
+    },
+    [handleUpdateSettings],
+  );
+
+  const handleToggleAppearance = useCallback(() => {
+    handleChangeAppearance(appearance === 'dark' ? 'light' : 'dark');
+  }, [appearance, handleChangeAppearance]);
 
   // Global keyboard shortcuts: Cmd/Ctrl+K (Thread Search), Cmd/Ctrl+Shift+N (New Chat), Cmd/Ctrl+, (Settings), Escape (Close/Stop)
   useEffect(() => {
@@ -1873,35 +2133,12 @@ export default function App() {
       const ownerId = user ? user.uid : 'guest';
       const now = Date.now();
       const autoTitle = trimmed.replace(/\s+/g, ' ').slice(0, 62);
-      let targetThreadId = activeThreadId;
+      const isNewThread = !activeThreadId;
+      let targetThreadId = activeThreadId || generateSafeId('thread');
+      const existedInCloud = Boolean(activeThreadId && cloudThreadIdsRef.current.has(activeThreadId));
 
-      if (user) {
-        try {
-          const ensured = await ensureCloudThreadForWrite({
-            id: targetThreadId,
-            ownerId,
-            title: autoTitle,
-            mode: useMode,
-            outputType: useOutput,
-            roleId: selectedRole.id,
-            existsInCloud: Boolean(targetThreadId && cloudThreadIdsRef.current.has(targetThreadId)),
-          });
-          targetThreadId = ensured.threadId;
-          cloudThreadIdsRef.current.add(targetThreadId);
-          if (ensured.created) {
-            pendingCloudThreadIdsRef.current.add(targetThreadId);
-          }
-          if (targetThreadId !== activeThreadId) {
-            setActiveThreadId(targetThreadId);
-          }
-        } catch {
-          setErrorBanner(
-            'Could not save this conversation to Cloud History. Please refresh or sign in again.',
-          );
-          return;
-        }
-      } else if (!targetThreadId) {
-        targetThreadId = generateSafeId('thread');
+      // Optimistically mount/update thread immediately (0ms UI transition, zero pre-send wait)
+      if (isNewThread) {
         const newThread: ChatThread = {
           id: targetThreadId,
           ownerId,
@@ -1912,6 +2149,10 @@ export default function App() {
           createdAt: now,
           updatedAt: now,
         };
+        if (user) {
+          cloudThreadIdsRef.current.add(targetThreadId);
+          pendingCloudThreadIdsRef.current.add(targetThreadId);
+        }
         setActiveThreadId(targetThreadId);
         setThreads((prev) => [newThread, ...prev]);
       } else {
@@ -1942,9 +2183,10 @@ export default function App() {
         content: m.content,
       }));
 
+      let optimisticUserMsg: ChatMessage | null = null;
       // Avoid duplicating the user bubble on 1-click Retry
       if (!override?.isRetry) {
-        const userMsg: ChatMessage = {
+        optimisticUserMsg = {
           id: generateSafeId('msg'),
           threadId: targetThreadId,
           ownerId,
@@ -1958,29 +2200,69 @@ export default function App() {
 
         setMessagesByThread((prev) => ({
           ...prev,
-          [targetThreadId!]: [...(prev[targetThreadId!] || []), userMsg],
+          [targetThreadId]: [...(prev[targetThreadId] || []), optimisticUserMsg!],
         }));
 
         if (override?.autoFixedOriginal && override.autoFixedOriginal !== trimmed) {
           setAutoFixedMetaByMsgId((prev) => ({
             ...prev,
-            [userMsg.id]: {
+            [optimisticUserMsg!.id]: {
               original: override.autoFixedOriginal!,
               polished: trimmed,
             },
           }));
         }
-
-        if (user) {
-          try {
-            await createCloudMessage(userMsg);
-          } catch {
-            setErrorBanner(
-              'Message could not sync to Cloud History, continuing response in this session.',
-            );
-          }
-        }
       }
+
+      // Sync cloud thread + user message in parallel with the AI request so `/api/chat` starts immediately
+      let cloudSyncFailed = false;
+      const cloudSyncPromise: Promise<string> = user
+        ? (async () => {
+            try {
+              const ensured = await ensureCloudThreadForWrite({
+                id: targetThreadId,
+                ownerId,
+                title: autoTitle,
+                mode: useMode,
+                outputType: useOutput,
+                roleId: selectedRole.id,
+                existsInCloud: existedInCloud,
+              });
+              const resolvedId = ensured.threadId;
+              cloudThreadIdsRef.current.add(resolvedId);
+              if (ensured.created) {
+                pendingCloudThreadIdsRef.current.add(resolvedId);
+              }
+              if (resolvedId !== targetThreadId) {
+                const prevId = targetThreadId;
+                targetThreadId = resolvedId;
+                setActiveThreadId((curr) => (curr === prevId ? resolvedId : curr));
+                setMessagesByThread((prev) => {
+                  const moved = (prev[prevId] || []).map((m) => ({
+                    ...m,
+                    threadId: resolvedId,
+                  }));
+                  const next = { ...prev, [resolvedId]: moved };
+                  delete next[prevId];
+                  return next;
+                });
+                setThreads((prev) =>
+                  prev.map((t) => (t.id === prevId ? { ...t, id: resolvedId } : t)),
+                );
+              }
+              if (optimisticUserMsg) {
+                await createCloudMessage({
+                  ...optimisticUserMsg,
+                  threadId: resolvedId,
+                });
+              }
+              return resolvedId;
+            } catch {
+              cloudSyncFailed = true;
+              return targetThreadId;
+            }
+          })()
+        : Promise.resolve(targetThreadId);
 
       if (isStaleGeneration()) return;
 
@@ -1992,39 +2274,47 @@ export default function App() {
         alreadyStreamedVoice = false,
       ) => {
         if (isStaleGeneration()) return;
+        const resolvedThreadId = targetThreadId;
+        const localFinalMsg: ChatMessage = { ...finalMsg, threadId: resolvedThreadId };
         setStreamingMsg(null);
         setMessagesByThread((prev) => ({
           ...prev,
-          [targetThreadId!]: [...(prev[targetThreadId!] || []), finalMsg],
+          [resolvedThreadId]: [...(prev[resolvedThreadId] || []), localFinalMsg],
         }));
 
         // Trigger one-shot smooth caret dissolve & staggered action bar reveal
         if (recentlyCompletedTimerRef.current !== null) {
           window.clearTimeout(recentlyCompletedTimerRef.current);
         }
-        setRecentlyCompletedMsgId(finalMsg.id);
+        setRecentlyCompletedMsgId(localFinalMsg.id);
         recentlyCompletedTimerRef.current = window.setTimeout(() => {
-          setRecentlyCompletedMsgId((curr) => (curr === finalMsg.id ? null : curr));
+          setRecentlyCompletedMsgId((curr) => (curr === localFinalMsg.id ? null : curr));
         }, 1400);
-
-        if (user) {
-          try {
-            await createCloudMessage(finalMsg);
-          } catch {
-            setErrorBanner('Reply completed locally, but could not sync to Cloud History.');
-          }
-        }
 
         // Auto-Voiceover or Live Voice Orb spoken response (skip duplicate playback if incremental streaming speech already handled this turn)
         if (
           !alreadyStreamedVoice &&
-          finalMsg.outputType === 'chat' &&
-          finalMsg.content.trim() &&
+          localFinalMsg.outputType === 'chat' &&
+          localFinalMsg.content.trim() &&
           (settings.autoVoiceMode !== 'off' || override?.fromVoiceOrb)
         ) {
           const includeDebate =
-            finalMsg.mode === 'debate' && settings.autoVoiceMode === 'debate-and-judge';
-          speakMessage(finalMsg, includeDebate);
+            localFinalMsg.mode === 'debate' && settings.autoVoiceMode === 'debate-and-judge';
+          speakMessage(localFinalMsg, includeDebate);
+        }
+
+        if (user) {
+          try {
+            const syncedThreadId = await cloudSyncPromise;
+            if (!cloudSyncFailed) {
+              await createCloudMessage({
+                ...localFinalMsg,
+                threadId: syncedThreadId,
+              });
+            }
+          } catch {
+            setErrorBanner('Reply completed locally, but could not sync to Cloud History.');
+          }
         }
       };
 
@@ -2275,13 +2565,7 @@ export default function App() {
 
       streamPacerRef.current?.cancel();
       const revealPacer = new StreamRevealBuffer({
-        proseMinCps: 150,
-        proseBaseCps: 175,
-        proseMaxCps: 200,
-        codeTableMinCps: 470,
-        codeTableMaxCps: 600,
-        longCatchupMaxCps: 440,
-        sentencePauseMs: 42,
+        realtime: true,
         immediate: prefersReducedMotionRef.current,
         onUpdate: (snap) => {
           if (isStaleGeneration()) return;
@@ -2876,45 +3160,6 @@ export default function App() {
     }
   }, []);
 
-  const handleToggleMentorCards = useCallback((val: boolean) => {
-    setMentorCardsEnabled(val);
-    try {
-      window.localStorage.setItem('ultron_ai_mentor_cards_v1', val ? 'true' : 'false');
-    } catch {
-      // Ignore storage errors in restricted environments
-    }
-  }, []);
-
-  const handleSelectFrontTheme = useCallback(
-    (nextThemeId: ThemeId, origin?: ThemeOriginPoint) => {
-      if (origin) {
-        themeOriginRef.current = origin;
-      }
-      const meta = THEMES.find((t) => t.id === nextThemeId);
-      handleUpdateSettings({
-        ...settings,
-        theme: nextThemeId,
-        coreGlowColor: meta?.defaultGlow || settings.coreGlowColor,
-      });
-    },
-    [handleUpdateSettings, settings],
-  );
-
-  const handleToggleFrontVoice = useCallback(
-    (enabled: boolean) => {
-      const nextVoice: AutoVoiceMode = enabled
-        ? mode === 'debate'
-          ? 'debate-and-judge'
-          : 'judge-only'
-        : 'off';
-      handleUpdateSettings({
-        ...settings,
-        autoVoiceMode: nextVoice,
-      });
-    },
-    [handleUpdateSettings, mode, settings],
-  );
-
   const handleComposerInputChange = useCallback((nextVal: string) => {
     setInput(nextVal);
     if (!nextVal.trim()) {
@@ -3134,8 +3379,9 @@ export default function App() {
   const isBusyGenerating = Boolean(streamingMsg) || isAutoFixingBeforeSend;
 
   // Direct, zero-friction prompt submission (never intercepts with pre-send popups)
-  const handleComposerSend = useCallback(() => {
-    const trimmed = input.trim();
+  const handleComposerSend = useCallback((promptOverride?: string) => {
+    const rawPrompt = typeof promptOverride === 'string' ? promptOverride : input;
+    const trimmed = rawPrompt.trim();
     if (
       (!trimmed && attachments.length === 0) ||
       isBusyGenerating ||
@@ -3239,148 +3485,6 @@ export default function App() {
       setActiveSelection(null);
     }
   }, []);
-
-  const handleSelectVisualMode = useCallback((nextMode: VisualFrontMode) => {
-    if (nextMode === 'image') {
-      setOutputType('image');
-      setMode('normal');
-    } else if (nextMode === 'video') {
-      setOutputType('video');
-      setMode('normal');
-    } else if (nextMode === 'debate') {
-      setOutputType('chat');
-      setMode('debate');
-    } else if (nextMode === 'fast') {
-      setOutputType('chat');
-      setMode('fast');
-    } else {
-      setOutputType('chat');
-      setMode('normal');
-    }
-  }, []);
-
-  const handleFrontQuickAction = useCallback(
-    (action: FrontQuickActionPayload['action']) => {
-      if (action === 'study') {
-        handleOpenStudyPack();
-        return;
-      }
-      if (action === 'research') {
-        setOutputType('chat');
-        setMode('normal');
-        setWebSearchMode('on');
-        setEnableTaskPlanning(false);
-        setFocusComposerSeq((seq) => seq + 1);
-        return;
-      }
-      if (action === 'code-debug') {
-        setOutputType('chat');
-        setMode('normal');
-        setActiveRoleId('senior-software-architect');
-        setEnableTaskPlanning(false);
-        setFocusComposerSeq((seq) => seq + 1);
-        return;
-      }
-      if (action === 'strong-debate') {
-        setOutputType('chat');
-        setMode('debate');
-        setEnableTaskPlanning(false);
-        setFocusComposerSeq((seq) => seq + 1);
-        return;
-      }
-      if (action === 'task-plan') {
-        setOutputType('chat');
-        setMode('normal');
-        setEnableTaskPlanning(true);
-        setFocusComposerSeq((seq) => seq + 1);
-        return;
-      }
-      if (action === 'media-studio') {
-        setOutputType('image');
-        setMode('normal');
-        setImageStyle('diagram');
-        setPreferSvgDiagram(true);
-        setEnableTaskPlanning(false);
-        setFocusComposerSeq((seq) => seq + 1);
-        return;
-      }
-      if (action === 'voice') {
-        setLiveOrbOpen(true);
-        return;
-      }
-      if (action === 'diagram' || action === 'flowchart' || action === 'concept' || action === 'isometric') {
-        const presetMap = {
-          diagram: 'preset-arch',
-          flowchart: 'preset-mindmap',
-          concept: 'preset-editorial',
-          isometric: 'preset-product',
-        } as const;
-        const preset =
-          MEDIA_IMAGE_PRESETS.find((p) => p.id === presetMap[action]) || MEDIA_IMAGE_PRESETS[0];
-        const nextStyle: ImageStylePreset =
-          preset.stylePreset || (preset.preferSvgDiagram ? 'diagram' : 'photorealistic');
-        setOutputType('image');
-        setMode('normal');
-        setImageStyle(nextStyle);
-        setPreferSvgDiagram(nextStyle === 'diagram');
-        void executePrompt(preset.prompt, {
-          mode: 'normal',
-          outputType: 'image',
-          imageStyle: nextStyle,
-          preferSvgDiagram: nextStyle === 'diagram',
-        });
-        return;
-      }
-      if (action === 'video-orbit' || action === 'video-waves' || action === 'video-network') {
-        const presetMap = {
-          'video-orbit': 'preset-vid-orbit',
-          'video-waves': 'preset-vid-waves',
-          'video-network': 'preset-vid-network',
-        } as const;
-        const preset =
-          MEDIA_VIDEO_PRESETS.find((p) => p.id === presetMap[action]) || MEDIA_VIDEO_PRESETS[0];
-        const nextMotion: VideoMotionPreset = preset.motionPreset || 'cinematic-pan';
-        setOutputType('video');
-        setMode('normal');
-        setVideoMotion(nextMotion);
-        void executePrompt(preset.prompt, {
-          mode: 'normal',
-          outputType: 'video',
-          videoMotion: nextMotion,
-        });
-        return;
-      }
-      if (action === 'audit') {
-        setMode('debate');
-        setOutputType('chat');
-        setActiveRoleId('senior-software-architect');
-        void executePrompt(
-          'Audit a high-traffic SaaS API architecture for hidden security, latency, and database scaling bottlenecks. Provide concrete fixes.',
-          { mode: 'debate', outputType: 'chat', roleId: 'senior-software-architect' },
-        );
-        return;
-      }
-      const targetId =
-        action === 'analyze'
-          ? 'deep-analysis'
-          : action === 'code'
-            ? 'write-code'
-            : 'quick-chat';
-      const card = STARTER_CARDS.find((c) => c.id === targetId);
-      if (card) {
-        const resolvedMode: ChatMode = mode === 'fast' ? 'fast' : card.mode;
-        setMode(resolvedMode);
-        setOutputType(card.outputType);
-        if (card.roleId) setActiveRoleId(card.roleId);
-        void executePrompt(card.prompt, {
-          mode: resolvedMode,
-          outputType: card.outputType,
-          roleId: card.roleId,
-        });
-      }
-    },
-    [executePrompt, handleOpenStudyPack, mode],
-  );
 
   // Stable callbacks for React.memo(CommandDock) so 60fps token streaming never re-renders the composer dock
   const handleTogglePreferSvgDiagram = useCallback(
@@ -3750,6 +3854,7 @@ export default function App() {
                       justFinished={recentlyCompletedMsgId === msg.id}
                       reducedMotion={prefersReducedMotion}
                       showMentorCards={mentorCardsEnabled}
+                      onCodeFocusZoom={handleCodeFocusZoom}
                       onSubmitClarification={(nextPrompt) =>
                         void executePrompt(nextPrompt, { outputType: 'chat' })
                       }
@@ -3806,21 +3911,38 @@ export default function App() {
                         className="inline-flex items-center gap-1.5 min-h-[36px] px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors cursor-pointer touch-manipulation"
                         style={{
                           backgroundColor: 'var(--bg-elevated)',
-                          borderColor: 'var(--border-subtle)',
-                          color: 'var(--text-muted)',
+                          borderColor:
+                            copiedMsgId === msg.id ? 'rgba(52, 211, 153, 0.4)' : 'var(--border-subtle)',
+                          color: copiedMsgId === msg.id ? '#34D399' : 'var(--text-muted)',
                         }}
                       >
-                        {copiedMsgId === msg.id ? (
-                          <>
-                            <Check className="w-3.5 h-3.5 text-emerald-400" />
-                            Copied
-                          </>
-                        ) : (
-                          <>
-                            <Copy className="w-3.5 h-3.5" />
-                            Copy
-                          </>
-                        )}
+                        <AnimatePresence mode="wait" initial={false}>
+                          {copiedMsgId === msg.id ? (
+                            <motion.span
+                              key="msg-copied"
+                              initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.65, rotate: -18 }}
+                              animate={{ opacity: 1, scale: 1, rotate: 0 }}
+                              exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.7 }}
+                              transition={{ duration: 0.16, ease: EASE_OUT_EXPO }}
+                              className="inline-flex items-center gap-1.5"
+                            >
+                              <Check className="w-3.5 h-3.5 text-emerald-400" />
+                              Copied
+                            </motion.span>
+                          ) : (
+                            <motion.span
+                              key="msg-copy"
+                              initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.8 }}
+                              animate={{ opacity: 1, scale: 1 }}
+                              exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.8 }}
+                              transition={{ duration: 0.12 }}
+                              className="inline-flex items-center gap-1.5"
+                            >
+                              <Copy className="w-3.5 h-3.5" />
+                              Copy
+                            </motion.span>
+                          )}
+                        </AnimatePresence>
                       </motion.button>
 
                       <motion.button
@@ -4403,7 +4525,7 @@ export default function App() {
         style={{ backgroundColor: 'var(--bg-canvas)', color: 'var(--text-primary)' }}
       >
         <div className="text-center space-y-4">
-          <UltronEmblem size="lg" glowColor={settings.coreGlowColor} />
+          <UltronLogo size="lg" glowColor={settings.coreGlowColor} className="mx-auto" />
           <p className="text-sm" style={{ color: 'var(--text-muted)' }}>
             Loading shared Ultron AI conversation…
           </p>
@@ -4423,7 +4545,7 @@ export default function App() {
           style={{ borderColor: 'var(--border-subtle)' }}
         >
           <div className="flex items-center gap-2.5 min-w-0">
-            <UltronEmblem size="sm" glowColor={settings.coreGlowColor} />
+            <UltronLogo size="sm" glowColor={settings.coreGlowColor} />
             <span className="font-display text-sm font-semibold truncate">
               {sharedSnapshot ? sharedSnapshot.title : 'Ultron AI Shared Link'}
             </span>
@@ -4461,7 +4583,7 @@ export default function App() {
               className="p-8 rounded-2xl border text-center space-y-3 ultron-glass"
               style={{ borderColor: 'var(--border-subtle)' }}
             >
-              <UltronEmblem size="lg" glowColor={settings.coreGlowColor} />
+              <UltronLogo size="lg" glowColor={settings.coreGlowColor} className="mx-auto" />
               <h1 className="font-display text-xl font-semibold">
                 This shared link is unavailable
               </h1>
@@ -4562,112 +4684,212 @@ export default function App() {
     );
   }
 
-  const showWelcome = activeMessages.length === 0 && !streamingMsg && !retryCard;
+  const showWelcome = !activeThreadId && activeMessages.length === 0 && !streamingMsg && !retryCard;
+  const activeAccentHex = getAccentHexForAppearance(appearance);
   const existingActiveShare = activeThreadId
     ? publicShares.find((s) => s.threadId === activeThreadId)
     : undefined;
 
+  const composerDockElement = (
+    <CommandDock
+      user={user}
+      isFrontPage={showWelcome}
+      input={input}
+      onInputChange={handleComposerInputChange}
+      mode={mode}
+      onModeChange={setMode}
+      outputType={outputType}
+      onOutputTypeChange={setOutputType}
+      preferSvgDiagram={preferSvgDiagram}
+      onTogglePreferSvgDiagram={handleTogglePreferSvgDiagram}
+      imageStyle={imageStyle}
+      onImageStyleChange={setImageStyle}
+      imageAspectRatio={imageAspectRatio}
+      onImageAspectRatioChange={setImageAspectRatio}
+      videoMotion={videoMotion}
+      onVideoMotionChange={setVideoMotion}
+      videoAspectRatio={videoAspectRatio}
+      onVideoAspectRatioChange={setVideoAspectRatio}
+      autoEnhancePrompt={autoEnhancePrompt}
+      onToggleAutoEnhancePrompt={setAutoEnhancePrompt}
+      activeRoleName={activeRole.name}
+      enabledSkillsCount={enabledSkills.length}
+      attachments={attachments}
+      onAddAttachment={handleAddDockAttachment}
+      onRemoveAttachment={handleRemoveDockAttachment}
+      onOpenDrawer={handleOpenDockDrawer}
+      onOpenStudyPack={handleOpenDockStudyPack}
+      isGenerating={isBusyGenerating}
+      onSend={handleComposerSend}
+      onStop={handleStop}
+      autoVoiceMode={settings.autoVoiceMode}
+      onChangeAutoVoiceMode={handleChangeDockAutoVoiceMode}
+      webSearchMode={webSearchMode}
+      onChangeWebSearchMode={setWebSearchMode}
+      preferredTone={settings.preferredTone}
+      onChangePreferredTone={handleChangeDockPreferredTone}
+      isSpeaking={Boolean(speakingMessageId)}
+      isSpeechPaused={speechPlaybackState === 'paused'}
+      onStopSpeaking={handleStopSpeaking}
+      onTogglePauseSpeaking={handleTogglePauseSpeaking}
+      onOpenLiveVoiceOrb={handleOpenLiveVoiceOrb}
+      isKeyboardOpen={isKeyboardOpen}
+      hasActiveChat={!showWelcome}
+      onComposerFocusChange={setComposerFocused}
+      onPolishPrompt={handlePolishComposerPrompt}
+      isPolishingPrompt={isPolishingPrompt}
+      canUndoPolish={composerUndoDraft !== null}
+      onUndoPolish={handleUndoComposerPolish}
+      polishPulseSeq={polishPulseSeq}
+      autoFixOnSend={autoFixOnSend}
+      onToggleAutoFixOnSend={handleToggleAutoFixOnSend}
+      focusComposerSeq={focusComposerSeq}
+      isAutoFixingBeforeSend={isAutoFixingBeforeSend}
+      emphasizeChips={debateEmphasizeChips}
+      onSelectEmphasizeChip={handleSelectDebateEmphasizeChip}
+      onDismissEmphasizeChips={handleDismissDebateEmphasizeChips}
+      enableTaskPlanning={enableTaskPlanning}
+      onToggleTaskPlanning={setEnableTaskPlanning}
+      selectedModelId={selectedModelId}
+      onSelectModel={handleSelectStudioModel}
+    />
+  );
+
   return (
     <MotionConfig reducedMotion="user">
-      <LayoutGroup>
-        {/* GPU-Composited Cross-Fade Veil & Theme-Wide Radial Color Ripple */}
-        <AnimatePresence>
-          {themeCrossfade && (
-            <React.Fragment key={themeCrossfade.key}>
-              <motion.div
-                aria-hidden="true"
-                initial={{ opacity: 0.28 }}
-                animate={{ opacity: 0 }}
-                exit={{ opacity: 0 }}
-                transition={{ duration: 0.34, ease: EASE_OUT_EXPO }}
-                className="pointer-events-none fixed inset-0 z-[60]"
-                style={{
-                  backgroundColor: themeCrossfade.fromBg,
-                  backgroundImage: `radial-gradient(ellipse 68% 48% at 50% 0%, ${themeCrossfade.fromGlow}26, transparent 72%)`,
-                  willChange: 'opacity',
-                }}
-              />
-              <motion.div
-                aria-hidden="true"
-                initial={{ scale: 0.04, opacity: 0.44 }}
-                animate={{ scale: 1, opacity: 0 }}
-                exit={{ opacity: 0 }}
-                transition={{ duration: 0.54, ease: EASE_OUT_EXPO }}
-                className="pointer-events-none fixed z-[61] rounded-full"
-                style={{
-                  left: themeCrossfade.originX - themeCrossfade.rippleSize / 2,
-                  top: themeCrossfade.originY - themeCrossfade.rippleSize / 2,
-                  width: themeCrossfade.rippleSize,
-                  height: themeCrossfade.rippleSize,
-                  background: `radial-gradient(circle, ${themeCrossfade.toGlow}38 0%, ${themeCrossfade.toGlow}18 46%, transparent 72%)`,
-                  willChange: 'transform, opacity',
-                }}
-              />
-            </React.Fragment>
-          )}
-        </AnimatePresence>
-
-        <div
-          className="h-[100dvh] w-full overflow-hidden flex"
-          style={{
-            backgroundColor: 'var(--bg-canvas)',
-            color: 'var(--text-primary)',
-            ...(viewportMetrics.height ? { height: `${viewportMetrics.height}px` } : {}),
-            ...(viewportMetrics.offsetTop
-              ? { transform: `translateY(${viewportMetrics.offsetTop}px)` }
-              : {}),
-          }}
-        >
-          {/* Collapsible Left Sidebar — Stagger Step 1 (0.05s) */}
-          <Sidebar
-            isOpen={sidebarOpen}
-            onToggleOpen={() => setSidebarOpen((prev) => !prev)}
-            threads={threads}
-            messagesByThread={messagesByThread}
-            onEnsureSearchIndex={handleEnsureSearchIndex}
-            isIndexingSearch={isIndexingSearch}
-            indexingProgress={searchIndexProgress}
-            searchQuery={sidebarSearchQuery}
-            onSearchQueryChange={setSidebarSearchQuery}
-            searchSenderFilter={sidebarSearchSenderFilter}
-            onSearchSenderFilterChange={setSidebarSearchSenderFilter}
-            focusSearchSeq={focusSearchSeq}
-            activeThreadId={activeThreadId}
-            onNewChat={handleNewChat}
-            onSelectThread={handleSelectThread}
-            onSelectMessageMatch={handleSelectMessageMatch}
-            onDeleteThread={(id) => void handleDeleteThread(id)}
-            onUpdateThreadLabel={(id, label) => void handleUpdateThreadLabel(id, label)}
-            onOpenDrawer={(d) => {
-              setOpenDrawer(d);
-              if (window.innerWidth < 1024) setSidebarOpen(false);
+      {/* GPU-Composited Soft Light/Dark Appearance Cross-Fade Veil */}
+      <AnimatePresence>
+        {themeCrossfade && (
+          <motion.div
+            key={themeCrossfade.key}
+            aria-hidden="true"
+            initial={{ opacity: 0.24 }}
+            animate={{ opacity: 0 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.32, ease: EASE_OUT_EXPO }}
+            className="pointer-events-none fixed inset-0 z-[60]"
+            style={{
+              backgroundColor: themeCrossfade.fromBg,
+              backgroundImage: `radial-gradient(ellipse 68% 48% at 50% 0%, ${themeCrossfade.toGlow}22, transparent 72%)`,
+              willChange: 'opacity',
             }}
-            onOpenSettings={() => {
-              handleOpenSettingsTab('themes');
-              if (window.innerWidth < 1024) setSidebarOpen(false);
-            }}
-            onOpenStudyPack={() => {
-              handleOpenStudyPack();
-              if (window.innerWidth < 1024) setSidebarOpen(false);
-            }}
-            onOpenMemoryInspector={() => {
-              handleOpenSettingsTab('intelligence');
-              if (window.innerWidth < 1024) setSidebarOpen(false);
-            }}
-            activeRoleName={activeRole.name}
-            enabledSkillsCount={enabledSkills.length}
-            attachmentsCount={attachments.length}
-            driveConnected={Boolean(driveAccessToken)}
-            user={user}
-            settings={settings}
-            logoLayoutId={sidebarOpen ? 'ultron-core-emblem' : undefined}
-            introHidden={false}
-            onSignInGoogle={() => void handleGoogleSignIn()}
-            onSignOut={() => void handleSignOut()}
           />
+        )}
+      </AnimatePresence>
 
-          {/* Main Center Workspace with Reactive Mode-Shifting Ambient Canvas */}
-          <main className="flex-1 min-w-0 flex flex-col relative ultron-ambient-canvas overflow-hidden">
+      <div
+        className="h-[100dvh] w-full overflow-hidden flex"
+        style={{
+          backgroundColor: 'var(--bg-canvas)',
+          color: 'var(--text-primary)',
+          ...(viewportMetrics.height ? { height: `${viewportMetrics.height}px` } : {}),
+          ...(viewportMetrics.offsetTop
+            ? { transform: `translateY(${viewportMetrics.offsetTop}px)` }
+            : {}),
+        }}
+      >
+        {/* Collapsible Left Sidebar */}
+        <Sidebar
+          isOpen={sidebarOpen}
+          onToggleOpen={() => {
+            userToggledSidebarRef.current = true;
+            setSidebarOpen((prev) => !prev);
+          }}
+          threads={threads}
+          messagesByThread={messagesByThread}
+          onEnsureSearchIndex={handleEnsureSearchIndex}
+          isIndexingSearch={isIndexingSearch}
+          indexingProgress={searchIndexProgress}
+          searchQuery={sidebarSearchQuery}
+          onSearchQueryChange={setSidebarSearchQuery}
+          searchSenderFilter={sidebarSearchSenderFilter}
+          onSearchSenderFilterChange={setSidebarSearchSenderFilter}
+          focusSearchSeq={focusSearchSeq}
+          activeThreadId={activeThreadId}
+          onNewChat={handleNewChat}
+          onSelectThread={handleSelectThread}
+          onSelectMessageMatch={handleSelectMessageMatch}
+          onDeleteThread={(id) => void handleDeleteThread(id)}
+          onUpdateThreadLabel={(id, label) => void handleUpdateThreadLabel(id, label)}
+          onOpenDrawer={(d) => {
+            setOpenDrawer(d);
+            if (window.innerWidth < 1024) setSidebarOpen(false);
+          }}
+          onOpenSettings={() => {
+            handleOpenSettingsTab('themes');
+            if (window.innerWidth < 1024) setSidebarOpen(false);
+          }}
+          onOpenStudyPack={() => {
+            handleOpenStudyPack();
+            if (window.innerWidth < 1024) setSidebarOpen(false);
+          }}
+          onOpenMemoryInspector={() => {
+            handleOpenSettingsTab('intelligence');
+            if (window.innerWidth < 1024) setSidebarOpen(false);
+          }}
+          activeRoleName={activeRole.name}
+          enabledSkillsCount={enabledSkills.length}
+          attachmentsCount={attachments.length}
+          driveConnected={Boolean(driveAccessToken)}
+          user={user}
+          settings={settings}
+          logoLayoutId={undefined}
+          introHidden={false}
+          rightPanelOpen={!showWelcome && rightPanelOpen}
+          onToggleRightPanel={handleToggleRightPanel}
+          onSignInGoogle={() => void handleGoogleSignIn()}
+          onSignOut={() => void handleSignOut()}
+        />
+
+          {/* Main Center Workspace with Reactive Mode-Shifting Ambient Canvas & Magnetic Pointer Aura */}
+          <main
+            ref={stageRef}
+            onPointerMove={handleStagePointerMove}
+            onPointerLeave={handleStagePointerLeave}
+            className="flex-1 min-w-0 flex flex-col relative ultron-ambient-canvas overflow-hidden"
+          >
+            {/* Zero-rerender Magnetic Pointer Aura & Architectural Grid Micro-Parallax */}
+            {!prefersReducedMotion && (
+              <>
+                <motion.div
+                  aria-hidden="true"
+                  className="pointer-events-none absolute top-0 left-0 w-[520px] h-[520px] rounded-full z-0"
+                  style={{
+                    x: stageAuraLeft,
+                    y: stageAuraTop,
+                    opacity: smoothStageAuraOpacity,
+                    background:
+                      'radial-gradient(circle, var(--ambient-glow-1) 0%, var(--accent-soft) 36%, transparent 72%)',
+                    willChange: 'transform, opacity',
+                  }}
+                />
+                <motion.div
+                  aria-hidden="true"
+                  className="pointer-events-none absolute -inset-4 z-0 opacity-[0.045]"
+                  style={{
+                    x: stageParallaxX,
+                    y: stageParallaxY,
+                    backgroundImage:
+                      'radial-gradient(circle at 1px 1px, var(--text-muted) 1px, transparent 0)',
+                    backgroundSize: '28px 28px',
+                    willChange: 'transform',
+                  }}
+                />
+              </>
+            )}
+
+            {/* Subtle living ambient light drift behind workspace canvas (GPU-composited) */}
+            {!prefersReducedMotion && (
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute -inset-12 z-0 ultron-ambient-drift"
+                style={{
+                  background:
+                    'radial-gradient(ellipse 46% 36% at 72% 16%, var(--ambient-glow-1), transparent 72%), radial-gradient(ellipse 42% 34% at 24% 78%, var(--ambient-glow-2), transparent 74%)',
+                }}
+              />
+            )}
+
             {/* Smoothly transitioning ambient overhead tint that reacts to mode/output switches */}
             <motion.div
               aria-hidden="true"
@@ -4687,29 +4909,61 @@ export default function App() {
               transition={{ duration: 0.45, ease: 'easeOut' }}
             />
 
-            {/* Floating Intelligence-OS Navigation Bar */}
+            {/* Floating Navigation Bar (Ultra-Minimal on Homepage, Clean Studio Header in Chat) */}
             <FloatingNavbar
               showWelcome={showWelcome}
               sidebarOpen={sidebarOpen}
               isKeyboardOpen={isKeyboardOpen}
-              threadCount={threads.length}
               activeThread={activeThread}
               activeMessages={activeMessages}
-              activeThemeId={settings.theme}
-              coreGlowColor={settings.coreGlowColor}
+              appearance={appearance}
+              onToggleAppearance={handleToggleAppearance}
+              coreGlowColor={activeAccentHex}
               user={user}
               authReady={authReady}
               headerShareCopied={headerShareCopied}
-              onOpenSidebar={() => setSidebarOpen(true)}
+              onOpenSidebar={() => {
+                userToggledSidebarRef.current = true;
+                setSidebarOpen(true);
+              }}
               onOpenDrawer={(drawer) => setOpenDrawer(drawer)}
               onOpenStudyPack={() => handleOpenStudyPack()}
               onOpenSettings={(tab) => handleOpenSettingsTab(tab || 'themes')}
-              onSelectTheme={handleSelectFrontTheme}
               onOpenShareGuard={() => setShareGuardOpen(true)}
               onGoogleSignIn={() => void handleGoogleSignIn()}
+              rightPanelOpen={rightPanelOpen}
+              onToggleRightPanel={handleToggleRightPanel}
+              attachedContextCount={attachedFolderCount}
+              spatialFocused={spatialCamera.focused}
+              onToggleSpatialFocus={handleToggleSpatialFocus}
             />
 
-        {/* Scrollable Chat Stream / Visual-First Interactive Front Page */}
+            {/* Floating Spatial Focus Pull-Back Pill */}
+            <AnimatePresence>
+              {!showWelcome && spatialCamera.focused && (
+                <motion.button
+                  key="spatial-pullback-chip"
+                  type="button"
+                  onClick={handleToggleSpatialFocus}
+                  initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: -10, scale: 0.94 }}
+                  animate={{ opacity: 1, y: 0, scale: 1 }}
+                  exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: -8, scale: 0.94 }}
+                  transition={prefersReducedMotion ? { duration: 0.1 } : SPATIAL_CAMERA_SPRING}
+                  className="absolute top-16 left-1/2 -translate-x-1/2 z-30 inline-flex items-center gap-1.5 px-3 py-1 rounded-full border text-[11px] font-medium shadow-lg backdrop-blur-md cursor-pointer"
+                  style={{
+                    backgroundColor: 'var(--bg-elevated)',
+                    borderColor: 'var(--accent-border)',
+                    color: 'var(--text-primary)',
+                  }}
+                >
+                  <Minimize2 className="w-3 h-3" style={{ color: 'var(--accent-primary)' }} />
+                  <span>Focused view · Pull back</span>
+                  <span className="font-mono text-[10px] opacity-65 ml-0.5">Esc</span>
+                </motion.button>
+              )}
+            </AnimatePresence>
+
+        {/* Scrollable Minimal Homepage OR Active Three-Pane Studio Conversation */}
         <div
           ref={chatScrollRef}
           onScroll={handleChatScroll}
@@ -4717,104 +4971,41 @@ export default function App() {
           onTouchStart={handleChatTouchStart}
           onTouchMove={handleChatTouchMove}
           onPointerDown={handleChatAreaPointerDown}
-          className="relative z-10 flex-1 min-h-0 overflow-y-auto overscroll-contain"
+          onDoubleClick={showWelcome ? undefined : handleStageDoubleClick}
+          className="relative z-10 flex-1 min-h-0 overflow-y-auto overflow-x-hidden overscroll-contain"
           style={{ overflowAnchor: 'none' }}
         >
-          <AnimatePresence mode="popLayout" initial={false}>
           {showWelcome ? (
-            <InteractiveFrontPage
-              key="front-canvas"
-              mode={mode}
-              outputType={outputType}
-              coreGlowColor={settings.coreGlowColor}
-              themeId={settings.theme}
-              authError={authError}
-              autoFixOnSend={autoFixOnSend}
-              voiceEnabled={settings.autoVoiceMode !== 'off'}
-              cardsEnabled={mentorCardsEnabled}
-              webSearchMode={webSearchMode}
-              enableTaskPlanning={enableTaskPlanning}
-              onSelectMode={handleSelectVisualMode}
-              onSelectTheme={handleSelectFrontTheme}
-              onToggleAutoFix={handleToggleAutoFixOnSend}
-              onToggleVoice={handleToggleFrontVoice}
-              onToggleCards={handleToggleMentorCards}
-              onQuickAction={handleFrontQuickAction}
-              composerSlot={
-                <CommandDock
-                  isFrontPage
-                  user={user}
-                  input={input}
-                  onInputChange={handleComposerInputChange}
-                  mode={mode}
-                  onModeChange={setMode}
-                  outputType={outputType}
-                  onOutputTypeChange={setOutputType}
-                  preferSvgDiagram={preferSvgDiagram}
-                  onTogglePreferSvgDiagram={handleTogglePreferSvgDiagram}
-                  imageStyle={imageStyle}
-                  onImageStyleChange={setImageStyle}
-                  imageAspectRatio={imageAspectRatio}
-                  onImageAspectRatioChange={setImageAspectRatio}
-                  videoMotion={videoMotion}
-                  onVideoMotionChange={setVideoMotion}
-                  videoAspectRatio={videoAspectRatio}
-                  onVideoAspectRatioChange={setVideoAspectRatio}
-                  autoEnhancePrompt={autoEnhancePrompt}
-                  onToggleAutoEnhancePrompt={setAutoEnhancePrompt}
-                  activeRoleName={activeRole.name}
-                  enabledSkillsCount={enabledSkills.length}
-                  attachments={attachments}
-                  onAddAttachment={handleAddDockAttachment}
-                  onRemoveAttachment={handleRemoveDockAttachment}
-                  onOpenDrawer={handleOpenDockDrawer}
-                  onOpenStudyPack={handleOpenDockStudyPack}
-                  isGenerating={isBusyGenerating}
-                  onSend={handleComposerSend}
-                  onStop={handleStop}
-                  autoVoiceMode={settings.autoVoiceMode}
-                  onChangeAutoVoiceMode={handleChangeDockAutoVoiceMode}
-                  webSearchMode={webSearchMode}
-                  onChangeWebSearchMode={setWebSearchMode}
-                  preferredTone={settings.preferredTone}
-                  onChangePreferredTone={handleChangeDockPreferredTone}
-                  isSpeaking={Boolean(speakingMessageId)}
-                  isSpeechPaused={speechPlaybackState === 'paused'}
-                  onStopSpeaking={handleStopSpeaking}
-                  onTogglePauseSpeaking={handleTogglePauseSpeaking}
-                  onOpenLiveVoiceOrb={handleOpenLiveVoiceOrb}
-                  isKeyboardOpen={isKeyboardOpen}
-                  hasActiveChat={false}
-                  onComposerFocusChange={setComposerFocused}
-                  onPolishPrompt={handlePolishComposerPrompt}
-                  isPolishingPrompt={isPolishingPrompt}
-                  canUndoPolish={composerUndoDraft !== null}
-                  onUndoPolish={handleUndoComposerPolish}
-                  polishPulseSeq={polishPulseSeq}
-                  autoFixOnSend={autoFixOnSend}
-                  onToggleAutoFixOnSend={handleToggleAutoFixOnSend}
-                  focusComposerSeq={focusComposerSeq}
-                  isAutoFixingBeforeSend={isAutoFixingBeforeSend}
-                  emphasizeChips={debateEmphasizeChips}
-                  onSelectEmphasizeChip={handleSelectDebateEmphasizeChip}
-                  onDismissEmphasizeChips={handleDismissDebateEmphasizeChips}
-                  enableTaskPlanning={enableTaskPlanning}
-                  onToggleTaskPlanning={setEnableTaskPlanning}
-                />
-              }
-            />
+            <motion.div
+              key="studio-empty-stage"
+              initial={prefersReducedMotion ? false : { opacity: 0 }}
+              animate={{ opacity: 1 }}
+              transition={prefersReducedMotion ? { duration: 0.01 } : { duration: 0.2, ease: EASE_OUT_EXPO }}
+              className="min-h-full w-full flex flex-col"
+              style={{ willChange: 'transform, opacity' }}
+            >
+              <StudioEmptyStage
+                coreGlowColor={activeAccentHex}
+                authError={authError}
+                composerSlot={composerDockElement}
+              />
+            </motion.div>
           ) : (
             <motion.div
               key={activeThreadId || 'active-stream'}
-              initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: 14, scale: 0.99 }}
-              animate={{ opacity: 1, y: 0, scale: 1 }}
-              exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: -8, transition: { duration: 0.15 } }}
+              initial={prefersReducedMotion ? false : { opacity: 0, y: 8 }}
+              animate={{
+                opacity: 1,
+                y: prefersReducedMotion ? 0 : spatialCamera.y,
+                x: prefersReducedMotion ? 0 : spatialCamera.x,
+                scale: prefersReducedMotion ? 1 : spatialCamera.scale,
+              }}
               transition={
                 prefersReducedMotion
-                  ? { duration: 0.14 }
-                  : { type: 'spring', stiffness: 360, damping: 32, mass: 0.8 }
+                  ? { duration: 0.08 }
+                  : { duration: 0.2, ease: EASE_OUT_EXPO }
               }
-              className="max-w-[820px] mx-auto px-3 sm:px-6 pt-3 sm:pt-6 pb-4 sm:pb-8 space-y-5 sm:space-y-8"
+              className="max-w-[820px] mx-auto px-3 sm:px-6 pt-3 sm:pt-6 pb-4 sm:pb-8 space-y-5 sm:space-y-8 origin-[50%_38%]"
               style={{ willChange: 'transform, opacity' }}
             >
               {/* Sticky In-Thread Message Content Filter Bar synced with Sidebar Full-Text Search */}
@@ -4985,40 +5176,44 @@ export default function App() {
               {streamingMsg && (
                 <motion.div
                   key={streamingMsg.id}
-                  initial={prefersReducedMotion ? false : { opacity: 0, y: 12, scale: 0.98 }}
-                  animate={{ opacity: 1, y: 0, scale: 1 }}
-                  transition={prefersReducedMotion ? { duration: 0.01 } : MESSAGE_ENTRANCE_SPRING}
-                  className={`w-full min-w-0${prefersReducedMotion ? '' : ' ultron-message-edge-sweep'}`}
+                  initial={prefersReducedMotion ? false : { opacity: 0, y: 6 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  transition={prefersReducedMotion ? { duration: 0.01 } : { duration: 0.16, ease: EASE_OUT_EXPO }}
+                  className="w-full min-w-0"
                   style={{ overflowAnchor: 'none', willChange: 'transform, opacity' }}
                 >
-                  <ThinkingBar
-                    label={streamingMsg.thinkingLabel}
-                    steps={streamingMsg.thinkingSteps}
-                    isStreaming
-                    liveStage={
-                      streamingMsg.mode === 'debate'
-                        ? streamingMsg.liveStage
-                        : streamingMsg.content
-                          ? ''
-                          : streamingMsg.liveStage && streamingMsg.liveStage !== 'Thinking…'
-                            ? streamingMsg.liveStage
-                            : preTokenStage
-                    }
-                    isDebateMode={streamingMsg.mode === 'debate'}
-                    activeReasoningIds={streamingMsg.activeReasoningIds}
-                    activeTurns={streamingMsg.activeTurns}
-                    speakingMemberId={
-                      speakingMessageId === streamingMsg.id ? speakingMemberId : null
-                    }
-                    speakingTurnId={
-                      speakingMessageId === streamingMsg.id ? speakingTurnId : null
-                    }
-                    onSpeakStep={(memberId, text, turnId) =>
-                      handleSpeakSingleStep(streamingMsg.id, memberId, text, turnId)
-                    }
-                    onStopSpeech={handleStopSpeaking}
-                    reducedMotion={prefersReducedMotion}
-                  />
+                  {(streamingMsg.mode === 'debate' ||
+                    streamingMsg.outputType !== 'chat' ||
+                    streamingMsg.thinkingSteps.length > 0) && (
+                    <ThinkingBar
+                      label={streamingMsg.thinkingLabel}
+                      steps={streamingMsg.thinkingSteps}
+                      isStreaming
+                      liveStage={
+                        streamingMsg.mode === 'debate'
+                          ? streamingMsg.liveStage
+                          : streamingMsg.content
+                            ? ''
+                            : streamingMsg.liveStage && streamingMsg.liveStage !== 'Thinking…'
+                              ? streamingMsg.liveStage
+                              : preTokenStage
+                      }
+                      isDebateMode={streamingMsg.mode === 'debate'}
+                      activeReasoningIds={streamingMsg.activeReasoningIds}
+                      activeTurns={streamingMsg.activeTurns}
+                      speakingMemberId={
+                        speakingMessageId === streamingMsg.id ? speakingMemberId : null
+                      }
+                      speakingTurnId={
+                        speakingMessageId === streamingMsg.id ? speakingTurnId : null
+                      }
+                      onSpeakStep={(memberId, text, turnId) =>
+                        handleSpeakSingleStep(streamingMsg.id, memberId, text, turnId)
+                      }
+                      onStopSpeech={handleStopSpeaking}
+                      reducedMotion={prefersReducedMotion}
+                    />
+                  )}
                   {streamingMsg.mode === 'debate' &&
                   (streamingMsg.content ||
                     streamingMsg.activeReasoningIds.includes('judge') ||
@@ -5156,72 +5351,50 @@ export default function App() {
                     />
                   ) : streamingMsg.mode !== 'debate' ? (
                     <div
-                      className="relative min-h-[82px] flex flex-col justify-between"
+                      className="relative flex flex-col"
                       style={{ overflowAnchor: 'none', contain: 'layout style' }}
                     >
-                      <AnimatePresence>
-                        {!streamingMsg.content && (
-                          <motion.div
-                            key="pre-token-status"
-                            initial={prefersReducedMotion ? false : { opacity: 0, y: 6, scale: 0.95 }}
-                            animate={{ opacity: 1, y: 0, scale: 1 }}
-                            exit={prefersReducedMotion ? undefined : { opacity: 0, scale: 0.97 }}
-                            transition={{ type: 'spring', stiffness: 420, damping: 28 }}
-                            className="absolute top-0 left-0 z-10 pointer-events-none"
-                            aria-label="Generating response"
+                      {!streamingMsg.content && (
+                        <div
+                          className="inline-flex items-center gap-2 py-1.5"
+                          role="status"
+                          aria-live="polite"
+                          aria-label="Ultron is responding"
+                        >
+                          <span
+                            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-2xl border"
+                            style={{
+                              backgroundColor: 'var(--bg-elevated)',
+                              borderColor: 'var(--border-subtle)',
+                            }}
                           >
-                            <div
-                              className="inline-flex items-center gap-2.5 px-3 h-8 min-h-[32px] rounded-full border text-xs font-medium"
-                              style={{
-                                backgroundColor: 'var(--accent-soft)',
-                                borderColor: 'var(--accent-border)',
-                                color: 'var(--text-primary)',
-                              }}
-                            >
-                              {/* Sleek orbital ring + core indicator */}
-                              <span className="relative flex h-3.5 w-3.5 items-center justify-center shrink-0">
-                                {!prefersReducedMotion && (
-                                  <span className="absolute inset-0 rounded-full ultron-orbital-ring" />
-                                )}
-                                <span className="relative inline-flex rounded-full h-1.5 w-1.5 ultron-writing-dot" />
-                              </span>
-                              <span className="inline-flex items-center h-4 overflow-hidden">
-                                <AnimatePresence mode="wait" initial={false}>
-                                  <motion.span
-                                    key={
-                                      streamingMsg.liveStage && streamingMsg.liveStage !== 'Thinking…'
-                                        ? streamingMsg.liveStage
-                                        : preTokenStage
-                                    }
-                                    initial={prefersReducedMotion ? false : { opacity: 0, y: 6 }}
-                                    animate={{ opacity: 1, y: 0 }}
-                                    exit={prefersReducedMotion ? undefined : { opacity: 0, y: -6 }}
-                                    transition={{ duration: 0.2, ease: EASE_OUT_EXPO }}
-                                    className="inline-block whitespace-nowrap leading-4"
-                                  >
-                                    {streamingMsg.liveStage && streamingMsg.liveStage !== 'Thinking…'
-                                      ? streamingMsg.liveStage
-                                      : preTokenStage}
-                                  </motion.span>
-                                </AnimatePresence>
-                              </span>
-                              {/* Crisp 3-bar micro-wave rhythm */}
-                              {!prefersReducedMotion && (
-                                <span
-                                  className="inline-flex items-end gap-[2px] h-2.5 shrink-0"
-                                  aria-hidden="true"
-                                >
-                                  <span className="w-[2px] h-full ultron-wave-bar ultron-wave-bar-1" />
-                                  <span className="w-[2px] h-full ultron-wave-bar ultron-wave-bar-2" />
-                                  <span className="w-[2px] h-full ultron-wave-bar ultron-wave-bar-3" />
-                                </span>
-                              )}
-                            </div>
-                          </motion.div>
-                        )}
-                      </AnimatePresence>
+                            {[0, 1, 2].map((dotIdx) => (
+                              <motion.span
+                                key={dotIdx}
+                                className="w-1.5 h-1.5 rounded-full"
+                                style={{ backgroundColor: 'var(--accent-primary)' }}
+                                animate={
+                                  prefersReducedMotion
+                                    ? { opacity: 0.7 }
+                                    : { opacity: [0.3, 1, 0.3], y: [0, -2.5, 0] }
+                                }
+                                transition={
+                                  prefersReducedMotion
+                                    ? { duration: 0.01 }
+                                    : {
+                                        duration: 0.9,
+                                        repeat: Infinity,
+                                        ease: 'easeInOut',
+                                        delay: dotIdx * 0.14,
+                                      }
+                                }
+                              />
+                            ))}
+                          </span>
+                        </div>
+                      )}
 
-                      <div className="min-h-[42px]">
+                      <div className="min-h-[24px]">
                         {streamingMsg.taskPlan && (
                           <TaskExecutionPanel
                             plan={
@@ -5453,7 +5626,6 @@ export default function App() {
               <div ref={chatBottomRef} />
             </motion.div>
           )}
-          </AnimatePresence>
         </div>
 
         {/* Floating Jump-to-Latest Button when scrolled away from AI response */}
@@ -5544,80 +5716,36 @@ export default function App() {
           )}
         </AnimatePresence>
 
-        {/* Active Conversation Bottom Cyber-Glass Composer Dock (Front page renders CommandDock in the center stage) */}
+        {/* Bottom Studio Composer Dock — Shown in Active Chat Workspace */}
         {!showWelcome && (
           <motion.div
-            className="relative z-10"
-            initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: 18, scale: 0.98 }}
+            className="relative z-10 shrink-0"
+            initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: 14, scale: 0.985 }}
             animate={{ opacity: 1, y: 0, scale: 1 }}
             transition={
               prefersReducedMotion
-                ? { duration: 0.14 }
-                : { duration: 0.32, delay: 0.08, ease: EASE_OUT_EXPO }
+                ? { duration: 0.12 }
+                : { duration: 0.28, delay: 0.04, ease: EASE_OUT_EXPO }
             }
           >
-            <CommandDock
-              user={user}
-              input={input}
-              onInputChange={handleComposerInputChange}
-              mode={mode}
-              onModeChange={setMode}
-              outputType={outputType}
-              onOutputTypeChange={setOutputType}
-              preferSvgDiagram={preferSvgDiagram}
-              onTogglePreferSvgDiagram={handleTogglePreferSvgDiagram}
-              imageStyle={imageStyle}
-              onImageStyleChange={setImageStyle}
-              imageAspectRatio={imageAspectRatio}
-              onImageAspectRatioChange={setImageAspectRatio}
-              videoMotion={videoMotion}
-              onVideoMotionChange={setVideoMotion}
-              videoAspectRatio={videoAspectRatio}
-              onVideoAspectRatioChange={setVideoAspectRatio}
-              autoEnhancePrompt={autoEnhancePrompt}
-              onToggleAutoEnhancePrompt={setAutoEnhancePrompt}
-              activeRoleName={activeRole.name}
-              enabledSkillsCount={enabledSkills.length}
-              attachments={attachments}
-              onAddAttachment={handleAddDockAttachment}
-              onRemoveAttachment={handleRemoveDockAttachment}
-              onOpenDrawer={handleOpenDockDrawer}
-              onOpenStudyPack={handleOpenDockStudyPack}
-              isGenerating={isBusyGenerating}
-              onSend={handleComposerSend}
-              onStop={handleStop}
-              autoVoiceMode={settings.autoVoiceMode}
-              onChangeAutoVoiceMode={handleChangeDockAutoVoiceMode}
-              webSearchMode={webSearchMode}
-              onChangeWebSearchMode={setWebSearchMode}
-              preferredTone={settings.preferredTone}
-              onChangePreferredTone={handleChangeDockPreferredTone}
-              isSpeaking={Boolean(speakingMessageId)}
-              isSpeechPaused={speechPlaybackState === 'paused'}
-              onStopSpeaking={handleStopSpeaking}
-              onTogglePauseSpeaking={handleTogglePauseSpeaking}
-              onOpenLiveVoiceOrb={handleOpenLiveVoiceOrb}
-              isKeyboardOpen={isKeyboardOpen}
-              hasActiveChat={!showWelcome}
-              onComposerFocusChange={setComposerFocused}
-              onPolishPrompt={handlePolishComposerPrompt}
-              isPolishingPrompt={isPolishingPrompt}
-              canUndoPolish={composerUndoDraft !== null}
-              onUndoPolish={handleUndoComposerPolish}
-              polishPulseSeq={polishPulseSeq}
-              autoFixOnSend={autoFixOnSend}
-              onToggleAutoFixOnSend={handleToggleAutoFixOnSend}
-              focusComposerSeq={focusComposerSeq}
-              isAutoFixingBeforeSend={isAutoFixingBeforeSend}
-              emphasizeChips={debateEmphasizeChips}
-              onSelectEmphasizeChip={handleSelectDebateEmphasizeChip}
-              onDismissEmphasizeChips={handleDismissDebateEmphasizeChips}
-              enableTaskPlanning={enableTaskPlanning}
-              onToggleTaskPlanning={setEnableTaskPlanning}
-            />
+            {composerDockElement}
           </motion.div>
         )}
       </main>
+
+      {/* Third Studio Pane: Collapsible Right File Explorer (Hidden on Minimal Homepage) */}
+      <RightContextPanel
+        isOpen={!showWelcome && rightPanelOpen}
+        onToggleOpen={handleToggleRightPanel}
+        attachments={attachments}
+        onAttachFolderContext={handleAttachFolderContext}
+        onRemoveAttachment={handleRemoveDockAttachment}
+        onInspectFolderFocus={handleInspectFolderFocus}
+        onAskAboutFile={handleAskAboutWorkspaceFile}
+        estimatedContextTokens={estimatedContextTokens}
+        maxContextTokens={128000}
+        activeModelLabel={activeModelLabel}
+      />
 
       {/* Studio Slide-Over Drawers */}
       <Drawers
@@ -5649,11 +5777,15 @@ export default function App() {
         activeMessages={activeMessages}
       />
 
-      {/* Settings Studio Modal (5 Themes, Avatar & Voice, Personal Intelligence, Public Links, Help) */}
+      {/* Settings Modal (Light/Dark Appearance, AI Model, Avatar & Voice, Personal Intelligence, Links, Help) */}
       <SettingsModal
         isOpen={settingsOpen}
         initialTab={settingsInitialTab}
         onClose={() => setSettingsOpen(false)}
+        appearance={appearance}
+        onChangeAppearance={handleChangeAppearance}
+        selectedModelId={selectedModelId}
+        onSelectModel={handleSelectStudioModel}
         settings={settings}
         onUpdateSettings={handleUpdateSettings}
         threads={threads}
@@ -5683,7 +5815,7 @@ export default function App() {
       {/* Public Share Privacy Guard & Expiry Modal (FEAT-09) */}
       <ShareGuardModal
         open={shareGuardOpen}
-        threadTitle={activeThread?.title || 'Ultron AI Conversation'}
+        threadTitle={activeThread?.title || 'ULTRON A.I. Conversation'}
         messages={activeMessages}
         existingShare={existingActiveShare}
         onPublish={async ({ redactPii, expiry }) => {
@@ -5746,10 +5878,9 @@ export default function App() {
           [...activeMessages].reverse().find((m) => m.sender === 'assistant')?.content ||
           ''
         }
-        coreGlowColor={settings.coreGlowColor}
+        coreGlowColor={activeAccentHex}
       />
     </div>
-      </LayoutGroup>
     </MotionConfig>
   );
 }

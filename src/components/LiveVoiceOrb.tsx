@@ -359,6 +359,9 @@ export const LiveVoiceOrb: React.FC<LiveVoiceOrbProps> = ({
     }
   }, [clearTimers, stopAmplitudeMeter]);
 
+  const onSubmitVoicePromptRef = useRef(onSubmitVoicePrompt);
+  onSubmitVoicePromptRef.current = onSubmitVoicePrompt;
+
   const submitVoiceTurn = useCallback(
     (rawText: string) => {
       const cleaned = sanitizeSpokenTranscript(rawText);
@@ -372,10 +375,10 @@ export const LiveVoiceOrb: React.FC<LiveVoiceOrbProps> = ({
       setTranscript('');
       setLastSentPrompt(cleaned);
       setPhase('sending');
-      setStatusMessage('Sending to Ultron AI…');
-      onSubmitVoicePrompt(cleaned);
+      setStatusMessage('Sending to ULTRON A.I.…');
+      onSubmitVoicePromptRef.current(cleaned);
     },
-    [cleanup, onSubmitVoicePrompt],
+    [cleanup],
   );
 
   const startAudioFallback = useCallback(async () => {

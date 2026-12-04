@@ -1,4 +1,4 @@
-import { useEffect, useState, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
+import { useCallback, useEffect, useRef, useState, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
 import type { User } from 'firebase/auth';
 import {
   ensureUserProfile,
@@ -55,6 +55,9 @@ export function useWorkspacePersistence({
   onAccountSwitchReset,
 }: UseWorkspacePersistenceParams) {
   const [storageWarning, setStorageWarning] = useState<string | null>(null);
+  const onAccountSwitchResetRef = useRef(onAccountSwitchReset);
+  onAccountSwitchResetRef.current = onAccountSwitchReset;
+  const dismissStorageWarning = useCallback(() => setStorageWarning(null), []);
 
   useEffect(() => {
     return subscribeStorageWarning((warning) => {
@@ -108,7 +111,7 @@ export function useWorkspacePersistence({
       setCustomRoles([]);
       setSavedSkills([]);
       setPublicShares([]);
-      onAccountSwitchReset();
+      onAccountSwitchResetRef.current();
     }
 
     let cancelled = false;
@@ -163,11 +166,10 @@ export function useWorkspacePersistence({
     setBuiltInSkillStates,
     setSettings,
     setPublicShares,
-    onAccountSwitchReset,
   ]);
 
   return {
     storageWarning,
-    dismissStorageWarning: () => setStorageWarning(null),
+    dismissStorageWarning,
   };
 }

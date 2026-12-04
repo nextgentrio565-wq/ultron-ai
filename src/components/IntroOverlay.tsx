@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef } from 'react';
 import { motion, useReducedMotion } from 'motion/react';
-import { UltronEmblem } from './UltronEmblem';
+import { UltronLogo } from './UltronLogo';
 import { EASE_OUT_EXPO } from '../lib/motionPresets';
 
 interface IntroOverlayProps {
@@ -175,7 +175,7 @@ export const IntroOverlay: React.FC<IntroOverlayProps> = ({
             className="relative z-10 flex items-center justify-center"
             style={{ willChange: 'transform, opacity' }}
           >
-            <UltronEmblem size="lg" glowColor={accent} />
+            <UltronLogo size="lg" glowColor={accent} interactive={false} />
           </motion.div>
         </div>
 

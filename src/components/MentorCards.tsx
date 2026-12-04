@@ -1,5 +1,5 @@
-import React, { useMemo, useState } from 'react';
-import { motion } from 'motion/react';
+import React, { useId, useMemo, useState } from 'react';
+import { AnimatePresence, LayoutGroup, motion } from 'motion/react';
 import { ArrowRight, Check, SlidersHorizontal, Sparkles, Target } from 'lucide-react';
 import {
   formatClarificationFollowUp,
@@ -32,8 +32,9 @@ export const GoalHighlightCard: React.FC<GoalHighlightCardProps> = React.memo(
     return (
       <motion.section
         aria-label={data.eyebrow}
-        initial={reducedMotion ? false : { opacity: 0, y: 6, scale: 0.99 }}
+        initial={reducedMotion ? false : { opacity: 0, y: 10, scale: 0.985 }}
         animate={{ opacity: 1, y: 0, scale: 1 }}
+        whileHover={reducedMotion ? undefined : { y: -1.5 }}
         transition={{ duration: 0.24, ease: CARD_EASE }}
         className="my-4 relative overflow-hidden rounded-2xl border px-4 py-3.5 sm:px-5 sm:py-4"
         style={{
@@ -113,6 +114,7 @@ export const InteractiveClarifyCard: React.FC<InteractiveClarifyCardProps> = Rea
       return defaults;
     }, [data.questions]);
 
+    const cardUid = useId();
     const [selections, setSelections] = useState<Record<string, string>>(initialSelections);
     const [submitted, setSubmitted] = useState(false);
 
@@ -177,18 +179,25 @@ export const InteractiveClarifyCard: React.FC<InteractiveClarifyCardProps> = Rea
               </p>
             )}
           </div>
-          {submitted && (
-            <span
-              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium shrink-0"
-              style={{
-                backgroundColor: 'var(--accent-soft)',
-                color: 'var(--accent-primary)',
-              }}
-            >
-              <Check className="w-3 h-3" />
-              Sent
-            </span>
-          )}
+          <AnimatePresence>
+            {submitted && (
+              <motion.span
+                key="clarify-sent-badge"
+                initial={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.8 }}
+                animate={{ opacity: 1, scale: 1 }}
+                exit={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.8 }}
+                transition={{ type: 'spring', stiffness: 460, damping: 28 }}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium shrink-0"
+                style={{
+                  backgroundColor: 'var(--accent-soft)',
+                  color: 'var(--accent-primary)',
+                }}
+              >
+                <Check className="w-3 h-3" />
+                Sent
+              </motion.span>
+            )}
+          </AnimatePresence>
         </div>
 
         {/* Questions & tappable radio options */}
@@ -213,77 +222,92 @@ export const InteractiveClarifyCard: React.FC<InteractiveClarifyCardProps> = Rea
                   <span>{q.question}</span>
                 </legend>
 
-                <div
-                  role="radiogroup"
-                  aria-label={q.question}
-                  className={`grid gap-2 ${
-                    hasLongOption || q.options.length === 3
-                      ? 'grid-cols-1 sm:grid-cols-2'
-                      : 'grid-cols-1 sm:grid-cols-2'
-                  }`}
-                >
-                  {q.options.map((opt) => {
-                    const isSelected = activeValue === opt;
-                    return (
-                      <motion.button
-                        key={opt}
-                        type="button"
-                        role="radio"
-                        aria-checked={isSelected}
-                        disabled={disabled}
-                        onClick={() => handleSelect(q.id, opt)}
-                        whileTap={
-                          reducedMotion || disabled ? undefined : { scale: 0.985 }
-                        }
-                        transition={{ duration: 0.14 }}
-                        className="group relative flex items-center gap-2.5 w-full text-left px-3 py-2.5 rounded-xl border text-[13px] leading-snug transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
-                        style={{
-                          backgroundColor: isSelected
-                            ? 'var(--accent-soft)'
-                            : 'var(--bg-surface)',
-                          borderColor: isSelected
-                            ? 'var(--accent-border)'
-                            : 'var(--border-subtle)',
-                          color: isSelected
-                            ? 'var(--text-primary)'
-                            : 'var(--text-secondary)',
-                        }}
-                      >
-                        {/* Custom animated radio indicator */}
-                        <span
-                          className="relative flex items-center justify-center w-4 h-4 rounded-full border shrink-0 transition-colors"
+                <LayoutGroup id={`${cardUid}-${q.id}`} inherit={false}>
+                  <div
+                    role="radiogroup"
+                    aria-label={q.question}
+                    className={`grid gap-2 ${
+                      hasLongOption || q.options.length === 3
+                        ? 'grid-cols-1 sm:grid-cols-2'
+                        : 'grid-cols-1 sm:grid-cols-2'
+                    }`}
+                  >
+                    {q.options.map((opt) => {
+                      const isSelected = activeValue === opt;
+                      return (
+                        <motion.button
+                          key={opt}
+                          type="button"
+                          role="radio"
+                          aria-checked={isSelected}
+                          disabled={disabled}
+                          onClick={() => handleSelect(q.id, opt)}
+                          whileHover={
+                            reducedMotion || disabled ? undefined : { x: 2 }
+                          }
+                          whileTap={
+                            reducedMotion || disabled ? undefined : { scale: 0.98 }
+                          }
+                          transition={{ duration: 0.14 }}
+                          className="group relative flex items-center gap-2.5 w-full text-left px-3 py-2.5 rounded-xl border text-[13px] leading-snug transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
                           style={{
-                            borderColor: isSelected
-                              ? 'var(--accent-primary)'
-                              : 'var(--border-strong)',
-                            backgroundColor: isSelected
-                              ? 'transparent'
-                              : 'transparent',
+                            backgroundColor: 'var(--bg-surface)',
+                            borderColor: 'var(--border-subtle)',
+                            color: isSelected
+                              ? 'var(--text-primary)'
+                              : 'var(--text-secondary)',
                           }}
                         >
-                          <motion.span
-                            initial={false}
-                            animate={{
-                              scale: isSelected ? 1 : 0,
-                              opacity: isSelected ? 1 : 0,
-                            }}
-                            transition={
-                              reducedMotion
-                                ? { duration: 0 }
-                                : { type: 'spring', stiffness: 520, damping: 30 }
-                            }
-                            className="w-2 h-2 rounded-full"
-                            style={{ backgroundColor: 'var(--accent-primary)' }}
-                          />
-                        </span>
+                          {isSelected && (
+                            <motion.span
+                              layoutId={`clarify-opt-${cardUid}-${q.id}`}
+                              transition={
+                                reducedMotion
+                                  ? { duration: 0.08 }
+                                  : { type: 'spring', stiffness: 460, damping: 32 }
+                              }
+                              className="absolute inset-0 rounded-xl border pointer-events-none"
+                              style={{
+                                backgroundColor: 'var(--accent-soft)',
+                                borderColor: 'var(--accent-border)',
+                              }}
+                            />
+                          )}
 
-                        <span className={isSelected ? 'font-medium' : 'font-normal'}>
-                          {opt}
-                        </span>
-                      </motion.button>
-                    );
-                  })}
-                </div>
+                          {/* Custom animated radio indicator */}
+                          <span
+                            className="relative z-10 flex items-center justify-center w-4 h-4 rounded-full border shrink-0 transition-colors"
+                            style={{
+                              borderColor: isSelected
+                                ? 'var(--accent-primary)'
+                                : 'var(--border-strong)',
+                              backgroundColor: 'transparent',
+                            }}
+                          >
+                            <motion.span
+                              initial={false}
+                              animate={{
+                                scale: isSelected ? 1 : 0,
+                                opacity: isSelected ? 1 : 0,
+                              }}
+                              transition={
+                                reducedMotion
+                                  ? { duration: 0 }
+                                  : { type: 'spring', stiffness: 520, damping: 28 }
+                              }
+                              className="w-2 h-2 rounded-full"
+                              style={{ backgroundColor: 'var(--accent-primary)' }}
+                            />
+                          </span>
+
+                          <span className={`relative z-10 ${isSelected ? 'font-medium' : 'font-normal'}`}>
+                            {opt}
+                          </span>
+                        </motion.button>
+                      );
+                    })}
+                  </div>
+                </LayoutGroup>
               </fieldset>
             );
           })}

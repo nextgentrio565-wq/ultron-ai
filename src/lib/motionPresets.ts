@@ -23,6 +23,34 @@ export const TAB_SPRING: Transition = {
   mass: 0.75,
 };
 
+/** Spatial camera zoom-in & graceful workspace pull-back settle spring */
+export const SPATIAL_CAMERA_SPRING: Transition = {
+  type: 'spring',
+  stiffness: 120,
+  damping: 22,
+  mass: 0.92,
+};
+
+export const STAGGER_LIST_VARIANTS: Variants = {
+  hidden: { opacity: 0 },
+  visible: {
+    opacity: 1,
+    transition: {
+      staggerChildren: 0.04,
+      delayChildren: 0.02,
+    },
+  },
+};
+
+export const STAGGER_ITEM_VARIANTS: Variants = {
+  hidden: { opacity: 0, x: -6 },
+  visible: {
+    opacity: 1,
+    x: 0,
+    transition: { duration: 0.22, ease: EASE_PANEL },
+  },
+};
+
 export const TACTILE_HOVER = { scale: 1.02 };
 export const TACTILE_TAP = { scale: 0.97 };
 export const TACTILE_TRANSITION: Transition = {
