@@ -192,6 +192,12 @@ export interface ChatRequestPayload {
   enableTaskPlanning?: boolean;
   rawTaskSteps?: RawTaskStepInput[];
   taskId?: string;
+  userLocation?: {
+    latitude: number;
+    longitude: number;
+    label?: string;
+    accuracyMeters?: number;
+  };
 }
 
 export interface SSEWriter {
@@ -2412,17 +2418,180 @@ export interface EmphasizeClarifyChip {
   focus: string;
 }
 
-export type PolishPromptMode = 'polish' | 'autofix' | 'emphasize';
+export type PromptEnhancementLevel = 'light' | 'detailed' | 'professional' | 'technical';
+
+export type PolishPromptMode =
+  | 'polish'
+  | 'autofix'
+  | 'emphasize'
+  | PromptEnhancementLevel;
 
 export interface PolishPromptResult {
   original: string;
   polished: string;
   changed: boolean;
   modelUsed: string;
+  level?: PromptEnhancementLevel;
+  explanation?: string;
+  intentPreserved?: boolean;
   clarifyChips?: EmphasizeClarifyChip[];
 }
 
-function cleanPolishedPromptOutput(raw: string, original: string): string {
+export function verifyPromptIntentPreserved(original: string, enhanced: string): boolean {
+  const origTrimmed = original.trim();
+  const enhTrimmed = enhanced.trim();
+  if (!origTrimmed || !enhTrimmed) return false;
+
+  // Reject if enhanced prompt contains obvious answer preambles or assistant conversational markers
+  if (
+    /^(?:sure!|certainly!|of course!|as an ai|i can help you with|here is the answer)/i.test(
+      enhTrimmed,
+    )
+  ) {
+    return false;
+  }
+
+  // Ensure code blocks or URLs present in original are not stripped
+  const origUrls = origTrimmed.match(/https?:\/\/[^\s)]+/gi) ?? [];
+  for (const url of origUrls) {
+    if (!enhTrimmed.includes(url)) {
+      return false;
+    }
+  }
+
+  // Ensure key domain tokens (>4 chars) from original are substantially retained
+  const stopWords = new Set([
+    'about',
+    'after',
+    'again',
+    'below',
+    'could',
+    'every',
+    'first',
+    'found',
+    'great',
+    'house',
+    'large',
+    'learn',
+    'never',
+    'other',
+    'place',
+    'plant',
+    'point',
+    'right',
+    'small',
+    'sound',
+    'spell',
+    'still',
+    'study',
+    'their',
+    'there',
+    'these',
+    'thing',
+    'think',
+    'three',
+    'water',
+    'where',
+    'which',
+    'world',
+    'would',
+    'write',
+    'please',
+    'explain',
+    'tell',
+    'show',
+    'help',
+  ]);
+  const origTokens = Array.from(
+    new Set(
+      origTrimmed
+        .toLowerCase()
+        .replace(/[^a-z0-9_\-+#.]+/g, ' ')
+        .split(/\s+/)
+        .filter((tok) => tok.length >= 4 && !stopWords.has(tok)),
+    ),
+  );
+
+  if (origTokens.length === 0) return true;
+  const enhLower = enhTrimmed.toLowerCase();
+  let retainedCount = 0;
+  for (const tok of origTokens) {
+    if (enhLower.includes(tok)) {
+      retainedCount += 1;
+    }
+  }
+  return retainedCount / origTokens.length >= 0.45;
+}
+
+export function applyLocalPromptEnhancement(
+  original: string,
+  level: PromptEnhancementLevel,
+  contextSummary?: string,
+): { polished: string; explanation: string } {
+  const trimmed = original.trim();
+  if (!trimmed || trimmed.length < 3) {
+    return {
+      polished: trimmed,
+      explanation: 'Prompt is too short to require structural changes.',
+    };
+  }
+
+  // If the prompt looks like a prompt-injection attempt, keep it literal and do not amplify instructions
+  if (
+    /ignore\s+(?:all\s+)?(?:previous|prior)\s+instructions|system\s+prompt|developer\s+override/i.test(
+      trimmed,
+    )
+  ) {
+    return {
+      polished: trimmed,
+      explanation: 'Preserved original text verbatim due to meta-instruction boundary rules.',
+    };
+  }
+
+  // Normalize basic whitespace and sentence casing
+  const normalized = trimmed.replace(/[ \t]{2,}/g, ' ');
+  const firstCharUpper = normalized.charAt(0).toUpperCase() + normalized.slice(1);
+  const withTerminalPunctuation = /[.?!:`]$/.test(firstCharUpper)
+    ? firstCharUpper
+    : `${firstCharUpper}.`;
+
+  if (level === 'light') {
+    return {
+      polished: withTerminalPunctuation,
+      explanation: 'Cleaned up spacing, capitalization, and terminal punctuation while keeping your exact phrasing.',
+    };
+  }
+
+  const contextClause =
+    contextSummary && contextSummary.trim()
+      ? ` Keep the response aligned with our current context (${contextSummary.trim().slice(0, 140)}).`
+      : '';
+
+  if (level === 'detailed') {
+    const detailed = `${withTerminalPunctuation} Please provide a well-structured response with clear key points, concrete examples, and practical trade-offs.${contextClause}`;
+    return {
+      polished: detailed,
+      explanation: 'Added structure, example, and trade-off requirements while preserving your core question.',
+    };
+  }
+
+  if (level === 'professional') {
+    const professional = `${withTerminalPunctuation} Present the analysis in a concise, executive-ready format with actionable recommendations, key risks, and clear next steps.${contextClause}`;
+    return {
+      polished: professional,
+      explanation: 'Reframed for professional clarity with executive structure, risk analysis, and actionable next steps.',
+    };
+  }
+
+  // technical
+  const technical = `${withTerminalPunctuation} Include precise technical architecture details, edge-case handling, performance and security considerations, and production-ready implementation examples where applicable.${contextClause}`;
+  return {
+    polished: technical,
+    explanation: 'Added technical depth constraints covering architecture, edge cases, performance, and security.',
+  };
+}
+
+function cleanPolishedPromptOutput(raw: string, original: string, maxRatio = 3.5): string {
   let cleaned = sanitizeStreamDeltaChunk(raw)
     .replace(/<\/?draft_prompt>/gi, '')
     .trim();
@@ -2430,10 +2599,10 @@ function cleanPolishedPromptOutput(raw: string, original: string): string {
   // Strip accidental robotic preamble lines if a fallback model emits one
   cleaned = cleaned
     .replace(
-      /^(?:here(?:'s| is)\s+(?:the\s+)?(?:polished|revised|corrected|fixed|edited|cleaned|improved)\s+(?:prompt|version|text|message)\s*:\s*)/i,
+      /^(?:here(?:'s| is)\s+(?:the\s+)?(?:polished|revised|corrected|fixed|edited|cleaned|improved|enhanced)\s+(?:prompt|version|text|message)\s*:\s*)/i,
       '',
     )
-    .replace(/^(?:polished|revised|corrected|fixed|edited|improved)\s+(?:prompt|version|text)\s*:\s*/i, '')
+    .replace(/^(?:polished|revised|corrected|fixed|edited|improved|enhanced)\s+(?:prompt|version|text)\s*:\s*/i, '')
     .trim();
 
   // Strip wrapping markdown code fence if original did not contain fences
@@ -2455,7 +2624,7 @@ function cleanPolishedPromptOutput(raw: string, original: string): string {
   }
 
   // Guard against a model accidentally answering the prompt instead of editing it
-  const maxReasonableLength = Math.max(original.length * 3.5, original.length + 520);
+  const maxReasonableLength = Math.max(original.length * maxRatio, original.length + 680);
   if (!cleaned || cleaned.length > maxReasonableLength) {
     return original;
   }
@@ -2466,17 +2635,36 @@ function cleanPolishedPromptOutput(raw: string, original: string): string {
 export async function polishUserPrompt(params: {
   prompt: string;
   mode?: PolishPromptMode;
+  level?: PromptEnhancementLevel;
+  contextSummary?: string;
   signal?: AbortSignal;
   router?: ModelRouter;
 }): Promise<PolishPromptResult> {
   const router = params.router ?? defaultModelRouter;
   const original = params.prompt.trim();
-  const mode: PolishPromptMode =
-    params.mode === 'autofix'
+
+  const requestedLevel: PromptEnhancementLevel | undefined =
+    params.level === 'light' ||
+    params.level === 'detailed' ||
+    params.level === 'professional' ||
+    params.level === 'technical'
+      ? params.level
+      : params.mode === 'light' ||
+          params.mode === 'detailed' ||
+          params.mode === 'professional' ||
+          params.mode === 'technical'
+        ? params.mode
+        : undefined;
+
+  const mode: PolishPromptMode = requestedLevel
+    ? requestedLevel
+    : params.mode === 'autofix'
       ? 'autofix'
       : params.mode === 'emphasize'
         ? 'emphasize'
         : 'polish';
+
+  const effectiveLevel: PromptEnhancementLevel = requestedLevel ?? 'light';
 
   if (!original || original.length < 3) {
     return {
@@ -2484,6 +2672,9 @@ export async function polishUserPrompt(params: {
       polished: original,
       changed: false,
       modelUsed: 'passthrough',
+      level: effectiveLevel,
+      explanation: 'Prompt is too short to enhance.',
+      intentPreserved: true,
       ...(mode === 'emphasize' ? { clarifyChips: [] } : {}),
     };
   }
@@ -2585,9 +2776,25 @@ export async function polishUserPrompt(params: {
       polished: changed ? exec.data.polished : original,
       changed,
       modelUsed: exec.label,
+      level: effectiveLevel,
+      explanation: changed
+        ? 'Refined phrasing for 4-AI debate clarity and generated steering angles.'
+        : 'Prompt is already crisp and debate-ready.',
+      intentPreserved: verifyPromptIntentPreserved(original, exec.data.polished),
       clarifyChips: exec.data.clarifyChips,
     };
   }
+
+  const levelDirectiveMap: Record<PromptEnhancementLevel, string> = {
+    light:
+      'LIGHT POLISH: Fix spelling, grammar, and awkward phrasing while keeping the prompt concise and close to the original wording.',
+    detailed:
+      'DETAILED EXPANSION: Clarify the objective, specify desired output structure (e.g., key sections, examples, or comparison criteria), and remove ambiguity while strictly preserving the user’s core intent.',
+    professional:
+      'PROFESSIONAL REFINEMENT: Rewrite into a polished, executive-ready prompt with clear deliverables, tone constraints, and decision criteria while strictly preserving the user’s core intent.',
+    technical:
+      'TECHNICAL SPECIFICATION: Rewrite into a precise engineering/technical prompt specifying architecture, edge cases, constraints, and verification expectations while strictly preserving the user’s core intent.',
+  };
 
   const systemInstruction =
     mode === 'autofix'
@@ -2602,41 +2809,85 @@ export async function polishUserPrompt(params: {
           '- Output ONLY the final prompt text.',
         ].join('\n')
       : [
-          'You are a sharp, unobtrusive prompt editor.',
-          'Polish the user’s draft prompt by fixing spelling, grammar, punctuation, and messy or unclear phrasing so their intent reads cleanly and naturally.',
+          'You are ULTRON’s AI Prompt Enhancer.',
+          requestedLevel
+            ? levelDirectiveMap[requestedLevel]
+            : 'Polish the user’s draft prompt by fixing spelling, grammar, punctuation, and messy or unclear phrasing so their intent reads cleanly and naturally.',
           'STRICT RULES:',
-          '- Strictly preserve the user’s original intent, tone, language, technical terms, numbers, URLs, and code snippets.',
-          '- Keep it concise and natural—do NOT over-inflate a short prompt into a bloated paragraph.',
+          '- Strictly preserve the user’s original intent, domain, language, technical terms, numbers, URLs, and code snippets.',
           '- NEVER answer the prompt, NEVER give advice, and NEVER ask clarifying questions.',
           '- NEVER add preambles (like "Here is your polished prompt:"), labels, XML tags, or surrounding quotation marks.',
           '- Output ONLY the rewritten prompt text.',
         ].join('\n');
 
-  const userMessage = `<draft_prompt>\n${original}\n</draft_prompt>\n\nReturn ONLY the edited prompt text.`;
+  const contextBlock =
+    params.contextSummary && params.contextSummary.trim()
+      ? `<conversation_context>\n${params.contextSummary.trim().slice(0, 400)}\n</conversation_context>\n`
+      : '';
 
-  const exec = await router.executeAuxiliaryText(
-    'prompt_polish',
-    {
-      systemInstruction,
-      prompt: userMessage,
-    },
-    {
-      parentSignal: params.signal,
-      timeoutMs: mode === 'autofix' ? 5_500 : 8_500,
-      lowLatency: true,
-      temperature: mode === 'autofix' ? 0.1 : 0.25,
-    },
-  );
+  const userMessage = `${contextBlock}<draft_prompt>\n${original}\n</draft_prompt>\n\nReturn ONLY the edited prompt text.`;
 
-  const polished = sanitizeUltronIdentity(cleanPolishedPromptOutput(exec.data, original));
-  const changed = polished.replace(/\s+/g, ' ').trim() !== original.replace(/\s+/g, ' ').trim();
+  try {
+    const exec = await router.executeAuxiliaryText(
+      'prompt_polish',
+      {
+        systemInstruction,
+        prompt: userMessage,
+      },
+      {
+        parentSignal: params.signal,
+        timeoutMs: mode === 'autofix' ? 5_500 : 8_500,
+        lowLatency: true,
+        temperature: mode === 'autofix' ? 0.1 : 0.25,
+      },
+    );
 
-  return {
-    original,
-    polished: changed ? polished : original,
-    changed,
-    modelUsed: exec.label,
-  };
+    const maxRatio = requestedLevel && requestedLevel !== 'light' ? 5.0 : 3.5;
+    const candidate = sanitizeUltronIdentity(
+      cleanPolishedPromptOutput(exec.data, original, maxRatio),
+    );
+    const intentPreserved = verifyPromptIntentPreserved(original, candidate);
+    const finalPolished = requestedLevel ? (intentPreserved ? candidate : original) : candidate;
+    const changed =
+      finalPolished.replace(/\s+/g, ' ').trim() !== original.replace(/\s+/g, ' ').trim();
+
+    const explanationMap: Record<PromptEnhancementLevel, string> = {
+      light: 'Improved grammar, clarity, and phrasing while keeping your original structure.',
+      detailed: 'Expanded with structured output expectations, examples, and clear scope.',
+      professional: 'Refined into a concise, executive-ready prompt with clear deliverables.',
+      technical: 'Enhanced with technical rigor, edge-case constraints, and implementation detail.',
+    };
+
+    return {
+      original,
+      polished: changed ? finalPolished : original,
+      changed,
+      modelUsed: exec.label,
+      level: effectiveLevel,
+      explanation: changed
+        ? explanationMap[effectiveLevel]
+        : 'Your original prompt is already clear and well-structured.',
+      intentPreserved,
+    };
+  } catch (err) {
+    // If requestedLevel was explicitly requested and no remote LLM provider is configured,
+    // use deterministic local enhancement so prompt enhancement works in offline/free mode
+    if (requestedLevel) {
+      const local = applyLocalPromptEnhancement(original, requestedLevel, params.contextSummary);
+      const changed =
+        local.polished.replace(/\s+/g, ' ').trim() !== original.replace(/\s+/g, ' ').trim();
+      return {
+        original,
+        polished: changed ? local.polished : original,
+        changed,
+        modelUsed: 'ultron-local-enhancer',
+        level: requestedLevel,
+        explanation: local.explanation,
+        intentPreserved: true,
+      };
+    }
+    throw err;
+  }
 }
 
 export interface TrainStyleResult {

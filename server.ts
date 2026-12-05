@@ -27,6 +27,7 @@ import {
   type PersonalIntelligenceContext,
   type PolishPromptMode,
   polishUserPrompt,
+  type PromptEnhancementLevel,
   type RawTaskStepInput,
   reflectAndEvolveMemory,
   runNormalMode,
@@ -55,6 +56,14 @@ import {
   redactSensitiveSecrets,
 } from './server/ledger.ts';
 import {
+  detectLocationIntent,
+  executePlacesSearchWithFallback,
+  executeRouteCalculationWithFallback,
+  getActiveMapsProviderConfig,
+  type MapPayload,
+  resolveConversationalMapPayload,
+} from './server/mapsService.ts';
+import {
   type ResolvedMediaAsset,
   resolveMediaAssetPath,
 } from './server/mediaStore.ts';
@@ -63,6 +72,10 @@ import type {
   ApprovedModelHealthReport,
   ModelVerificationProbeSummary,
 } from './server/providers/types.ts';
+import {
+  discoverApprovedSkills,
+  inspectSkillPackage,
+} from './server/skillRegistry.ts';
 import {
   analyzeSkillInjectionRisk,
   safeFetchText,
@@ -590,12 +603,54 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
     );
 
     let sseWriteFailed = false;
+    let userLocation:
+      | {
+          latitude: number;
+          longitude: number;
+          label?: string;
+          accuracyMeters?: number;
+        }
+      | undefined;
+    if (body.userLocation && typeof body.userLocation === 'object' && !Array.isArray(body.userLocation)) {
+      const rawLoc = body.userLocation as Record<string, unknown>;
+      const lat = typeof rawLoc.latitude === 'number' ? rawLoc.latitude : Number(rawLoc.latitude);
+      const lng = typeof rawLoc.longitude === 'number' ? rawLoc.longitude : Number(rawLoc.longitude);
+      if (Number.isFinite(lat) && Number.isFinite(lng) && lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180) {
+        userLocation = {
+          latitude: lat,
+          longitude: lng,
+          ...(typeof rawLoc.label === 'string' && rawLoc.label.trim()
+            ? { label: rawLoc.label.trim().slice(0, 140) }
+            : {}),
+          ...(typeof rawLoc.accuracyMeters === 'number' && Number.isFinite(rawLoc.accuracyMeters)
+            ? { accuracyMeters: Math.max(0, rawLoc.accuracyMeters) }
+            : {}),
+        };
+      }
+    }
+
+    let resolvedMapPayload: MapPayload | null = null;
     const writer = {
       send: (event: string, data: unknown) => {
         if (sseWriteFailed || res.writableEnded || res.destroyed || guard.signal.aborted) {
           return;
         }
         try {
+          if (
+            resolvedMapPayload &&
+            (event === 'trace' || event === 'done') &&
+            data &&
+            typeof data === 'object' &&
+            !Array.isArray(data)
+          ) {
+            res.write(
+              `event: ${event}\ndata: ${JSON.stringify({
+                ...(data as Record<string, unknown>),
+                mapPayload: resolvedMapPayload,
+              })}\n\n`,
+            );
+            return;
+          }
           res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
         } catch {
           sseWriteFailed = true;
@@ -620,9 +675,29 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
       enableTaskPlanning: body.enableTaskPlanning === true,
       rawTaskSteps,
       taskId: typeof body.taskId === 'string' && body.taskId.trim() ? body.taskId.trim().slice(0, 128) : undefined,
+      userLocation,
     };
 
     try {
+      // Conversational Location & Maps Intelligence: resolve structured places/route before streaming text
+      if (detectLocationIntent(prompt).isLocationQuery) {
+        try {
+          const geoCoords = userLocation
+            ? { lat: userLocation.latitude, lng: userLocation.longitude }
+            : undefined;
+          resolvedMapPayload = await resolveConversationalMapPayload(
+            prompt,
+            geoCoords,
+            guard.signal,
+          );
+          if (resolvedMapPayload && !writer.isClosed()) {
+            writer.send('map_payload', { mapPayload: resolvedMapPayload });
+          }
+        } catch {
+          // Never block chat response if map enrichment fails
+        }
+      }
+
       if (mode === 'debate') {
         await deps.runStrongDebateMode(payload, writer, undefined, guard.signal);
       } else {
@@ -786,7 +861,7 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
     }
   }));
 
-  // Fast Smart Prompt Editor, Auto-Fix & Strong Debate Prompt Emphasizer Endpoint
+  // Fast Smart Prompt Editor, Auto-Fix, Multi-Level Enhancer & Strong Debate Prompt Emphasizer Endpoint
   app.post('/api/polish-prompt', jsonSmall, asyncHandler(async (req, res) => {
     const gate = await enforceEndpointGate(
       req,
@@ -798,12 +873,34 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
     if (!gate) return;
 
     const rawPrompt = typeof req.body?.prompt === 'string' ? req.body.prompt.trim() : '';
+    const rawLevel = typeof req.body?.level === 'string' ? req.body.level.trim() : '';
+    const level: PromptEnhancementLevel | undefined =
+      rawLevel === 'light' ||
+      rawLevel === 'detailed' ||
+      rawLevel === 'professional' ||
+      rawLevel === 'technical'
+        ? rawLevel
+        : undefined;
+
+    const rawMode = typeof req.body?.mode === 'string' ? req.body.mode.trim() : '';
     const mode: PolishPromptMode =
-      req.body?.mode === 'autofix'
-        ? 'autofix'
-        : req.body?.mode === 'emphasize'
-          ? 'emphasize'
-          : 'polish';
+      level
+        ? level
+        : rawMode === 'autofix'
+          ? 'autofix'
+          : rawMode === 'emphasize'
+            ? 'emphasize'
+            : rawMode === 'light' ||
+                rawMode === 'detailed' ||
+                rawMode === 'professional' ||
+                rawMode === 'technical'
+              ? rawMode
+              : 'polish';
+
+    const contextSummary =
+      typeof req.body?.contextSummary === 'string'
+        ? req.body.contextSummary.trim().slice(0, 500)
+        : undefined;
 
     if (!rawPrompt || rawPrompt.length > 8000) {
       res.status(400).json({ error: 'Prompt must be between 1 and 8,000 characters.' });
@@ -815,6 +912,8 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
       const result = await deps.polishUserPrompt({
         prompt: rawPrompt,
         mode,
+        level,
+        contextSummary,
         signal: guard.signal,
       });
       if (!guard.clientAborted() && !res.headersSent) {
@@ -2117,6 +2216,247 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
     } catch (err) {
       handleTaskApiError(res, err);
     }
+  }));
+
+  // ==========================================================================
+  // MAPS & LOCATION INTELLIGENCE ENDPOINTS (Provider-Independent + Free OSM Fallback)
+  // ==========================================================================
+
+  app.get('/api/maps/config', asyncHandler(async (req, res) => {
+    const gate = await enforceEndpointGate(
+      req,
+      res,
+      'maps-config',
+      60,
+      'Maps configuration rate limit reached. Please wait a moment.',
+    );
+    if (!gate) return;
+    res.json({
+      ok: true,
+      config: getActiveMapsProviderConfig(),
+    });
+  }));
+
+  app.post('/api/maps/search', jsonSmall, asyncHandler(async (req, res) => {
+    const gate = await enforceEndpointGate(
+      req,
+      res,
+      'maps-search',
+      30,
+      'Place search rate limit reached. Please wait a moment.',
+    );
+    if (!gate) return;
+
+    const query = typeof req.body?.query === 'string' ? req.body.query.trim() : '';
+    if (!query || query.length > 400) {
+      res.status(400).json({ error: 'Please provide a search query between 1 and 400 characters.' });
+      return;
+    }
+
+    let userLocation: { lat: number; lng: number; label?: string } | undefined;
+    if (req.body?.userLocation && typeof req.body.userLocation === 'object') {
+      const rawLoc = req.body.userLocation as Record<string, unknown>;
+      const lat =
+        typeof rawLoc.latitude === 'number'
+          ? rawLoc.latitude
+          : typeof rawLoc.lat === 'number'
+            ? rawLoc.lat
+            : Number(rawLoc.latitude ?? rawLoc.lat);
+      const lng =
+        typeof rawLoc.longitude === 'number'
+          ? rawLoc.longitude
+          : typeof rawLoc.lng === 'number'
+            ? rawLoc.lng
+            : Number(rawLoc.longitude ?? rawLoc.lng);
+      if (Number.isFinite(lat) && Number.isFinite(lng) && lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180) {
+        userLocation = {
+          lat,
+          lng,
+          ...(typeof rawLoc.label === 'string' ? { label: rawLoc.label.trim().slice(0, 120) } : {}),
+        };
+      }
+    }
+
+    const guard = createRequestAbortGuard(res, 15_000);
+    try {
+      const conversational = await resolveConversationalMapPayload(query, userLocation, guard.signal);
+      if (conversational) {
+        if (!guard.clientAborted() && !res.headersSent) {
+          res.json({ ok: true, mapPayload: conversational });
+        }
+        return;
+      }
+
+      const fallbackSearch = await executePlacesSearchWithFallback(
+        {
+          query,
+          userLocation,
+          nearCity: userLocation?.label,
+          limit: 6,
+        },
+        guard.signal,
+      );
+
+      const center =
+        fallbackSearch.places[0]?.coordinates ??
+        (userLocation ? { lat: userLocation.lat, lng: userLocation.lng } : { lat: 28.6139, lng: 77.209 });
+      const mapPayload: MapPayload = {
+        kind: 'places',
+        query,
+        title: 'Location & Place Intelligence',
+        subtitle: `${fallbackSearch.places.length} verified locations mapped`,
+        center,
+        zoom: 13,
+        provider: fallbackSearch.providerUsed,
+        attribution: fallbackSearch.attribution,
+        places: fallbackSearch.places,
+        googleMapsExploreUrl: `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(query)}&utm_source=gmp_mcp_codeassist_v1_aistudio`,
+        requiresLocationPermission: false,
+      };
+
+      if (!guard.clientAborted() && !res.headersSent) {
+        res.json({ ok: true, mapPayload });
+      }
+    } catch (err) {
+      if (guard.clientAborted() || res.headersSent) return;
+      res.status(503).json({ error: sanitizeFriendlyError(err) });
+    } finally {
+      guard.cleanup();
+    }
+  }));
+
+  app.post('/api/maps/route', jsonSmall, asyncHandler(async (req, res) => {
+    const gate = await enforceEndpointGate(
+      req,
+      res,
+      'maps-route',
+      30,
+      'Route calculation rate limit reached. Please wait a moment.',
+    );
+    if (!gate) return;
+
+    const origin = req.body?.origin;
+    const destination = req.body?.destination;
+    const rawMode = typeof req.body?.travelMode === 'string' ? req.body.travelMode.trim() : 'driving';
+    const travelMode: 'driving' | 'walking' | 'bicycling' | 'transit' =
+      rawMode === 'walking' || rawMode === 'bicycling' || rawMode === 'transit'
+        ? rawMode
+        : 'driving';
+
+    const parseEndpoint = (val: unknown): string | { lat: number; lng: number } | null => {
+      if (typeof val === 'string' && val.trim().length > 0 && val.trim().length <= 300) {
+        return val.trim();
+      }
+      if (val && typeof val === 'object' && !Array.isArray(val)) {
+        const rec = val as Record<string, unknown>;
+        const lat =
+          typeof rec.latitude === 'number'
+            ? rec.latitude
+            : typeof rec.lat === 'number'
+              ? rec.lat
+              : Number(rec.latitude ?? rec.lat);
+        const lng =
+          typeof rec.longitude === 'number'
+            ? rec.longitude
+            : typeof rec.lng === 'number'
+              ? rec.lng
+              : Number(rec.longitude ?? rec.lng);
+        if (Number.isFinite(lat) && Number.isFinite(lng) && lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180) {
+          return { lat, lng };
+        }
+      }
+      return null;
+    };
+
+    const parsedOrigin = parseEndpoint(origin);
+    const parsedDestination = parseEndpoint(destination);
+
+    if (!parsedOrigin || !parsedDestination) {
+      res.status(400).json({ error: 'Both origin and destination are required for route calculation.' });
+      return;
+    }
+
+    const guard = createRequestAbortGuard(res, 15_000);
+    try {
+      const route = await executeRouteCalculationWithFallback(
+        {
+          origin: parsedOrigin,
+          destination: parsedDestination,
+          travelMode,
+        },
+        guard.signal,
+      );
+      if (!guard.clientAborted() && !res.headersSent) {
+        if (!route) {
+          res.status(404).json({ error: 'Could not resolve coordinates for the requested origin or destination.' });
+          return;
+        }
+        res.json({ ok: true, route });
+      }
+    } catch (err) {
+      if (guard.clientAborted() || res.headersSent) return;
+      res.status(503).json({ error: sanitizeFriendlyError(err) });
+    } finally {
+      guard.cleanup();
+    }
+  }));
+
+  // ==========================================================================
+  // APPROVED SKILL CATALOG & PACKAGE SECURITY INSPECTION ENDPOINTS
+  // ==========================================================================
+
+  app.get('/api/skills/catalog', asyncHandler(async (req, res) => {
+    const gate = await enforceEndpointGate(
+      req,
+      res,
+      'skills-catalog',
+      60,
+      'Skills catalog rate limit reached. Please wait a moment.',
+    );
+    if (!gate) return;
+
+    const query = typeof req.query.query === 'string' ? req.query.query.trim().slice(0, 120) : undefined;
+    const rawCat = typeof req.query.category === 'string' ? req.query.category.trim() : undefined;
+    const category =
+      rawCat === 'research' ||
+      rawCat === 'engineering' ||
+      rawCat === 'education' ||
+      rawCat === 'location' ||
+      rawCat === 'productivity' ||
+      rawCat === 'security'
+        ? rawCat
+        : undefined;
+
+    const skills = discoverApprovedSkills({ query, category });
+    res.json({ ok: true, skills });
+  }));
+
+  app.post('/api/skills/inspect', jsonSmall, asyncHandler(async (req, res) => {
+    const gate = await enforceEndpointGate(
+      req,
+      res,
+      'skills-inspect',
+      30,
+      'Skill inspection rate limit reached. Please wait a moment.',
+    );
+    if (!gate) return;
+
+    const inspection = inspectSkillPackage({
+      id: typeof req.body?.id === 'string' ? req.body.id : undefined,
+      name: typeof req.body?.name === 'string' ? req.body.name : '',
+      description: typeof req.body?.description === 'string' ? req.body.description : undefined,
+      version: typeof req.body?.version === 'string' ? req.body.version : undefined,
+      author: typeof req.body?.author === 'string' ? req.body.author : undefined,
+      category: req.body?.category,
+      permissions: Array.isArray(req.body?.permissions) ? req.body.permissions : undefined,
+      content: typeof req.body?.content === 'string' ? req.body.content : '',
+      sourceUrl: typeof req.body?.sourceUrl === 'string' ? req.body.sourceUrl : '',
+    });
+
+    res.json({
+      ok: inspection.canInstall && inspection.securityReport.isSafe,
+      inspection,
+    });
   }));
 
   // Ensure unmatched /api/* routes return JSON 404 and never fall through to the SPA catch-all

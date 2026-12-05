@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, LayoutGroup, motion, useReducedMotion } from 'motion/react';
 import {
+  Archive,
   BookOpen,
   Brain,
   Check,
@@ -16,6 +17,8 @@ import {
   MessageSquare,
   MessageSquareText,
   PanelLeftClose,
+  Pencil,
+  Pin,
   Plug,
   Plus,
   Search,
@@ -73,6 +76,9 @@ interface SidebarProps {
   onSelectThread: (id: string) => void;
   onSelectMessageMatch?: (threadId: string, messageId: string) => void;
   onDeleteThread: (id: string) => void;
+  onRenameThread?: (id: string, title: string) => void;
+  onTogglePinThread?: (id: string) => void;
+  onToggleArchiveThread?: (id: string) => void;
   onUpdateThreadLabel?: (id: string, label: ThreadLabelId | '') => void;
   onOpenDrawer: (drawer: Exclude<DrawerType, null>) => void;
   onOpenSettings: () => void;
@@ -97,12 +103,15 @@ function groupThreadsByDate(threads: ChatThread[]) {
   const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
   const startOfYesterday = startOfToday - 86_400_000;
 
+  const pinned: ChatThread[] = [];
   const today: ChatThread[] = [];
   const yesterday: ChatThread[] = [];
   const earlier: ChatThread[] = [];
 
   for (const t of threads) {
-    if (t.updatedAt >= startOfToday) {
+    if (t.pinned) {
+      pinned.push(t);
+    } else if (t.updatedAt >= startOfToday) {
       today.push(t);
     } else if (t.updatedAt >= startOfYesterday) {
       yesterday.push(t);
@@ -111,6 +120,7 @@ function groupThreadsByDate(threads: ChatThread[]) {
     }
   }
   return [
+    { label: 'Pinned', items: pinned },
     { label: 'Today', items: today },
     { label: 'Yesterday', items: yesterday },
     { label: 'Earlier', items: earlier },
@@ -178,6 +188,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onSelectThread,
   onSelectMessageMatch,
   onDeleteThread,
+  onRenameThread,
+  onTogglePinThread,
+  onToggleArchiveThread,
   onUpdateThreadLabel,
   onOpenDrawer,
   onOpenSettings,
@@ -207,6 +220,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const [expandedHitThreads, setExpandedHitThreads] = useState<Record<string, boolean>>({});
   const [highlightedIndex, setHighlightedIndex] = useState<number>(-1);
   const [activeLabelFilter, setActiveLabelFilter] = useState<ThreadLabelId | 'all'>('all');
+  const [showArchived, setShowArchived] = useState<boolean>(false);
+  const [editingThreadId, setEditingThreadId] = useState<string | null>(null);
+  const [editingTitleDraft, setEditingTitleDraft] = useState<string>('');
   const [labelMenuThreadId, setLabelMenuThreadId] = useState<string | null>(null);
   const [isSearchFocused, setIsSearchFocused] = useState(false);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
@@ -362,12 +378,20 @@ export const Sidebar: React.FC<SidebarProps> = ({
     return map;
   }, [threads, messagesByThread]);
 
+  const archivedCount = useMemo(
+    () => threads.filter((t) => Boolean(t.archived)).length,
+    [threads],
+  );
+
   const { filteredThreads, contentMatchesByThread, flatMessageHits, totalMessageMatches } =
     useMemo(() => {
+      const archiveScopedThreads = threads.filter((t) =>
+        showArchived ? Boolean(t.archived) : !t.archived,
+      );
       const labelScopedThreads =
         activeLabelFilter === 'all'
-          ? threads
-          : threads.filter((t) => t.label === activeLabelFilter);
+          ? archiveScopedThreads
+          : archiveScopedThreads.filter((t) => t.label === activeLabelFilter);
 
       const tokens = tokenizeSearchQuery(searchQuery);
 
@@ -472,7 +496,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         flatMessageHits: allHits,
         totalMessageMatches: allHits.length,
       };
-    }, [threads, threadSearchIndex, searchQuery, searchScope, senderFilter, activeLabelFilter]);
+    }, [threads, threadSearchIndex, searchQuery, searchScope, senderFilter, activeLabelFilter, showArchived]);
 
   const flatVisibleThreads = useMemo(
     () => groupThreadsByDate(filteredThreads).flatMap((g) => g.items),
@@ -1112,6 +1136,21 @@ export const Sidebar: React.FC<SidebarProps> = ({
                         </motion.button>
                       );
                     })}
+                    {archivedCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setShowArchived((p) => !p)}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[10.5px] font-medium transition-colors cursor-pointer"
+                        style={{
+                          borderColor: showArchived ? 'var(--accent-border)' : 'var(--border-subtle)',
+                          backgroundColor: showArchived ? 'var(--accent-soft)' : 'transparent',
+                          color: showArchived ? 'var(--accent-primary)' : 'var(--text-muted)',
+                        }}
+                      >
+                        <Archive className="w-2.5 h-2.5" />
+                        <span>Archived ({archivedCount})</span>
+                      </button>
+                    )}
                   </div>
                 </LayoutGroup>
               )}
@@ -1340,9 +1379,53 @@ export const Sidebar: React.FC<SidebarProps> = ({
                             }}
                           />
                           <div className="min-w-0 flex-1">
-                            <div className="truncate">
-                              {renderHighlightedText(thread.title, searchQuery)}
-                            </div>
+                            {editingThreadId === thread.id ? (
+                              <form
+                                onSubmit={(e) => {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  const cleaned = editingTitleDraft.trim();
+                                  if (cleaned && onRenameThread) {
+                                    onRenameThread(thread.id, cleaned);
+                                  }
+                                  setEditingThreadId(null);
+                                }}
+                                onClick={(e) => e.stopPropagation()}
+                                className="flex items-center gap-1"
+                              >
+                                <input
+                                  type="text"
+                                  autoFocus
+                                  value={editingTitleDraft}
+                                  onChange={(e) => setEditingTitleDraft(e.target.value)}
+                                  onBlur={() => {
+                                    const cleaned = editingTitleDraft.trim();
+                                    if (cleaned && onRenameThread) {
+                                      onRenameThread(thread.id, cleaned);
+                                    }
+                                    setEditingThreadId(null);
+                                  }}
+                                  className="w-full px-1.5 py-0.5 rounded border text-xs focus:outline-none"
+                                  style={{
+                                    backgroundColor: 'var(--bg-input)',
+                                    borderColor: 'var(--accent-primary)',
+                                    color: 'var(--text-primary)',
+                                  }}
+                                />
+                              </form>
+                            ) : (
+                              <div className="truncate flex items-center gap-1">
+                                {thread.pinned && (
+                                  <Pin
+                                    className="w-3 h-3 shrink-0"
+                                    style={{ color: 'var(--accent-primary)' }}
+                                  />
+                                )}
+                                <span className="truncate">
+                                  {renderHighlightedText(thread.title, searchQuery)}
+                                </span>
+                              </div>
+                            )}
                             {threadLabel && (
                               <div className="mt-1 flex items-center">
                                 <span
@@ -1577,6 +1660,61 @@ export const Sidebar: React.FC<SidebarProps> = ({
                                 )}
                               </AnimatePresence>
                             </div>
+                          )}
+
+                          {onRenameThread && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setEditingThreadId(thread.id);
+                                setEditingTitleDraft(thread.title);
+                              }}
+                              title="Rename conversation"
+                              aria-label={`Rename ${thread.title}`}
+                              className="opacity-45 sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100 p-1 rounded hover:bg-white/10 transition-opacity shrink-0 cursor-pointer"
+                              style={{ color: 'var(--text-muted)' }}
+                            >
+                              <Pencil className="w-3 h-3" />
+                            </button>
+                          )}
+
+                          {onTogglePinThread && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onTogglePinThread(thread.id);
+                              }}
+                              title={thread.pinned ? 'Unpin conversation' : 'Pin conversation'}
+                              aria-label={`${thread.pinned ? 'Unpin' : 'Pin'} ${thread.title}`}
+                              className={`p-1 rounded hover:bg-white/10 transition-opacity shrink-0 cursor-pointer ${
+                                thread.pinned
+                                  ? 'opacity-95'
+                                  : 'opacity-45 sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100'
+                              }`}
+                              style={{
+                                color: thread.pinned ? 'var(--accent-primary)' : 'var(--text-muted)',
+                              }}
+                            >
+                              <Pin className="w-3 h-3" />
+                            </button>
+                          )}
+
+                          {onToggleArchiveThread && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onToggleArchiveThread(thread.id);
+                              }}
+                              title={thread.archived ? 'Unarchive conversation' : 'Archive conversation'}
+                              aria-label={`${thread.archived ? 'Unarchive' : 'Archive'} ${thread.title}`}
+                              className="opacity-45 sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100 p-1 rounded hover:bg-white/10 transition-opacity shrink-0 cursor-pointer"
+                              style={{ color: 'var(--text-muted)' }}
+                            >
+                              <Archive className="w-3 h-3" />
+                            </button>
                           )}
 
                           <button

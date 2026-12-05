@@ -5,16 +5,19 @@ import {
   Check,
   ChevronRight,
   Copy,
+  Download,
   FileCode2,
+  FileText,
   Folder,
   FolderOpen,
   PanelRightClose,
   Paperclip,
   Plus,
   Search,
+  Sparkles,
   X,
 } from 'lucide-react';
-import type { AttachmentItem } from '../types/ultron';
+import type { AttachmentItem, WorkspaceDocumentItem } from '../types/ultron';
 import {
   EASE_OUT_EXPO,
   STAGGER_ITEM_VARIANTS,
@@ -224,6 +227,51 @@ export const WORKSPACE_FOLDERS: WorkspaceFolderDef[] = [
   },
 ];
 
+const DEFAULT_WORKSPACE_DOCS: WorkspaceDocumentItem[] = [
+  {
+    id: 'doc-proposal',
+    title: 'Project Proposal Template',
+    kind: 'proposal',
+    content: `# Project Proposal: AI Product Transformation\n\n## 1. Executive Summary\nOutline the core problem, target users, and measurable impact.\n\n## 2. Architecture & Milestones\n- Phase 1: Research & Discovery\n- Phase 2: Core Engineering & Safety Hardening\n- Phase 3: Verification & Launch\n\n## 3. Success Metrics\n- Response latency < 1.5s P50\n- Zero unverified citations`,
+    updatedAt: Date.now(),
+  },
+  {
+    id: 'doc-calculator-widget',
+    title: 'Interactive ROI Calculator',
+    kind: 'code_widget',
+    content: `<!DOCTYPE html>
+<html>
+<head>
+<style>
+  body { font-family: system-ui, sans-serif; background: #0f172a; color: #f8fafc; padding: 14px; margin: 0; }
+  .card { background: #1e293b; border: 1px solid #334155; border-radius: 12px; padding: 14px; }
+  label { display: block; font-size: 11px; color: #94a3b8; margin-top: 8px; }
+  input { width: 100%; box-sizing: border-box; padding: 6px 8px; margin-top: 4px; border-radius: 6px; border: 1px solid #475569; background: #0f172a; color: #fff; }
+  .out { margin-top: 12px; padding: 10px; border-radius: 8px; background: rgba(16,185,129,0.15); color: #34d399; font-weight: 600; font-size: 13px; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <div style="font-size:13px;font-weight:700;">Interactive Savings Estimator</div>
+    <label>Team Size</label>
+    <input id="team" type="number" value="12" oninput="calc()" />
+    <label>Hours Saved / Week per Person</label>
+    <input id="hrs" type="number" value="4" oninput="calc()" />
+    <div class="out" id="res">Monthly Saved: 192 hrs</div>
+  </div>
+  <script>
+    function calc() {
+      const t = Number(document.getElementById('team').value || 0);
+      const h = Number(document.getElementById('hrs').value || 0);
+      document.getElementById('res').textContent = 'Monthly Saved: ' + (t * h * 4) + ' hrs';
+    }
+  </script>
+</body>
+</html>`,
+    updatedAt: Date.now(),
+  },
+];
+
 interface RightContextPanelProps {
   isOpen: boolean;
   onToggleOpen: () => void;
@@ -235,6 +283,8 @@ interface RightContextPanelProps {
   estimatedContextTokens: number;
   maxContextTokens?: number;
   activeModelLabel?: string;
+  externalWorkspaceDoc?: WorkspaceDocumentItem | null;
+  onRefineWorkspaceDoc?: (prompt: string) => void;
 }
 
 export const RightContextPanel: React.FC<RightContextPanelProps> = React.memo(
@@ -249,8 +299,15 @@ export const RightContextPanel: React.FC<RightContextPanelProps> = React.memo(
     estimatedContextTokens,
     maxContextTokens = 128000,
     activeModelLabel = 'Gemini 4 Neon',
+    externalWorkspaceDoc,
+    onRefineWorkspaceDoc,
   }) => {
     const prefersReducedMotion = Boolean(useReducedMotion());
+    const [activeTab, setActiveTab] = useState<'explorer' | 'workspace'>('explorer');
+    const [workspaceDocs, setWorkspaceDocs] =
+      useState<WorkspaceDocumentItem[]>(DEFAULT_WORKSPACE_DOCS);
+    const [activeDocId, setActiveDocId] = useState<string>(DEFAULT_WORKSPACE_DOCS[0].id);
+    const [widgetPreviewMode, setWidgetPreviewMode] = useState<boolean>(true);
     const [expandedFolderIds, setExpandedFolderIds] = useState<string[]>(['frontend-web']);
     const [selectedFile, setSelectedFile] = useState<{
       folderId: string;
@@ -258,6 +315,27 @@ export const RightContextPanel: React.FC<RightContextPanelProps> = React.memo(
     }>({ folderId: 'frontend-web', fileName: 'App.tsx' });
     const [filterQuery, setFilterQuery] = useState('');
     const [copiedSnippet, setCopiedSnippet] = useState(false);
+
+    React.useEffect(() => {
+      if (externalWorkspaceDoc) {
+        setWorkspaceDocs((prev) => {
+          const exists = prev.some((d) => d.id === externalWorkspaceDoc.id);
+          if (exists) {
+            return prev.map((d) =>
+              d.id === externalWorkspaceDoc.id ? externalWorkspaceDoc : d,
+            );
+          }
+          return [externalWorkspaceDoc, ...prev];
+        });
+        setActiveDocId(externalWorkspaceDoc.id);
+        setActiveTab('workspace');
+      }
+    }, [externalWorkspaceDoc]);
+
+    const activeWorkspaceDoc = useMemo(
+      () => workspaceDocs.find((d) => d.id === activeDocId) || workspaceDocs[0],
+      [workspaceDocs, activeDocId],
+    );
 
     const attachedFolderIds = useMemo(() => {
       const set = new Set<string>();
@@ -369,31 +447,34 @@ export const RightContextPanel: React.FC<RightContextPanelProps> = React.memo(
             transition={{ duration: 0.24, ease: EASE_OUT_EXPO }}
             className="w-[276px] max-w-[86vw] h-full flex flex-col"
           >
-            {/* Minimalist Explorer Header */}
+            {/* Minimalist Explorer & Creation Workspace Header */}
             <div
-              className="h-13 px-4 border-b flex items-center justify-between gap-2 shrink-0"
+              className="h-13 px-3 border-b flex items-center justify-between gap-2 shrink-0"
               style={{ borderColor: 'var(--border-subtle)' }}
             >
-              <div className="min-w-0 flex items-center gap-2">
-                <span
-                  className="font-display text-[13px] font-semibold tracking-tight truncate"
-                  style={{ color: 'var(--text-primary)' }}
+              <div className="inline-flex items-center gap-1 p-0.5 rounded-xl border" style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-surface-solid)' }}>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('explorer')}
+                  className="px-2.5 py-1 rounded-lg text-xs font-semibold transition-colors cursor-pointer"
+                  style={{
+                    backgroundColor: activeTab === 'explorer' ? 'var(--bg-elevated)' : 'transparent',
+                    color: activeTab === 'explorer' ? 'var(--text-primary)' : 'var(--text-muted)',
+                  }}
                 >
                   Explorer
-                </span>
-                <span
-                  aria-hidden="true"
-                  className="text-xs opacity-40"
-                  style={{ color: 'var(--text-muted)' }}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('workspace')}
+                  className="px-2.5 py-1 rounded-lg text-xs font-semibold transition-colors cursor-pointer"
+                  style={{
+                    backgroundColor: activeTab === 'workspace' ? 'var(--bg-elevated)' : 'transparent',
+                    color: activeTab === 'workspace' ? 'var(--text-primary)' : 'var(--text-muted)',
+                  }}
                 >
-                  /
-                </span>
-                <span
-                  className="text-[11.5px] font-mono tabular-nums truncate"
-                  style={{ color: 'var(--text-muted)' }}
-                >
-                  nexus-core
-                </span>
+                  Workspace
+                </button>
               </div>
 
               <motion.button
@@ -409,6 +490,194 @@ export const RightContextPanel: React.FC<RightContextPanelProps> = React.memo(
                 <PanelRightClose className="w-4 h-4" />
               </motion.button>
             </div>
+
+            {activeTab === 'workspace' ? (
+              <div className="flex-1 overflow-y-auto p-3 space-y-3 flex flex-col">
+                <div className="flex items-center justify-between gap-1.5">
+                  <select
+                    value={activeWorkspaceDoc.id}
+                    onChange={(e) => setActiveDocId(e.target.value)}
+                    aria-label="Select workspace document"
+                    className="flex-1 h-8 px-2.5 rounded-xl border text-xs font-medium focus:outline-none"
+                    style={{
+                      backgroundColor: 'var(--bg-surface-solid)',
+                      borderColor: 'var(--border-subtle)',
+                      color: 'var(--text-primary)',
+                    }}
+                  >
+                    {workspaceDocs.map((doc) => (
+                      <option key={doc.id} value={doc.id}>
+                        {doc.title}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const newDoc: WorkspaceDocumentItem = {
+                        id: `doc-${Date.now()}`,
+                        title: `Untitled Document ${workspaceDocs.length + 1}`,
+                        kind: 'document',
+                        content: `# Untitled Document\n\nWrite or paste content here, or ask ULTRON to draft a proposal, report, or code artifact.`,
+                        updatedAt: Date.now(),
+                      };
+                      setWorkspaceDocs((prev) => [newDoc, ...prev]);
+                      setActiveDocId(newDoc.id);
+                    }}
+                    title="New workspace document"
+                    className="h-8 px-2.5 rounded-xl border text-xs font-medium inline-flex items-center gap-1 cursor-pointer"
+                    style={{
+                      backgroundColor: 'var(--bg-surface-solid)',
+                      borderColor: 'var(--border-subtle)',
+                      color: 'var(--text-primary)',
+                    }}
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>New</span>
+                  </button>
+                </div>
+
+                <input
+                  type="text"
+                  value={activeWorkspaceDoc.title}
+                  onChange={(e) => {
+                    const nextTitle = e.target.value;
+                    setWorkspaceDocs((prev) =>
+                      prev.map((d) =>
+                        d.id === activeWorkspaceDoc.id
+                          ? { ...d, title: nextTitle, updatedAt: Date.now() }
+                          : d,
+                      ),
+                    );
+                  }}
+                  aria-label="Workspace document title"
+                  className="w-full px-2.5 py-1.5 rounded-xl border text-xs font-semibold focus:outline-none"
+                  style={{
+                    backgroundColor: 'var(--bg-surface-solid)',
+                    borderColor: 'var(--border-subtle)',
+                    color: 'var(--text-primary)',
+                  }}
+                />
+
+                {activeWorkspaceDoc.kind === 'code_widget' && (
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span style={{ color: 'var(--text-muted)' }}>Interactive Artifact</span>
+                    <button
+                      type="button"
+                      onClick={() => setWidgetPreviewMode((p) => !p)}
+                      className="px-2 py-0.5 rounded-md border text-[11px] font-medium cursor-pointer"
+                      style={{
+                        borderColor: 'var(--border-subtle)',
+                        color: 'var(--accent-primary)',
+                      }}
+                    >
+                      {widgetPreviewMode ? 'Edit Source' : 'Live Preview'}
+                    </button>
+                  </div>
+                )}
+
+                {activeWorkspaceDoc.kind === 'code_widget' && widgetPreviewMode ? (
+                  <iframe
+                    title={activeWorkspaceDoc.title}
+                    sandbox="allow-scripts"
+                    srcDoc={activeWorkspaceDoc.content}
+                    className="w-full flex-1 min-h-[250px] rounded-xl border bg-[#0f172a]"
+                    style={{ borderColor: 'var(--border-subtle)' }}
+                  />
+                ) : (
+                  <textarea
+                    value={activeWorkspaceDoc.content}
+                    onChange={(e) => {
+                      const nextContent = e.target.value;
+                      setWorkspaceDocs((prev) =>
+                        prev.map((d) =>
+                          d.id === activeWorkspaceDoc.id
+                            ? { ...d, content: nextContent, updatedAt: Date.now() }
+                            : d,
+                        ),
+                      );
+                    }}
+                    rows={12}
+                    aria-label="Workspace document editor"
+                    className="w-full flex-1 min-h-[250px] p-2.5 rounded-xl border text-xs font-mono leading-relaxed resize-y focus:outline-none"
+                    style={{
+                      backgroundColor: 'var(--bg-surface-solid)',
+                      borderColor: 'var(--border-subtle)',
+                      color: 'var(--text-primary)',
+                    }}
+                  />
+                )}
+
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        await navigator.clipboard.writeText(activeWorkspaceDoc.content);
+                        setCopiedSnippet(true);
+                        window.setTimeout(() => setCopiedSnippet(false), 1600);
+                      } catch {
+                        // ignore
+                      }
+                    }}
+                    className="flex-1 h-8 px-2.5 rounded-xl border text-xs font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                    style={{
+                      backgroundColor: 'var(--bg-surface-solid)',
+                      borderColor: 'var(--border-subtle)',
+                      color: 'var(--text-primary)',
+                    }}
+                  >
+                    {copiedSnippet ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
+                    <span>{copiedSnippet ? 'Copied' : 'Copy'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const ext = activeWorkspaceDoc.kind === 'code_widget' ? 'html' : 'md';
+                      const blob = new Blob([activeWorkspaceDoc.content], {
+                        type: ext === 'html' ? 'text/html;charset=utf-8' : 'text/markdown;charset=utf-8',
+                      });
+                      const url = URL.createObjectURL(blob);
+                      const a = document.createElement('a');
+                      a.href = url;
+                      a.download = `${activeWorkspaceDoc.title.toLowerCase().replace(/[^a-z0-9]+/g, '-')}.${ext}`;
+                      a.click();
+                      URL.revokeObjectURL(url);
+                    }}
+                    className="flex-1 h-8 px-2.5 rounded-xl border text-xs font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                    style={{
+                      backgroundColor: 'var(--bg-surface-solid)',
+                      borderColor: 'var(--border-subtle)',
+                      color: 'var(--text-primary)',
+                    }}
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Export</span>
+                  </button>
+                </div>
+
+                {onRefineWorkspaceDoc && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onRefineWorkspaceDoc(
+                        `Review and expand my workspace document "${activeWorkspaceDoc.title}":\n\n${activeWorkspaceDoc.content.slice(0, 1800)}`,
+                      )
+                    }
+                    className="w-full h-8.5 px-3 rounded-xl text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                    style={{
+                      backgroundColor: 'var(--cta-bg)',
+                      color: 'var(--cta-text)',
+                    }}
+                  >
+                    <Sparkles className="w-3.5 h-3.5" />
+                    <span>Refine Document with ULTRON</span>
+                  </button>
+                )}
+              </div>
+            ) : (
+              <>
 
             {/* Compact Live File Filter */}
             <div className="px-3 pt-3 pb-2 shrink-0">
@@ -795,6 +1064,8 @@ export const RightContextPanel: React.FC<RightContextPanelProps> = React.memo(
                 )}
               </AnimatePresence>
             </div>
+            </>
+            )}
 
             {/* Clean Flat Context Window Meter (No nested card-in-card) */}
             <div

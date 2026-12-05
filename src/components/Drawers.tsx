@@ -110,6 +110,53 @@ export const Drawers: React.FC<DrawersProps> = ({
   } | null>(null);
   const [expandedSkillId, setExpandedSkillId] = useState<string | null>(null);
   const [showActivePreview, setShowActivePreview] = useState(false);
+  const [catalogSkills, setCatalogSkills] = useState<
+    Array<{
+      id: string;
+      name: string;
+      description: string;
+      version: string;
+      author: string;
+      category: string;
+      permissions: string[];
+      integrityHash: string;
+      content: string;
+    }>
+  >([]);
+  const [catalogSearch, setCatalogSearch] = useState('');
+
+  React.useEffect(() => {
+    if (openDrawer !== 'skills') return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const headers = await buildAuthApiHeaders(user ?? auth.currentUser);
+        const res = await fetch('/api/skills/catalog', { headers });
+        if (!res.ok) return;
+        const data = (await res.json()) as {
+          skills?: Array<{
+            id: string;
+            name: string;
+            description: string;
+            version: string;
+            author: string;
+            category: string;
+            permissions: string[];
+            integrityHash: string;
+            content: string;
+          }>;
+        };
+        if (!cancelled && Array.isArray(data.skills)) {
+          setCatalogSkills(data.skills);
+        }
+      } catch {
+        // Keep empty or cached catalog on network error
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [openDrawer, user]);
 
   const activeRole = useMemo(
     () => roles.find((r) => r.id === activeRoleId) || roles[0],
@@ -798,6 +845,133 @@ export const Drawers: React.FC<DrawersProps> = ({
                       </div>
                     ))}
                   </div>
+
+                  {/* Approved Skill Catalog Browser */}
+                  {catalogSkills.length > 0 && (
+                    <div className="space-y-2.5 pt-2 border-t" style={{ borderColor: 'var(--border-subtle)' }}>
+                      <div className="flex items-center justify-between gap-2">
+                        <h3 className="text-xs font-semibold" style={{ color: 'var(--text-primary)' }}>
+                          Approved Skill Catalog ({catalogSkills.length})
+                        </h3>
+                        <input
+                          type="search"
+                          value={catalogSearch}
+                          onChange={(e) => setCatalogSearch(e.target.value)}
+                          placeholder="Search catalog…"
+                          className="px-2.5 py-1 rounded-lg border text-[11px] w-40 focus:outline-none"
+                          style={{
+                            backgroundColor: 'var(--bg-input)',
+                            borderColor: 'var(--border-subtle)',
+                            color: 'var(--text-primary)',
+                          }}
+                        />
+                      </div>
+
+                      {catalogSkills
+                        .filter((c) => {
+                          const q = catalogSearch.trim().toLowerCase();
+                          if (!q) return true;
+                          return (
+                            c.name.toLowerCase().includes(q) ||
+                            c.description.toLowerCase().includes(q) ||
+                            c.category.toLowerCase().includes(q)
+                          );
+                        })
+                        .map((cat) => {
+                          const alreadyInstalled = skills.some(
+                            (s) => s.name.toLowerCase() === cat.name.toLowerCase(),
+                          );
+                          return (
+                            <div
+                              key={cat.id}
+                              className="p-3.5 rounded-xl border space-y-2"
+                              style={{
+                                backgroundColor: 'var(--bg-elevated)',
+                                borderColor: 'var(--border-subtle)',
+                              }}
+                            >
+                              <div className="flex items-start justify-between gap-2">
+                                <div className="min-w-0">
+                                  <div className="flex items-center gap-1.5 flex-wrap">
+                                    <span
+                                      className="text-xs font-semibold"
+                                      style={{ color: 'var(--text-primary)' }}
+                                    >
+                                      {cat.name}
+                                    </span>
+                                    <span className="px-1.5 py-0.5 rounded text-[10px] font-mono bg-emerald-500/15 text-emerald-400">
+                                      v{cat.version}
+                                    </span>
+                                    <span className="px-1.5 py-0.5 rounded text-[10px] uppercase bg-white/10 text-slate-300">
+                                      {cat.category}
+                                    </span>
+                                  </div>
+                                  <p
+                                    className="text-[11px] mt-1 leading-relaxed"
+                                    style={{ color: 'var(--text-secondary)' }}
+                                  >
+                                    {cat.description}
+                                  </p>
+                                </div>
+
+                                <button
+                                  type="button"
+                                  disabled={alreadyInstalled || loadingSkill}
+                                  onClick={async () => {
+                                    setLoadingSkill(true);
+                                    try {
+                                      await onAddGitHubSkill({
+                                        name: cat.name,
+                                        sourceUrl: `ultron://catalog/${cat.id}@${cat.version}`,
+                                        content: cat.content,
+                                      });
+                                    } finally {
+                                      setLoadingSkill(false);
+                                    }
+                                  }}
+                                  className="px-2.5 py-1.5 rounded-lg text-[11px] font-semibold shrink-0 cursor-pointer disabled:opacity-50"
+                                  style={{
+                                    backgroundColor: alreadyInstalled
+                                      ? 'var(--bg-input)'
+                                      : 'var(--cta-bg)',
+                                    color: alreadyInstalled
+                                      ? 'var(--text-muted)'
+                                      : 'var(--cta-text)',
+                                  }}
+                                >
+                                  {alreadyInstalled ? 'Installed' : 'Install Skill'}
+                                </button>
+                              </div>
+
+                              <div className="flex items-center justify-between gap-2 flex-wrap pt-1 text-[10px]">
+                                <div className="flex items-center gap-1 flex-wrap">
+                                  <span style={{ color: 'var(--text-muted)' }}>Permissions:</span>
+                                  {cat.permissions.map((perm) => (
+                                    <span
+                                      key={perm}
+                                      className="px-1.5 py-0.5 rounded border font-mono"
+                                      style={{
+                                        borderColor: 'var(--border-subtle)',
+                                        color: 'var(--text-secondary)',
+                                      }}
+                                    >
+                                      {perm}
+                                    </span>
+                                  ))}
+                                </div>
+                                <span
+                                  className="font-mono"
+                                  style={{ color: 'var(--text-muted)' }}
+                                  title="SHA-256 package integrity hash prefix"
+                                >
+                                  SHA-256: {cat.integrityHash}
+                                </span>
+                              </div>
+                            </div>
+                          );
+                        })}
+                    </div>
+                  )}
                 </>
               )}
 

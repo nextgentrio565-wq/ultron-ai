@@ -267,6 +267,66 @@ export function buildFollowUpChips(
     return chips.slice(0, 3);
   }
 
+  // Location & Maps Intelligence follow-up suggestions
+  const isLocationContext =
+    /\b(restaurants?|cafes?|hospitals?|clinics?|pharmacies|hotels?|attractions?|places? to visit|near me|nearby|directions?|route from|how far is|travel time|connaught place|jaipur|delhi|agra|paris|tokyo|itinerary)\b/i.test(
+      lower,
+    );
+  if (isLocationContext) {
+    chips.push({
+      id: 'followup-location-compare',
+      label: 'Compare these places in a side-by-side table',
+      icon: 'table',
+      kind: 'followup',
+      prompt: `Compare the top recommended places for "${topicHint}" in a crisp side-by-side Markdown table covering category, distance/neighborhood, rating highlights, and best time to visit.`,
+    });
+    chips.push({
+      id: 'followup-location-route',
+      label: 'Plan an optimal half-day route across these spots',
+      icon: 'steps',
+      kind: 'followup',
+      prompt: `Create a practical, sequenced half-day itinerary visiting the best spots from "${topicHint}" in geographical order to minimize travel time, including estimated stop durations.`,
+    });
+    chips.push({
+      id: 'followup-location-tips',
+      label: 'Local transit, parking & peak-hour tips',
+      icon: 'explore',
+      kind: 'followup',
+      prompt: `What are the most important local transit, metro/parking access, and peak-hour crowd tips to know before visiting "${topicHint}"?`,
+    });
+    return chips.slice(0, 3);
+  }
+
+  // Uploaded Document / File analysis follow-up suggestions
+  const isDocumentContext =
+    /\b(attached document|uploaded file|pdf|docx|section \d|page \d|clause|contract|manuscript|transcript|spreadsheet)\b/i.test(
+      lower,
+    );
+  if (isDocumentContext) {
+    chips.push({
+      id: 'followup-doc-actions',
+      label: 'Extract action items, owners & deadlines',
+      icon: 'steps',
+      kind: 'followup',
+      prompt: `Extract all concrete action items, key obligations, dates, and open questions from "${topicHint}" into a structured checklist.`,
+    });
+    chips.push({
+      id: 'followup-doc-risks',
+      label: 'Identify risks, gaps & ambiguous clauses',
+      icon: 'explore',
+      kind: 'followup',
+      prompt: `Review "${topicHint}" for any hidden risks, missing assumptions, contradictions, or ambiguous sections that require clarification.`,
+    });
+    chips.push({
+      id: 'followup-doc-summary-table',
+      label: 'Summarize key sections in a structured table',
+      icon: 'table',
+      kind: 'followup',
+      prompt: `Create a concise section-by-section summary table of "${topicHint}" highlighting the core takeaway and evidence from each part.`,
+    });
+    return chips.slice(0, 3);
+  }
+
   // If the answer has multiple distinct headings, build a targeted drill-down on a substantive section
   const meaningfulHeading = headings.find(
     (h) =>

@@ -176,6 +176,89 @@ export interface TaskPlanUI {
   updatedAt?: number;
 }
 
+export interface PlaceResultCardUI {
+  id: string;
+  markerNumber: number;
+  name: string;
+  category: string;
+  formattedAddress: string;
+  coordinates: {
+    latitude: number;
+    longitude: number;
+  };
+  rating?: number;
+  userRatingCount?: number;
+  openNow?: boolean;
+  priceLevel?: string;
+  phoneNumber?: string;
+  websiteUri?: string;
+  distanceKm?: number;
+  distanceLabel?: string;
+  googleMapsUrl: string;
+  directionsUrl: string;
+  source: 'google_maps' | 'openstreetmap' | 'verified_geodata';
+  summary?: string;
+}
+
+export interface RouteSummaryResultUI {
+  originLabel: string;
+  destinationLabel: string;
+  originCoordinates: {
+    latitude: number;
+    longitude: number;
+  };
+  destinationCoordinates: {
+    latitude: number;
+    longitude: number;
+  };
+  distanceKm: number;
+  distanceLabel: string;
+  durationMinutes: number;
+  durationLabel: string;
+  travelMode: 'driving' | 'walking' | 'bicycling' | 'transit';
+  googleMapsDirectionsUrl: string;
+  source: 'google_maps' | 'openstreetmap_osrm' | 'geodesic_estimate';
+  isEstimate?: boolean;
+  stepsSummary?: string[];
+}
+
+export interface MapPayloadUI {
+  intent: 'place_search' | 'nearby_search' | 'route_directions' | 'area_exploration';
+  query: string;
+  locationLabel?: string;
+  center: {
+    latitude: number;
+    longitude: number;
+  };
+  zoom: number;
+  provider: 'google_maps' | 'openstreetmap';
+  attribution: string;
+  places: PlaceResultCardUI[];
+  route?: RouteSummaryResultUI;
+  externalGoogleMapsUrl: string;
+  requiresUserLocationPrompt?: boolean;
+  note?: string;
+}
+
+export type PromptEnhancementLevel = 'light' | 'detailed' | 'professional' | 'technical';
+
+export type SkillPermission =
+  | 'read_files'
+  | 'write_files'
+  | 'network_access'
+  | 'conversation_context'
+  | 'attachments'
+  | 'location';
+
+export interface WorkspaceDocumentItem {
+  id: string;
+  threadId?: string;
+  title: string;
+  kind: 'document' | 'code_widget' | 'report' | 'proposal';
+  content: string;
+  updatedAt: number;
+}
+
 export interface ChatMessage {
   id: string;
   threadId: string;
@@ -196,6 +279,7 @@ export interface ChatMessage {
   attachmentReport?: AttachmentContextReport;
   capabilityBadges?: CapabilityBadgeUI[];
   taskPlan?: TaskPlanUI;
+  mapPayload?: MapPayloadUI;
   mediaType?: MediaType;
   mediaBadge?: string;
   mediaPayload?: string;
@@ -282,6 +366,8 @@ export interface ChatThread {
   outputType: OutputType;
   roleId: string;
   label?: ThreadLabelId | '';
+  pinned?: boolean;
+  archived?: boolean;
   createdAt: number;
   updatedAt: number;
 }
@@ -303,6 +389,13 @@ export interface SkillItem {
   content: string;
   enabled: boolean;
   isBuiltIn?: boolean;
+  description?: string;
+  version?: string;
+  author?: string;
+  category?: string;
+  permissions?: SkillPermission[];
+  triggers?: string[];
+  integrityHash?: string;
   createdAt?: number;
   updatedAt?: number;
 }

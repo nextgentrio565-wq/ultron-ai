@@ -5,9 +5,12 @@ import type {
   CapabilityBadgeUI,
   CouncilMemberId,
   GroundedCitation,
+  MapPayloadUI,
   MediaType,
+  PlaceResultCardUI,
   ResearchGroundingReport,
   ResearchGroundingStatus,
+  RouteSummaryResultUI,
   TaskCompletionReportUI,
   TaskPlanUI,
   TaskStepUI,
@@ -37,6 +40,7 @@ export interface DebateStreamReducerState {
   attachmentReport?: AttachmentContextReport;
   capabilityBadges?: CapabilityBadgeUI[];
   taskPlan?: TaskPlanUI;
+  mapPayload?: MapPayloadUI;
 }
 
 export interface StreamingCouncilVoiceCue {
@@ -489,6 +493,244 @@ export function normalizeTaskPlan(raw: unknown): TaskPlanUI | undefined {
     ...(completionReport ? { completionReport } : {}),
     ...(typeof obj.createdAt === 'number' ? { createdAt: obj.createdAt } : {}),
     ...(typeof obj.updatedAt === 'number' ? { updatedAt: obj.updatedAt } : {}),
+  };
+}
+
+export function normalizeMapPayload(raw: unknown): MapPayloadUI | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const obj = raw as Record<string, unknown>;
+  const centerRaw =
+    obj.center && typeof obj.center === 'object'
+      ? (obj.center as Record<string, unknown>)
+      : null;
+  const lat =
+    centerRaw && typeof centerRaw.latitude === 'number'
+      ? centerRaw.latitude
+      : centerRaw && typeof centerRaw.lat === 'number'
+        ? centerRaw.lat
+        : NaN;
+  const lng =
+    centerRaw && typeof centerRaw.longitude === 'number'
+      ? centerRaw.longitude
+      : centerRaw && typeof centerRaw.lng === 'number'
+        ? centerRaw.lng
+        : NaN;
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return undefined;
+
+  const rawPlaces = Array.isArray(obj.places) ? obj.places : [];
+  const places: PlaceResultCardUI[] = rawPlaces
+    .filter((p): p is Record<string, unknown> => Boolean(p && typeof p === 'object'))
+    .map((p, idx) => {
+      const coords =
+        p.coordinates && typeof p.coordinates === 'object'
+          ? (p.coordinates as Record<string, unknown>)
+          : p.location && typeof p.location === 'object'
+            ? (p.location as Record<string, unknown>)
+            : {};
+      const pLat =
+        typeof coords.latitude === 'number'
+          ? coords.latitude
+          : typeof coords.lat === 'number'
+            ? coords.lat
+            : lat;
+      const pLng =
+        typeof coords.longitude === 'number'
+          ? coords.longitude
+          : typeof coords.lng === 'number'
+            ? coords.lng
+            : lng;
+      const addressStr =
+        typeof p.formattedAddress === 'string'
+          ? p.formattedAddress
+          : typeof p.address === 'string'
+            ? p.address
+            : '';
+      const distLabel =
+        typeof p.distanceLabel === 'string'
+          ? p.distanceLabel
+          : typeof p.distanceText === 'string'
+            ? p.distanceText
+            : undefined;
+      return {
+        id: typeof p.id === 'string' ? p.id : `place-${idx + 1}`,
+        markerNumber: typeof p.markerNumber === 'number' ? p.markerNumber : idx + 1,
+        name: typeof p.name === 'string' ? p.name : `Place ${idx + 1}`,
+        category: typeof p.category === 'string' ? p.category : 'Place',
+        formattedAddress: addressStr,
+        coordinates: { latitude: pLat, longitude: pLng },
+        ...(typeof p.rating === 'number' ? { rating: p.rating } : {}),
+        ...(typeof p.userRatingCount === 'number' ? { userRatingCount: p.userRatingCount } : {}),
+        ...(typeof p.openNow === 'boolean' ? { openNow: p.openNow } : {}),
+        ...(typeof p.priceLevel === 'string' ? { priceLevel: p.priceLevel } : {}),
+        ...(typeof p.phoneNumber === 'string'
+          ? { phoneNumber: p.phoneNumber }
+          : typeof p.phone === 'string'
+            ? { phoneNumber: p.phone }
+            : {}),
+        ...(typeof p.websiteUri === 'string'
+          ? { websiteUri: p.websiteUri }
+          : typeof p.website === 'string'
+            ? { websiteUri: p.website }
+            : {}),
+        ...(typeof p.distanceKm === 'number' ? { distanceKm: p.distanceKm } : {}),
+        ...(distLabel ? { distanceLabel: distLabel } : {}),
+        googleMapsUrl:
+          typeof p.googleMapsUrl === 'string'
+            ? p.googleMapsUrl
+            : typeof p.externalMapsUrl === 'string'
+              ? p.externalMapsUrl
+              : `https://www.google.com/maps/search/?api=1&query=${pLat},${pLng}`,
+        directionsUrl:
+          typeof p.directionsUrl === 'string'
+            ? p.directionsUrl
+            : `https://www.google.com/maps/dir/?api=1&destination=${pLat},${pLng}`,
+        source:
+          p.source === 'google_maps' ||
+          p.sourceProvider === 'google_maps'
+            ? 'google_maps'
+            : p.source === 'verified_geodata'
+              ? 'verified_geodata'
+              : 'openstreetmap',
+        ...(typeof p.summary === 'string' ? { summary: p.summary } : {}),
+      };
+    });
+
+  let route: RouteSummaryResultUI | undefined;
+  if (obj.route && typeof obj.route === 'object') {
+    const r = obj.route as Record<string, unknown>;
+    const oCoords =
+      r.originCoordinates && typeof r.originCoordinates === 'object'
+        ? (r.originCoordinates as Record<string, unknown>)
+        : {};
+    const dCoords =
+      r.destinationCoordinates && typeof r.destinationCoordinates === 'object'
+        ? (r.destinationCoordinates as Record<string, unknown>)
+        : {};
+    const oLat =
+      typeof oCoords.latitude === 'number'
+        ? oCoords.latitude
+        : typeof oCoords.lat === 'number'
+          ? oCoords.lat
+          : NaN;
+    const oLng =
+      typeof oCoords.longitude === 'number'
+        ? oCoords.longitude
+        : typeof oCoords.lng === 'number'
+          ? oCoords.lng
+          : NaN;
+    const dLat =
+      typeof dCoords.latitude === 'number'
+        ? dCoords.latitude
+        : typeof dCoords.lat === 'number'
+          ? dCoords.lat
+          : NaN;
+    const dLng =
+      typeof dCoords.longitude === 'number'
+        ? dCoords.longitude
+        : typeof dCoords.lng === 'number'
+          ? dCoords.lng
+          : NaN;
+    if (
+      Number.isFinite(oLat) &&
+      Number.isFinite(oLng) &&
+      Number.isFinite(dLat) &&
+      Number.isFinite(dLng)
+    ) {
+      route = {
+        originLabel:
+          typeof r.originLabel === 'string'
+            ? r.originLabel
+            : typeof r.originName === 'string'
+              ? r.originName
+              : 'Origin',
+        destinationLabel:
+          typeof r.destinationLabel === 'string'
+            ? r.destinationLabel
+            : typeof r.destinationName === 'string'
+              ? r.destinationName
+              : 'Destination',
+        originCoordinates: { latitude: oLat, longitude: oLng },
+        destinationCoordinates: { latitude: dLat, longitude: dLng },
+        distanceKm: typeof r.distanceKm === 'number' ? r.distanceKm : 0,
+        distanceLabel:
+          typeof r.distanceLabel === 'string'
+            ? r.distanceLabel
+            : typeof r.distanceText === 'string'
+              ? r.distanceText
+              : '',
+        durationMinutes: typeof r.durationMinutes === 'number' ? r.durationMinutes : 0,
+        durationLabel:
+          typeof r.durationLabel === 'string'
+            ? r.durationLabel
+            : typeof r.durationText === 'string'
+              ? r.durationText
+              : '',
+        travelMode:
+          r.travelMode === 'walking' || r.travelMode === 'bicycling' || r.travelMode === 'transit'
+            ? r.travelMode
+            : 'driving',
+        googleMapsDirectionsUrl:
+          typeof r.googleMapsDirectionsUrl === 'string'
+            ? r.googleMapsDirectionsUrl
+            : `https://www.google.com/maps/dir/?api=1&origin=${oLat},${oLng}&destination=${dLat},${dLng}`,
+        source:
+          r.source === 'google_maps' || r.sourceProvider === 'google_maps'
+            ? 'google_maps'
+            : r.source === 'openstreetmap_osrm'
+              ? 'openstreetmap_osrm'
+              : 'geodesic_estimate',
+        ...(typeof r.isEstimate === 'boolean'
+          ? { isEstimate: r.isEstimate }
+          : typeof r.isEstimatedGeodesic === 'boolean'
+            ? { isEstimate: r.isEstimatedGeodesic }
+            : {}),
+        ...(Array.isArray(r.stepsSummary)
+          ? { stepsSummary: r.stepsSummary.filter((s): s is string => typeof s === 'string') }
+          : {}),
+      };
+    }
+  }
+
+  return {
+    intent:
+      obj.intent === 'nearby_search' ||
+      obj.intent === 'route_directions' ||
+      obj.intent === 'area_exploration'
+        ? obj.intent
+        : obj.kind === 'route' || obj.kind === 'places_and_route'
+          ? 'route_directions'
+          : 'place_search',
+    query: typeof obj.query === 'string' ? obj.query : '',
+    ...(typeof obj.locationLabel === 'string'
+      ? { locationLabel: obj.locationLabel }
+      : typeof obj.title === 'string'
+        ? { locationLabel: obj.title }
+        : {}),
+    center: { latitude: lat, longitude: lng },
+    zoom: typeof obj.zoom === 'number' ? obj.zoom : 13,
+    provider: obj.provider === 'google_maps' ? 'google_maps' : 'openstreetmap',
+    attribution:
+      typeof obj.attribution === 'string' ? obj.attribution : '© OpenStreetMap contributors',
+    places,
+    ...(route ? { route } : {}),
+    externalGoogleMapsUrl:
+      typeof obj.externalGoogleMapsUrl === 'string'
+        ? obj.externalGoogleMapsUrl
+        : typeof obj.googleMapsExploreUrl === 'string'
+          ? obj.googleMapsExploreUrl
+          : typeof obj.externalMapsUrl === 'string'
+            ? obj.externalMapsUrl
+            : `https://www.google.com/maps/search/?api=1&query=${lat},${lng}`,
+    ...(typeof obj.requiresUserLocationPrompt === 'boolean'
+      ? { requiresUserLocationPrompt: obj.requiresUserLocationPrompt }
+      : typeof obj.requiresLocationPermission === 'boolean'
+        ? { requiresUserLocationPrompt: obj.requiresLocationPermission }
+        : {}),
+    ...(typeof obj.note === 'string'
+      ? { note: obj.note }
+      : typeof obj.limitationsNotice === 'string'
+        ? { note: obj.limitationsNotice }
+        : {}),
   };
 }
 
@@ -980,6 +1222,18 @@ export function applyDebateSseEvent(
     };
   }
 
+  if (eventName === 'map_payload') {
+    const incomingMap = normalizeMapPayload(parsed.mapPayload ?? parsed);
+    if (!incomingMap) return { nextState: prev, effects };
+    return {
+      nextState: {
+        ...prev,
+        mapPayload: incomingMap,
+      },
+      effects,
+    };
+  }
+
   if (eventName === 'trace') {
     const steps = extractTraceSteps(parsed);
     const label =
@@ -1000,6 +1254,7 @@ export function applyDebateSseEvent(
     const nextCapabilityBadges =
       normalizeCapabilityBadges(parsed.capabilityBadges) ?? prev.capabilityBadges;
     const nextTaskPlan = normalizeTaskPlan(parsed.taskPlan) ?? prev.taskPlan;
+    const nextMapPayload = normalizeMapPayload(parsed.mapPayload) ?? prev.mapPayload;
 
     return {
       nextState: {
@@ -1030,6 +1285,7 @@ export function applyDebateSseEvent(
         attachmentReport: nextAttachmentReport,
         capabilityBadges: nextCapabilityBadges,
         taskPlan: nextTaskPlan,
+        mapPayload: nextMapPayload,
       },
       effects,
     };
@@ -1114,6 +1370,7 @@ export function applyDebateSseEvent(
     const nextCapabilityBadges =
       normalizeCapabilityBadges(parsed.capabilityBadges) ?? prev.capabilityBadges;
     const nextTaskPlan = normalizeTaskPlan(parsed.taskPlan) ?? prev.taskPlan;
+    const nextMapPayload = normalizeMapPayload(parsed.mapPayload) ?? prev.mapPayload;
 
     return {
       nextState: {
@@ -1148,6 +1405,7 @@ export function applyDebateSseEvent(
         attachmentReport: nextAttachmentReport,
         capabilityBadges: nextCapabilityBadges,
         taskPlan: nextTaskPlan,
+        mapPayload: nextMapPayload,
       },
       effects,
     };

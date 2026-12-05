@@ -134,6 +134,8 @@ interface CommandDockProps {
   user?: User | null;
   selectedModelId?: StudioModelId;
   onSelectModel?: (modelId: StudioModelId) => void;
+  onOpenPromptEnhancer?: () => void;
+  onOpenVisualRegionSearch?: () => void;
 }
 
 interface SpeechRecognitionEventLike {
@@ -674,6 +676,8 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
   user = null,
   selectedModelId = 'gemini-4-hydrogen',
   onSelectModel,
+  onOpenPromptEnhancer,
+  onOpenVisualRegionSearch,
 }) => {
   const prefersReducedMotion = Boolean(useReducedMotion());
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -2293,6 +2297,21 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
                             <HardDrive className="w-3.5 h-3.5 shrink-0" style={{ color: modeTintColor }} />
                             <span>Attach from Google Drive</span>
                           </button>
+                          {onOpenVisualRegionSearch && (
+                            <button
+                              type="button"
+                              role="menuitem"
+                              onClick={() => {
+                                setPlusMenuOpen(false);
+                                onOpenVisualRegionSearch();
+                              }}
+                              className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-xs font-medium transition-colors hover:bg-white/10 cursor-pointer text-left"
+                              style={{ color: 'var(--text-primary)' }}
+                            >
+                              <Sparkles className="w-3.5 h-3.5 shrink-0" style={{ color: modeTintColor }} />
+                              <span>Visual Region Search</span>
+                            </button>
+                          )}
                         </div>
 
                         <div
@@ -2731,6 +2750,27 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
                               : 'Polish'}
                         </span>
                       </motion.button>
+                      {onOpenPromptEnhancer && (
+                        <motion.button
+                          type="button"
+                          onClick={onOpenPromptEnhancer}
+                          disabled={isPolishingPrompt || isGenerating}
+                          whileHover={prefersReducedMotion ? undefined : TACTILE_HOVER}
+                          whileTap={prefersReducedMotion ? undefined : TACTILE_TAP}
+                          transition={TACTILE_TRANSITION}
+                          title="Open AI Prompt Enhancer (Light, Detailed, Professional, Technical comparison)"
+                          aria-label="Open AI Prompt Enhancer"
+                          className="h-9 px-2.5 rounded-full border inline-flex items-center gap-1 text-xs font-medium transition-colors hover:bg-white/10 disabled:opacity-60 cursor-pointer touch-manipulation shrink-0"
+                          style={{
+                            backgroundColor: 'transparent',
+                            borderColor: 'var(--border-subtle)',
+                            color: 'var(--text-secondary)',
+                          }}
+                        >
+                          <Sparkles className="w-3.5 h-3.5 shrink-0" style={{ color: modeTintColor }} />
+                          <span className="hidden md:inline">Enhance</span>
+                        </motion.button>
+                      )}
                     </motion.div>
                   )}
                 </AnimatePresence>

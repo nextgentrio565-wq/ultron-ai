@@ -268,7 +268,7 @@ export function createHash(data: unknown): string {
   return crypto.createHash('sha256').update(canonical).digest('hex');
 }
 
-function computePlanChecksum(plan: Omit<TaskPlan, 'checksum'>): string {
+export function computePlanChecksum(plan: Omit<TaskPlan, 'checksum'>): string {
   const payload = {
     taskId: plan.taskId,
     callerKey: plan.callerKey,
@@ -283,6 +283,15 @@ function computePlanChecksum(plan: Omit<TaskPlan, 'checksum'>): string {
     batchTimeoutMs: plan.batchTimeoutMs,
     pauseReason: plan.pauseReason ?? null,
     completionReport: plan.completionReport ?? null,
+    capabilityBadges: (plan.capabilityBadges ?? []).map((b) => ({
+      intent: b.intent,
+      capability: b.capability,
+      toolsUsed: b.toolsUsed,
+      risk: b.risk,
+      timestamp: b.timestamp,
+      supported: b.supported ?? null,
+      reason: b.reason ?? null,
+    })),
     steps: plan.steps.map((s) => ({
       id: s.id,
       title: s.title,

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDown,
@@ -115,6 +115,7 @@ import {
   IMAGE_STYLE_PRESETS,
   ImageAspectRatio,
   ImageStylePreset,
+  MapPayloadUI,
   MediaType,
   OutputType,
   PublicShareSnapshot,
@@ -133,6 +134,7 @@ import {
   VideoAspectRatio,
   VideoMotionPreset,
   WebSearchPreference,
+  WorkspaceDocumentItem,
 } from './types/ultron';
 import {
   downloadMessageAsPdf,
@@ -200,6 +202,18 @@ import {
 import { getPrefersReducedMotion, StreamRevealBuffer } from './lib/streamPacer';
 import { needsComparisonTable } from './lib/responseActions';
 
+const InteractiveMapCard = lazy(() =>
+  import('./components/InteractiveMapCard').then((m) => ({ default: m.InteractiveMapCard })),
+);
+const PromptEnhancerModal = lazy(() =>
+  import('./components/PromptEnhancerModal').then((m) => ({ default: m.PromptEnhancerModal })),
+);
+const VisualRegionSearchModal = lazy(() =>
+  import('./components/VisualRegionSearchModal').then((m) => ({
+    default: m.VisualRegionSearchModal,
+  })),
+);
+
 // Module-scoped motion configs & ranges (prevents Motion/React 19 useSpring update-depth loops)
 const STAGE_POINTER_SPRING = { stiffness: 160, damping: 24, mass: 0.7 };
 const STAGE_AURA_SPRING = { stiffness: 180, damping: 26 };
@@ -225,6 +239,7 @@ interface StreamingAssistantState {
   attachmentReport?: AttachmentContextReport;
   capabilityBadges?: CapabilityBadgeUI[];
   taskPlan?: TaskPlanUI;
+  mapPayload?: MapPayloadUI;
   content: string;
   mode: ChatMode;
   outputType: OutputType;
@@ -248,6 +263,7 @@ type MessageVerificationMeta = Pick<
   | 'attachmentReport'
   | 'capabilityBadges'
   | 'taskPlan'
+  | 'mapPayload'
 >;
 
 const ACTION_BAR_CONTAINER_VARIANTS = {
@@ -522,6 +538,11 @@ export default function App() {
   );
   const rightPanelOpenRef = useRef<boolean>(rightPanelOpen);
   rightPanelOpenRef.current = rightPanelOpen;
+  const [promptEnhancerOpen, setPromptEnhancerOpen] = useState(false);
+  const [visualRegionSearchOpen, setVisualRegionSearchOpen] = useState(false);
+  const [externalWorkspaceDoc, setExternalWorkspaceDoc] = useState<WorkspaceDocumentItem | null>(
+    null,
+  );
 
   const [selectedModelId, setSelectedModelId] = useState<StudioModelId>('gemini-4-hydrogen');
   const [spatialCamera, setSpatialCamera] = useState<{
@@ -1646,6 +1667,51 @@ export default function App() {
       }
     }
   };
+
+  const handleRenameThread = async (id: string, nextTitle: string) => {
+    const cleaned = nextTitle.trim().slice(0, 120);
+    if (!cleaned) return;
+    setThreads((prev) =>
+      prev.map((t) => (t.id === id ? { ...t, title: cleaned, updatedAt: Date.now() } : t)),
+    );
+    if (user && cloudThreadIdsRef.current.has(id)) {
+      try {
+        await updateCloudThread(id, { title: cleaned });
+      } catch {
+        setErrorBanner('Could not rename thread in Cloud History.');
+      }
+    }
+  };
+
+  const handleTogglePinThread = (id: string) => {
+    setThreads((prev) =>
+      prev.map((t) => (t.id === id ? { ...t, pinned: !t.pinned, updatedAt: Date.now() } : t)),
+    );
+  };
+
+  const handleToggleArchiveThread = (id: string) => {
+    setThreads((prev) =>
+      prev.map((t) => (t.id === id ? { ...t, archived: !t.archived, updatedAt: Date.now() } : t)),
+    );
+  };
+
+  const handleOpenInWorkspace = useCallback(
+    (msg: ChatMessage, fallbackTitle: string) => {
+      const codeFenceMatch = msg.content.match(/```(html|svg)\s*\n([\s\S]*?)```/i);
+      const isHtmlArtifact = Boolean(codeFenceMatch);
+      const now = Date.now();
+      const docItem: WorkspaceDocumentItem = {
+        id: `doc-msg-${msg.id}`,
+        title: fallbackTitle.slice(0, 80) || 'ULTRON Workspace Document',
+        kind: isHtmlArtifact ? 'code_widget' : 'document',
+        content: isHtmlArtifact ? codeFenceMatch![2].trim() : msg.content,
+        updatedAt: now,
+      };
+      setExternalWorkspaceDoc(docItem);
+      setRightPanelOpen(true);
+    },
+    [],
+  );
 
   const handleSaveCustomRole = async (role: {
     id?: string;
@@ -2780,6 +2846,7 @@ export default function App() {
               eventName === 'model_done' ||
               eventName === 'citations' ||
               eventName === 'capability_badges' ||
+              eventName === 'map_payload' ||
               eventName === 'task_plan_created' ||
               eventName === 'step_status_update' ||
               eventName === 'approval_required' ||
@@ -2824,6 +2891,7 @@ export default function App() {
                       researchReport: snapshot.researchReport,
                       attachmentReport: snapshot.attachmentReport,
                       capabilityBadges: snapshot.capabilityBadges,
+                      mapPayload: snapshot.mapPayload ?? prev.mapPayload,
                       taskPlan: snapshot.taskPlan
                         ? {
                             ...snapshot.taskPlan,
@@ -2855,6 +2923,7 @@ export default function App() {
         const finalResearchReport = streamState.researchReport;
         const finalAttachmentReport = streamState.attachmentReport;
         const finalCapabilityBadges = streamState.capabilityBadges;
+        const finalMapPayload = streamState.mapPayload;
         const finalTaskPlan = streamState.taskPlan
           ? {
               ...streamState.taskPlan,
@@ -2896,7 +2965,8 @@ export default function App() {
             Boolean(finalResearchReport) ||
             Boolean(finalAttachmentReport) ||
             Boolean(finalCapabilityBadges) ||
-            Boolean(finalTaskPlan)
+            Boolean(finalTaskPlan) ||
+            Boolean(finalMapPayload)
           ) {
             setMsgVerificationMetaById((prev) => ({
               ...prev,
@@ -2911,6 +2981,7 @@ export default function App() {
                 attachmentReport: finalAttachmentReport,
                 capabilityBadges: finalCapabilityBadges,
                 taskPlan: finalTaskPlan,
+                mapPayload: finalMapPayload,
               },
             }));
           }
@@ -2937,6 +3008,7 @@ export default function App() {
               attachmentReport: finalAttachmentReport,
               capabilityBadges: finalCapabilityBadges,
               taskPlan: finalTaskPlan,
+              mapPayload: finalMapPayload,
               mediaType: finalMediaType,
               mediaPayload: finalMediaPayload,
               mediaBadge: finalMediaBadge,
@@ -3568,6 +3640,7 @@ export default function App() {
               researchReport: msg.researchReport ?? verificationMeta?.researchReport,
               attachmentReport: msg.attachmentReport ?? verificationMeta?.attachmentReport,
               capabilityBadges: msg.capabilityBadges ?? verificationMeta?.capabilityBadges,
+              mapPayload: msg.mapPayload ?? verificationMeta?.mapPayload,
               taskPlan: resolvedTaskPlan,
             }
           : msg;
@@ -3877,6 +3950,16 @@ export default function App() {
                       clarificationDisabled={isBusyGenerating}
                     />
                   )}
+                  {effectiveMsg.mapPayload && (
+                    <Suspense fallback={null}>
+                      <InteractiveMapCard
+                        mapPayload={effectiveMsg.mapPayload}
+                        onAskFollowUp={(nextPrompt) =>
+                          void executePrompt(nextPrompt, { outputType: 'chat' })
+                        }
+                      />
+                    </Suspense>
+                  )}
                   {effectiveMsg.taskPlan && (
                     <TaskExecutionPanel
                       plan={effectiveMsg.taskPlan}
@@ -4112,6 +4195,30 @@ export default function App() {
                       >
                         <BookOpen className="w-3.5 h-3.5" />
                         Study Pack
+                      </motion.button>
+
+                      <motion.button
+                        variants={ACTION_BAR_ITEM_VARIANTS}
+                        whileHover={prefersReducedMotion ? undefined : { y: -1, scale: 1.02 }}
+                        whileTap={prefersReducedMotion ? undefined : TACTILE_TAP}
+                        transition={TACTILE_TRANSITION}
+                        type="button"
+                        onClick={() =>
+                          handleOpenInWorkspace(
+                            msg,
+                            prevUserPrompt || activeThread?.title || 'ULTRON Document',
+                          )
+                        }
+                        className="inline-flex items-center gap-1.5 min-h-[36px] px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors cursor-pointer touch-manipulation"
+                        style={{
+                          backgroundColor: 'var(--bg-elevated)',
+                          borderColor: 'var(--border-subtle)',
+                          color: 'var(--text-muted)',
+                        }}
+                        title="Open this output in the editable Creation & Document Workspace"
+                      >
+                        <Layers className="w-3.5 h-3.5" />
+                        Workspace
                       </motion.button>
 
                       {msg.mode !== 'debate' && (
@@ -4769,6 +4876,8 @@ export default function App() {
       onToggleTaskPlanning={setEnableTaskPlanning}
       selectedModelId={selectedModelId}
       onSelectModel={handleSelectStudioModel}
+      onOpenPromptEnhancer={() => setPromptEnhancerOpen(true)}
+      onOpenVisualRegionSearch={() => setVisualRegionSearchOpen(true)}
     />
   );
 
@@ -4827,6 +4936,9 @@ export default function App() {
           onSelectThread={handleSelectThread}
           onSelectMessageMatch={handleSelectMessageMatch}
           onDeleteThread={(id) => void handleDeleteThread(id)}
+          onRenameThread={(id, title) => void handleRenameThread(id, title)}
+          onTogglePinThread={handleTogglePinThread}
+          onToggleArchiveThread={handleToggleArchiveThread}
           onUpdateThreadLabel={(id, label) => void handleUpdateThreadLabel(id, label)}
           onOpenDrawer={(d) => {
             setOpenDrawer(d);
@@ -5466,6 +5578,16 @@ export default function App() {
                       )}
 
                       <div className="min-h-[24px]">
+                        {streamingMsg.mapPayload && (
+                          <Suspense fallback={null}>
+                            <InteractiveMapCard
+                              mapPayload={streamingMsg.mapPayload}
+                              onAskFollowUp={(nextPrompt) =>
+                                void executePrompt(nextPrompt, { outputType: 'chat' })
+                              }
+                            />
+                          </Suspense>
+                        )}
                         {streamingMsg.taskPlan && (
                           <TaskExecutionPanel
                             plan={
@@ -5804,7 +5926,7 @@ export default function App() {
         )}
       </main>
 
-      {/* Third Studio Pane: Collapsible Right File Explorer (Hidden on Minimal Homepage) */}
+      {/* Third Studio Pane: Collapsible Right File Explorer & Integrated Workspace */}
       <RightContextPanel
         isOpen={!showWelcome && rightPanelOpen}
         onToggleOpen={handleToggleRightPanel}
@@ -5816,6 +5938,10 @@ export default function App() {
         estimatedContextTokens={estimatedContextTokens}
         maxContextTokens={128000}
         activeModelLabel={activeModelLabel}
+        externalWorkspaceDoc={externalWorkspaceDoc}
+        onRefineWorkspaceDoc={(prompt) => {
+          void executePrompt(prompt, { outputType: 'chat' });
+        }}
       />
 
       {/* Studio Slide-Over Drawers */}
@@ -5882,6 +6008,63 @@ export default function App() {
         onInsertIntoChat={(pack) => void handleInsertStudyPackIntoChat(pack)}
         onClose={() => setStudyPackOpen(false)}
       />
+
+      {/* Multi-Level AI Prompt Enhancer Modal */}
+      <Suspense fallback={null}>
+        <PromptEnhancerModal
+          open={promptEnhancerOpen}
+          originalPrompt={input}
+          contextSummary={activeThread?.title || ''}
+          onApplyEnhancedPrompt={(enhancedText: string) => {
+            setComposerUndoDraft(input);
+            setInput(enhancedText);
+            setPolishPulseSeq((s) => s + 1);
+            setFocusComposerSeq((s) => s + 1);
+          }}
+          onClose={() => setPromptEnhancerOpen(false)}
+        />
+      </Suspense>
+
+      {/* Multimodal Visual Region Search ("Circle to Search"-style) Modal */}
+      <Suspense fallback={null}>
+        <VisualRegionSearchModal
+          open={visualRegionSearchOpen}
+          initialImageDataUrl={
+            attachments.find((a) => Boolean(a.previewUrl) || a.content.startsWith('data:image/'))
+              ?.previewUrl ||
+            attachments.find((a) => a.content.startsWith('data:image/'))?.content
+          }
+          initialImageName={
+            attachments.find((a) => Boolean(a.previewUrl) || a.content.startsWith('data:image/'))
+              ?.name
+          }
+          onSubmitRegionSearch={({
+            croppedDataUrl,
+            fileName,
+            question,
+          }: {
+            croppedDataUrl: string;
+            fileName: string;
+            question: string;
+          }) => {
+            const croppedAttachment: AttachmentItem = {
+              id: generateSafeId('att'),
+              name: fileName,
+              type: 'file',
+              mimeType: 'image/png',
+              previewUrl: croppedDataUrl,
+              content: croppedDataUrl,
+            };
+            setAttachments((prev) => [...prev.slice(-7), croppedAttachment]);
+            setOutputType('chat');
+            void executePrompt(question, {
+              outputType: 'chat',
+              retryAttachments: [...attachments.slice(-6), croppedAttachment],
+            });
+          }}
+          onClose={() => setVisualRegionSearchOpen(false)}
+        />
+      </Suspense>
 
       {/* Public Share Privacy Guard & Expiry Modal (FEAT-09) */}
       <ShareGuardModal
