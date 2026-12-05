@@ -972,7 +972,7 @@ export class IntelligenceOrchestrator {
       let activeTaskPlan: TaskPlan | undefined;
       if (
         normalizedPayload.enableTaskPlanning === true ||
-        (Array.isArray(normalizedPayload.rawTaskSteps) && normalizedPayload.rawTaskSteps.length > 0) ||
+        normalizedPayload.rawTaskSteps !== undefined ||
         normalizedPayload.taskId
       ) {
         const effectiveThreadId = (normalizedPayload.threadId || 'default_thread').trim();
@@ -1925,7 +1925,7 @@ export class IntelligenceOrchestrator {
     nowMs?: number;
   }): TaskPlan {
     const rawSteps =
-      Array.isArray(params.steps) && params.steps.length > 0
+      params.steps !== undefined
         ? params.steps
         : decomposePromptIntoTaskSteps(params.goal);
 

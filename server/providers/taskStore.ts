@@ -181,8 +181,12 @@ export class TaskStateTransitionError extends TaskValidationError {
 }
 
 export class TaskPersistenceError extends TaskValidationError {
-  constructor(message = 'Failed to persist task execution state to checkpoint storage.') {
-    super('STORAGE_WRITE_FAILED', message, 500);
+  constructor(
+    message = 'Failed to persist task execution state to checkpoint storage.',
+    code = 'STORAGE_WRITE_FAILED',
+    httpStatus = 500,
+  ) {
+    super(code, message, httpStatus);
     this.name = 'TaskPersistenceError';
   }
 }
@@ -270,20 +274,41 @@ function computePlanChecksum(plan: Omit<TaskPlan, 'checksum'>): string {
     callerKey: plan.callerKey,
     threadId: plan.threadId,
     goal: plan.goal,
+    detectedIntent: plan.detectedIntent,
     planVersion: plan.planVersion,
     status: plan.status,
+    currentStepIndex: plan.currentStepIndex,
+    createdAt: plan.createdAt,
+    updatedAt: plan.updatedAt,
+    batchTimeoutMs: plan.batchTimeoutMs,
+    pauseReason: plan.pauseReason ?? null,
+    completionReport: plan.completionReport ?? null,
     steps: plan.steps.map((s) => ({
       id: s.id,
       title: s.title,
       description: s.description,
       actionType: s.actionType,
       capability: s.capability,
+      executable:
+        typeof s.executable === 'boolean'
+          ? s.executable
+          : isCapabilityExecutableInV1(s.capability),
       risk: s.risk,
       status: s.status,
+      retryCount: s.retryCount ?? 0,
+      maxRetries: s.maxRetries ?? 0,
       dependsOn: s.dependsOn ?? [],
       paramsHash: createHash(s.params),
-      result: s.result,
-      executionReceipt: s.executionReceipt,
+      result: s.result ?? null,
+      error: s.error ?? null,
+      approvalToken: s.approvalToken ?? null,
+      approvalExpiresAt: s.approvalExpiresAt ?? null,
+      approvalParamsHash: s.approvalParamsHash ?? null,
+      dispatchedAttemptId: s.dispatchedAttemptId ?? null,
+      dispatchedAt: s.dispatchedAt ?? null,
+      completedAt: s.completedAt ?? null,
+      executionReceipt: s.executionReceipt ?? null,
+      reconciledBy: s.reconciledBy ?? null,
     })),
   };
   return createHash(payload);
@@ -355,49 +380,187 @@ function persistTaskPlanToDisk(plan: TaskPlan): void {
   plan.checksum = copy.checksum;
 }
 
-function validateLoadedPlan(raw: unknown, nowMs = Date.now()): TaskPlan | null {
-  if (!raw || typeof raw !== 'object') return null;
+type LoadedPlanClassification =
+  | { kind: 'valid'; plan: TaskPlan; mutated: boolean }
+  | { kind: 'expired' }
+  | { kind: 'corrupt'; reason: string };
+
+function quarantineCorruptTaskFile(fullPath: string, nowMs = Date.now()): string {
+  const resolved = path.resolve(fullPath);
+  if (!resolved.startsWith(taskCheckpointDir + path.sep)) {
+    throw new TaskPersistenceError(
+      'Refused to quarantine checkpoint file outside storage directory.',
+      'STORAGE_WRITE_FAILED',
+      500,
+    );
+  }
+  const quarantinePath = `${resolved}.corrupt.${nowMs}.${crypto.randomBytes(4).toString('hex')}`;
+  fs.renameSync(resolved, quarantinePath);
+  applyRestrictivePermissions(quarantinePath, 0o600);
+  return quarantinePath;
+}
+
+function preserveCorruptStoreSnapshot(fullPath: string, rawContent: string, nowMs = Date.now()): void {
+  const resolved = path.resolve(fullPath);
+  if (!resolved.startsWith(taskCheckpointDir + path.sep)) return;
+  try {
+    const existingSnapshots = fs
+      .readdirSync(taskCheckpointDir)
+      .filter((f) => f.startsWith(`${path.basename(resolved)}.corrupt.`));
+    if (existingSnapshots.length === 0) {
+      const snapshotPath = `${resolved}.corrupt.${nowMs}.${crypto.randomBytes(4).toString('hex')}`;
+      fs.writeFileSync(snapshotPath, rawContent, { encoding: 'utf8', mode: 0o600 });
+      applyRestrictivePermissions(snapshotPath, 0o600);
+    }
+  } catch {
+    // Best-effort forensic snapshot preservation; primary error will be thrown by caller
+  }
+}
+
+function isValidApprovalTicketRecord(item: unknown): item is ApprovalTicket {
+  if (!item || typeof item !== 'object' || Array.isArray(item)) return false;
+  const obj = item as Record<string, unknown>;
+  return (
+    typeof obj.approvalToken === 'string' &&
+    obj.approvalToken.startsWith('appr_') &&
+    typeof obj.taskId === 'string' &&
+    SAFE_ID_REGEX.test(obj.taskId) &&
+    typeof obj.callerKey === 'string' &&
+    obj.callerKey.trim().length > 0 &&
+    typeof obj.threadId === 'string' &&
+    obj.threadId.trim().length > 0 &&
+    typeof obj.planVersion === 'number' &&
+    Number.isInteger(obj.planVersion) &&
+    obj.planVersion >= 1 &&
+    typeof obj.stepId === 'string' &&
+    SAFE_STEP_ID_REGEX.test(obj.stepId) &&
+    typeof obj.actionType === 'string' &&
+    obj.actionType.trim().length > 0 &&
+    typeof obj.paramsHash === 'string' &&
+    obj.paramsHash.length === 64 &&
+    typeof obj.issuedAt === 'number' &&
+    Number.isFinite(obj.issuedAt) &&
+    typeof obj.expiresAt === 'number' &&
+    Number.isFinite(obj.expiresAt)
+  );
+}
+
+function isValidExecutionLedgerRecord(item: unknown): item is ConsequentialExecutionRecord {
+  if (!item || typeof item !== 'object' || Array.isArray(item)) return false;
+  const obj = item as Record<string, unknown>;
+  const validStatus =
+    obj.status === 'dispatched' || obj.status === 'confirmed' || obj.status === 'failed';
+  return (
+    typeof obj.key === 'string' &&
+    obj.key.includes(':') &&
+    typeof obj.taskId === 'string' &&
+    SAFE_ID_REGEX.test(obj.taskId) &&
+    typeof obj.stepId === 'string' &&
+    SAFE_STEP_ID_REGEX.test(obj.stepId) &&
+    obj.key === `${obj.taskId}:${obj.stepId}` &&
+    typeof obj.callerKey === 'string' &&
+    obj.callerKey.trim().length > 0 &&
+    typeof obj.threadId === 'string' &&
+    obj.threadId.trim().length > 0 &&
+    typeof obj.attemptId === 'string' &&
+    obj.attemptId.trim().length > 0 &&
+    typeof obj.actionType === 'string' &&
+    obj.actionType.trim().length > 0 &&
+    typeof obj.paramsHash === 'string' &&
+    obj.paramsHash.length === 64 &&
+    validStatus &&
+    typeof obj.dispatchedAt === 'number' &&
+    Number.isFinite(obj.dispatchedAt) &&
+    (obj.receipt === undefined || typeof obj.receipt === 'string') &&
+    (obj.confirmedAt === undefined ||
+      (typeof obj.confirmedAt === 'number' && Number.isFinite(obj.confirmedAt)))
+  );
+}
+
+function classifyLoadedPlan(
+  raw: unknown,
+  expectedTaskId: string | null,
+  nowMs = Date.now(),
+): LoadedPlanClassification {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { kind: 'corrupt', reason: 'Checkpoint payload is not a JSON object.' };
+  }
   const obj = raw as Record<string, unknown>;
   if (
     typeof obj.taskId !== 'string' ||
     !SAFE_ID_REGEX.test(obj.taskId) ||
+    (expectedTaskId !== null && obj.taskId !== expectedTaskId) ||
     typeof obj.callerKey !== 'string' ||
     !obj.callerKey.trim() ||
     typeof obj.threadId !== 'string' ||
     !obj.threadId.trim() ||
     typeof obj.goal !== 'string' ||
+    !obj.goal.trim() ||
+    typeof obj.detectedIntent !== 'string' ||
     typeof obj.planVersion !== 'number' ||
     !Number.isInteger(obj.planVersion) ||
     obj.planVersion < 1 ||
+    typeof obj.status !== 'string' ||
+    typeof obj.currentStepIndex !== 'number' ||
+    !Number.isInteger(obj.currentStepIndex) ||
+    obj.currentStepIndex < 0 ||
     typeof obj.createdAt !== 'number' ||
+    !Number.isFinite(obj.createdAt) ||
     typeof obj.updatedAt !== 'number' ||
+    !Number.isFinite(obj.updatedAt) ||
+    typeof obj.batchTimeoutMs !== 'number' ||
+    !Number.isFinite(obj.batchTimeoutMs) ||
     !Array.isArray(obj.steps) ||
     obj.steps.length === 0 ||
     obj.steps.length > MAX_TASK_STEPS
   ) {
-    return null;
+    return { kind: 'corrupt', reason: 'Checkpoint schema fields are missing or invalid.' };
   }
 
-  // Check TTL expiration (24 hours)
-  if (nowMs - obj.updatedAt > CHECKPOINT_TTL_MS) {
-    return null;
+  for (const rawStep of obj.steps) {
+    if (!rawStep || typeof rawStep !== 'object' || Array.isArray(rawStep)) {
+      return { kind: 'corrupt', reason: 'Step entry is not a plain object.' };
+    }
+    const s = rawStep as Record<string, unknown>;
+    if (
+      typeof s.id !== 'string' ||
+      !SAFE_STEP_ID_REGEX.test(s.id) ||
+      typeof s.title !== 'string' ||
+      !s.title.trim() ||
+      typeof s.description !== 'string' ||
+      typeof s.actionType !== 'string' ||
+      typeof s.capability !== 'string' ||
+      (s.risk !== 'safe' && s.risk !== 'consequential') ||
+      typeof s.status !== 'string' ||
+      !s.params ||
+      typeof s.params !== 'object' ||
+      Array.isArray(s.params)
+    ) {
+      return { kind: 'corrupt', reason: 'Step schema fields are missing or invalid.' };
+    }
   }
 
   const storedChecksum = typeof obj.checksum === 'string' ? obj.checksum : '';
-  if (!storedChecksum) return null;
+  if (!storedChecksum) {
+    return { kind: 'corrupt', reason: 'Checkpoint checksum is missing.' };
+  }
 
-  const cloneForVerify = { ...(obj as unknown as TaskPlan) };
+  const cloneForVerify = structuredClone(obj as unknown as TaskPlan);
   delete cloneForVerify.checksum;
   const expectedChecksum = computePlanChecksum(cloneForVerify);
   if (!timingSafeStringEqual(storedChecksum, expectedChecksum)) {
-    return null;
+    return { kind: 'corrupt', reason: 'Checkpoint SHA-256 checksum mismatch.' };
   }
 
-  // Validate step dependency graph integrity before accepting disk checkpoint
   try {
     validateTaskDependencies(cloneForVerify.steps);
   } catch {
-    return null;
+    return { kind: 'corrupt', reason: 'Checkpoint step dependency graph is invalid.' };
+  }
+
+  // Only classify as expired AFTER structural and cryptographic integrity are verified
+  if (nowMs - cloneForVerify.updatedAt > CHECKPOINT_TTL_MS) {
+    return { kind: 'expired' };
   }
 
   // Reconcile any interrupted steps that were left in 'running' state during an ungraceful server restart
@@ -422,95 +585,208 @@ function validateLoadedPlan(raw: unknown, nowMs = Date.now()): TaskPlan | null {
     }
   }
   cloneForVerify.checksum = computePlanChecksum(cloneForVerify);
-  if (mutated) {
-    try {
-      persistTaskPlanToDisk(cloneForVerify);
-    } catch {
-      // Do not fail store hydration if recovery rewrite cannot write
-    }
-  }
-  return cloneForVerify;
+  return { kind: 'valid', plan: cloneForVerify, mutated };
 }
 
 export function reloadTaskStoreFromDisk(nowMs = Date.now()): void {
-  taskStore.clear();
-  activeApprovals.clear();
-  executionLedger.clear();
-  isLoadedFromDisk = true;
+  // Ensure directory exists and is accessible; throws TaskPersistenceError on failure without marking store loaded
+  ensureCheckpointDir();
 
+  let files: string[];
   try {
-    ensureCheckpointDir();
-    const files = fs.readdirSync(taskCheckpointDir);
-    for (const file of files) {
-      if (file === '_approvals.json') {
-        try {
-          const raw = JSON.parse(
-            fs.readFileSync(path.resolve(taskCheckpointDir, file), 'utf8'),
-          );
-          if (Array.isArray(raw)) {
-            for (const item of raw) {
-              if (
-                item &&
-                typeof item === 'object' &&
-                typeof item.approvalToken === 'string' &&
-                typeof item.expiresAt === 'number' &&
-                item.expiresAt > nowMs
-              ) {
-                activeApprovals.set(item.approvalToken, item as ApprovalTicket);
-              }
-            }
-          }
-        } catch {
-          // Ignore corrupted approvals file and start clean
-        }
-        continue;
-      }
-
-      if (file === '_execution_ledger.json') {
-        try {
-          const raw = JSON.parse(
-            fs.readFileSync(path.resolve(taskCheckpointDir, file), 'utf8'),
-          );
-          if (Array.isArray(raw)) {
-            for (const item of raw) {
-              if (item && typeof item === 'object' && typeof item.key === 'string') {
-                executionLedger.set(item.key, item as ConsequentialExecutionRecord);
-              }
-            }
-          }
-        } catch {
-          // Ignore corrupted ledger file
-        }
-        continue;
-      }
-
-      if (!file.endsWith('.task.json')) continue;
-      const fullPath = path.resolve(taskCheckpointDir, file);
-      try {
-        const raw = JSON.parse(fs.readFileSync(fullPath, 'utf8'));
-        const validated = validateLoadedPlan(raw, nowMs);
-        if (validated) {
-          taskStore.set(validated.taskId, validated);
-        } else {
-          // Remove corrupted or expired checkpoint file
-          try {
-            fs.unlinkSync(fullPath);
-          } catch {
-            // ignore
-          }
-        }
-      } catch {
-        // Corrupted JSON on disk -> remove safely
-        try {
-          fs.unlinkSync(fullPath);
-        } catch {
-          // ignore
-        }
-      }
-    }
-  } catch {
-    // Non-fatal if directory doesn't exist yet
+    files = fs.readdirSync(taskCheckpointDir);
+  } catch (err) {
+    if (err instanceof TaskPersistenceError) throw err;
+    throw new TaskPersistenceError(
+      'Unable to list checkpoint storage directory during hydration.',
+      'STORAGE_READ_FAILED',
+      500,
+    );
   }
+
+  const tempTasks = new Map<string, TaskPlan>();
+  const tempApprovals = new Map<string, ApprovalTicket>();
+  const tempLedger = new Map<string, ConsequentialExecutionRecord>();
+  const mutatedPlansToPersist: TaskPlan[] = [];
+
+  for (const file of files) {
+    if (file === '_approvals.json') {
+      const fullPath = path.resolve(taskCheckpointDir, file);
+      let rawText: string;
+      try {
+        rawText = fs.readFileSync(fullPath, 'utf8');
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code === 'ENOENT') continue;
+        throw new TaskPersistenceError(
+          'Unable to read approval tickets from checkpoint storage.',
+          'STORAGE_READ_FAILED',
+          500,
+        );
+      }
+
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(rawText);
+      } catch {
+        preserveCorruptStoreSnapshot(fullPath, rawText, nowMs);
+        throw new TaskPersistenceError(
+          'Approval ticket store (_approvals.json) is corrupted and could not be parsed.',
+          'APPROVAL_STORE_CORRUPTED',
+          500,
+        );
+      }
+
+      if (!Array.isArray(parsed)) {
+        preserveCorruptStoreSnapshot(fullPath, rawText, nowMs);
+        throw new TaskPersistenceError(
+          'Approval ticket store (_approvals.json) has an invalid root structure.',
+          'APPROVAL_STORE_CORRUPTED',
+          500,
+        );
+      }
+
+      for (const item of parsed) {
+        if (!isValidApprovalTicketRecord(item)) {
+          preserveCorruptStoreSnapshot(fullPath, rawText, nowMs);
+          throw new TaskPersistenceError(
+            'Approval ticket store (_approvals.json) contains a malformed record.',
+            'APPROVAL_STORE_CORRUPTED',
+            500,
+          );
+        }
+        if (item.expiresAt > nowMs) {
+          tempApprovals.set(item.approvalToken, item);
+        }
+      }
+      continue;
+    }
+
+    if (file === '_execution_ledger.json') {
+      const fullPath = path.resolve(taskCheckpointDir, file);
+      let rawText: string;
+      try {
+        rawText = fs.readFileSync(fullPath, 'utf8');
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code === 'ENOENT') continue;
+        throw new TaskPersistenceError(
+          'Unable to read consequential execution ledger from checkpoint storage.',
+          'STORAGE_READ_FAILED',
+          500,
+        );
+      }
+
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(rawText);
+      } catch {
+        preserveCorruptStoreSnapshot(fullPath, rawText, nowMs);
+        throw new TaskPersistenceError(
+          'Consequential execution ledger (_execution_ledger.json) is corrupted and cannot be treated as empty.',
+          'LEDGER_CORRUPTED',
+          500,
+        );
+      }
+
+      if (!Array.isArray(parsed)) {
+        preserveCorruptStoreSnapshot(fullPath, rawText, nowMs);
+        throw new TaskPersistenceError(
+          'Consequential execution ledger (_execution_ledger.json) has an invalid root structure.',
+          'LEDGER_CORRUPTED',
+          500,
+        );
+      }
+
+      for (const item of parsed) {
+        if (!isValidExecutionLedgerRecord(item)) {
+          preserveCorruptStoreSnapshot(fullPath, rawText, nowMs);
+          throw new TaskPersistenceError(
+            'Consequential execution ledger (_execution_ledger.json) contains a malformed record.',
+            'LEDGER_CORRUPTED',
+            500,
+          );
+        }
+        tempLedger.set(item.key, item);
+      }
+      continue;
+    }
+
+    if (!file.endsWith('.task.json')) continue;
+    const expectedTaskId = file.slice(0, -'.task.json'.length);
+    const fullPath = path.resolve(taskCheckpointDir, file);
+    if (!SAFE_ID_REGEX.test(expectedTaskId)) {
+      quarantineCorruptTaskFile(fullPath, nowMs);
+      continue;
+    }
+
+    let rawText: string;
+    try {
+      rawText = fs.readFileSync(fullPath, 'utf8');
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'ENOENT') continue;
+      throw new TaskPersistenceError(
+        `Failed to read task checkpoint "${file}" from storage.`,
+        'STORAGE_READ_FAILED',
+        500,
+      );
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawText);
+    } catch {
+      quarantineCorruptTaskFile(fullPath, nowMs);
+      continue;
+    }
+
+    const classified = classifyLoadedPlan(parsed, expectedTaskId, nowMs);
+    if (classified.kind === 'corrupt') {
+      quarantineCorruptTaskFile(fullPath, nowMs);
+      continue;
+    }
+    if (classified.kind === 'expired') {
+      try {
+        fs.unlinkSync(fullPath);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code !== 'ENOENT') {
+          throw new TaskPersistenceError(
+            `Failed to remove expired checkpoint "${file}".`,
+            'STORAGE_WRITE_FAILED',
+            500,
+          );
+        }
+      }
+      continue;
+    }
+
+    if (classified.mutated) {
+      mutatedPlansToPersist.push(classified.plan);
+    }
+    tempTasks.set(classified.plan.taskId, classified.plan);
+  }
+
+  // Durably persist all recovered interrupted tasks BEFORE publishing hydrated state
+  for (const recoveredPlan of mutatedPlansToPersist) {
+    persistTaskPlanToDisk(recoveredPlan);
+  }
+
+  // All loading, integrity checks, and recovery persistence succeeded -> publish atomically
+  taskStore.clear();
+  for (const [k, v] of tempTasks.entries()) {
+    taskStore.set(k, v);
+  }
+  activeApprovals.clear();
+  for (const [k, v] of tempApprovals.entries()) {
+    activeApprovals.set(k, v);
+  }
+  executionLedger.clear();
+  for (const [k, v] of tempLedger.entries()) {
+    executionLedger.set(k, v);
+  }
+  isLoadedFromDisk = true;
 }
 
 function ensureStoreInitialized(): void {
@@ -1090,16 +1366,70 @@ export function generateTaskPlan(
   const resolvedStepIds: string[] = [];
 
   for (let idx = 0; idx < rawSteps.length; idx++) {
-    const raw = rawSteps[idx]!;
-    if (raw.id !== undefined) {
-      if (typeof raw.id !== 'string' || !SAFE_STEP_ID_REGEX.test(raw.id.trim())) {
+    const raw = rawSteps[idx] as unknown;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new TaskValidationError(
+        'INVALID_STEP',
+        `Step at index ${idx} must be a non-null plain object.`,
+        400,
+      );
+    }
+    const stepObj = raw as Record<string, unknown>;
+
+    if (typeof stepObj.title !== 'string' || !stepObj.title.trim()) {
+      throw new TaskValidationError(
+        'INVALID_STEP_TITLE',
+        `Step at index ${idx} must include a non-empty string title.`,
+        400,
+      );
+    }
+    if (stepObj.title.trim().length > MAX_STEP_TITLE_CHARS) {
+      throw new TaskValidationError(
+        'INVALID_STEP_TITLE',
+        `Step at index ${idx} title cannot exceed ${MAX_STEP_TITLE_CHARS} characters.`,
+        400,
+      );
+    }
+
+    if (stepObj.description !== undefined) {
+      if (typeof stepObj.description !== 'string') {
+        throw new TaskValidationError(
+          'INVALID_STEP_DESCRIPTION',
+          `Step at index ${idx} description must be a string.`,
+          400,
+        );
+      }
+      if (stepObj.description.trim().length > MAX_STEP_DESC_CHARS) {
+        throw new TaskValidationError(
+          'INVALID_STEP_DESCRIPTION',
+          `Step at index ${idx} description cannot exceed ${MAX_STEP_DESC_CHARS} characters.`,
+          400,
+        );
+      }
+    }
+
+    if (stepObj.actionType !== undefined) {
+      if (
+        typeof stepObj.actionType !== 'string' ||
+        stepObj.actionType.trim().length > MAX_ACTION_TYPE_CHARS
+      ) {
+        throw new TaskValidationError(
+          'INVALID_ACTION_TYPE',
+          `Step at index ${idx} actionType must be a string within ${MAX_ACTION_TYPE_CHARS} characters.`,
+          400,
+        );
+      }
+    }
+
+    if (stepObj.id !== undefined) {
+      if (typeof stepObj.id !== 'string' || !SAFE_STEP_ID_REGEX.test(stepObj.id.trim())) {
         throw new TaskValidationError(
           'INVALID_STEP_ID',
           `Invalid step ID at index ${idx}: must match ${SAFE_STEP_ID_REGEX.source}.`,
           400,
         );
       }
-      const cleanStepId = raw.id.trim();
+      const cleanStepId = stepObj.id.trim();
       if (explicitIds.has(cleanStepId)) {
         throw new TaskValidationError(
           'DUPLICATE_STEP_ID',
@@ -1125,12 +1455,8 @@ export function generateTaskPlan(
     // Default actionType to 'read' only if omitted; explicit empty or unknown string is preserved for conservative check
     const rawAction = s.actionType === undefined ? 'read' : s.actionType;
     const actionType = (typeof rawAction === 'string' ? rawAction.trim() : '') || 'unknown';
-    const title = (typeof s.title === 'string' ? s.title : `Step ${idx + 1}`)
-      .trim()
-      .slice(0, MAX_STEP_TITLE_CHARS);
-    const description = (typeof s.description === 'string' ? s.description : '')
-      .trim()
-      .slice(0, MAX_STEP_DESC_CHARS);
+    const title = s.title.trim();
+    const description = (typeof s.description === 'string' ? s.description : '').trim();
     const params = validateAndCloneParams(s.params);
     const risk = classifyStepRisk(actionType, description, title, params);
     const capability = mapStepToCapability(actionType, title, description);
@@ -1156,7 +1482,7 @@ export function generateTaskPlan(
 
     return {
       id: resolvedStepIds[idx]!,
-      title: title || `Step ${idx + 1}`,
+      title,
       description,
       actionType,
       capability,
@@ -1227,16 +1553,45 @@ export function getTaskPlan(
   if (!plan) {
     const filePath = getTaskFilePath(cleanId);
     if (filePath && fs.existsSync(filePath)) {
+      let rawText: string;
       try {
-        const raw = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-        const validated = validateLoadedPlan(raw, nowMs);
-        if (validated) {
-          taskStore.set(validated.taskId, validated);
-          plan = validated;
-        }
+        rawText = fs.readFileSync(filePath, 'utf8');
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code === 'ENOENT') return null;
+        throw new TaskPersistenceError(
+          `Failed to read task checkpoint "${cleanId}" from storage.`,
+          'STORAGE_READ_FAILED',
+          500,
+        );
+      }
+
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(rawText);
       } catch {
+        quarantineCorruptTaskFile(filePath, nowMs);
         return null;
       }
+
+      const classified = classifyLoadedPlan(parsed, cleanId, nowMs);
+      if (classified.kind === 'corrupt') {
+        quarantineCorruptTaskFile(filePath, nowMs);
+        return null;
+      }
+      if (classified.kind === 'expired') {
+        try {
+          fs.unlinkSync(filePath);
+        } catch {
+          // ignore ENOENT
+        }
+        return null;
+      }
+      if (classified.mutated) {
+        persistTaskPlanToDisk(classified.plan);
+      }
+      taskStore.set(classified.plan.taskId, classified.plan);
+      plan = classified.plan;
     }
   }
 
@@ -2200,6 +2555,11 @@ export function reconcileUnknownOutcome(
     } else {
       executionLedger.delete(ledgerKey);
     }
+    try {
+      persistLedgerToDisk();
+    } catch {
+      // Best-effort disk rollback
+    }
     taskStore.set(taskId, previousPlan);
     throw err;
   }
@@ -2264,6 +2624,7 @@ export function resetTaskStoreForTesting(options?: { keepDiskFiles?: boolean }):
         for (const file of fs.readdirSync(taskCheckpointDir)) {
           if (
             file.endsWith('.task.json') ||
+            file.includes('.corrupt.') ||
             file === '_approvals.json' ||
             file === '_execution_ledger.json'
           ) {

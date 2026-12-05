@@ -144,7 +144,11 @@ import {
   startStreamingSpeechSession,
   togglePauseSpeech,
 } from './lib/voiceEngine';
-import { estimateReadingTime } from './lib/readingTime';
+import {
+  computeGenerationLengthProgress,
+  estimateReadingTime,
+  isLongResponseContent,
+} from './lib/readingTime';
 import { stripMentorBlocksForPlainText } from './lib/mentorBlocks';
 import {
   applyDebateSseEvent,
@@ -469,6 +473,8 @@ export default function App() {
   const prefersReducedMotionRef = useRef<boolean>(prefersReducedMotion);
   const [composerFocused, setComposerFocused] = useState(false);
   const [showScrollToBottom, setShowScrollToBottom] = useState(false);
+  const [chatReadingProgress, setChatReadingProgress] = useState(1);
+  const [chatHasScrollOverflow, setChatHasScrollOverflow] = useState(false);
   const [viewportMetrics, setViewportMetrics] = useState<{
     height: number | null;
     offsetTop: number;
@@ -517,7 +523,7 @@ export default function App() {
   const rightPanelOpenRef = useRef<boolean>(rightPanelOpen);
   rightPanelOpenRef.current = rightPanelOpen;
 
-  const [selectedModelId, setSelectedModelId] = useState<StudioModelId>('gemini-4-neon');
+  const [selectedModelId, setSelectedModelId] = useState<StudioModelId>('gemini-4-hydrogen');
   const [spatialCamera, setSpatialCamera] = useState<{
     focused: boolean;
     scale: number;
@@ -629,7 +635,7 @@ export default function App() {
     (modelId: StudioModelId) => {
       setSelectedModelId(modelId);
       setOutputType('chat');
-      if (modelId === 'gemini-3.8-flash' || modelId === 'gemini-3.5-flash-lite') {
+      if (modelId === 'gemini-3.1-flash-lite' || modelId === 'openai/gpt-oss-20b') {
         setMode('fast');
       } else if (mode === 'fast') {
         setMode('normal');
@@ -714,7 +720,7 @@ export default function App() {
   );
 
   const activeModelLabel = useMemo(
-    () => STUDIO_MODEL_PILLS.find((p) => p.id === selectedModelId)?.label ?? 'Gemini 4 Neon',
+    () => STUDIO_MODEL_PILLS.find((p) => p.id === selectedModelId)?.label ?? 'Gemini 4 Hydrogen',
     [selectedModelId],
   );
 
@@ -1273,7 +1279,15 @@ export default function App() {
     lastScrollTopRef.current = currentTop;
 
     const distanceFromBottom = el.scrollHeight - currentTop - el.clientHeight;
-    const hasOverflow = el.scrollHeight > el.clientHeight + 48;
+    const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
+    const hasOverflow = maxScroll > 48;
+    const rawProgress = maxScroll > 4 ? Math.min(1, Math.max(0, currentTop / maxScroll)) : 1;
+    const quantizedProgress = Math.round(rawProgress * 100) / 100;
+
+    setChatHasScrollOverflow((prev) => (prev === hasOverflow ? prev : hasOverflow));
+    setChatReadingProgress((prev) =>
+      Math.abs(prev - quantizedProgress) >= 0.01 ? quantizedProgress : prev,
+    );
 
     if (!programmaticScrollRef.current && currentTop < prevTop - 2 && distanceFromBottom > 36) {
       userPausedScrollRef.current = true;
@@ -3704,6 +3718,8 @@ export default function App() {
                 }
                 onStopSpeech={handleStopSpeaking}
                 readingTime={isDebateReply ? null : estimateReadingTime(msg.content)}
+                contentLength={msg.content.length}
+                readingProgress={chatReadingProgress}
                 reducedMotion={prefersReducedMotion}
               />
 
@@ -4485,6 +4501,7 @@ export default function App() {
     trainedToastByMsgId,
     recentlyCompletedMsgId,
     prefersReducedMotion,
+    chatReadingProgress,
     autoFixedMetaByMsgId,
     expandedMemoryMsgId,
     isBusyGenerating,
@@ -4938,6 +4955,57 @@ export default function App() {
               onToggleSpatialFocus={handleToggleSpatialFocus}
             />
 
+            {/* Subtle Top-of-Chat Horizontal Progress Bar (AI Response Generation Length & Reading Progress) */}
+            {!showWelcome &&
+              (Boolean(streamingMsg) ||
+                chatHasScrollOverflow ||
+                activeMessages.some(
+                  (m) => m.sender === 'assistant' && isLongResponseContent(m.content.length),
+                )) && (
+                <div
+                  role="progressbar"
+                  aria-label={
+                    streamingMsg
+                      ? 'AI response generation length progress'
+                      : 'Conversation reading progress'
+                  }
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-valuenow={Math.round(
+                    (streamingMsg
+                      ? computeGenerationLengthProgress(streamingMsg.content.length, true)
+                      : chatReadingProgress) * 100,
+                  )}
+                  className="relative z-20 h-[2.5px] w-full shrink-0 overflow-hidden pointer-events-none"
+                  style={{ backgroundColor: 'var(--border-subtle)' }}
+                >
+                  <motion.div
+                    className="h-full rounded-r-full"
+                    initial={false}
+                    animate={{
+                      width: `${Math.max(
+                        4,
+                        Math.round(
+                          (streamingMsg
+                            ? computeGenerationLengthProgress(streamingMsg.content.length, true)
+                            : chatReadingProgress) * 100,
+                        ),
+                      )}%`,
+                    }}
+                    transition={
+                      prefersReducedMotion
+                        ? { duration: 0.01 }
+                        : { duration: streamingMsg ? 0.16 : 0.2, ease: 'easeOut' }
+                    }
+                    style={{
+                      background:
+                        'linear-gradient(90deg, var(--accent-soft), var(--accent-primary))',
+                      boxShadow: streamingMsg ? '0 0 10px var(--accent-glow)' : 'none',
+                    }}
+                  />
+                </div>
+              )}
+
             {/* Floating Spatial Focus Pull-Back Pill */}
             <AnimatePresence>
               {!showWelcome && spatialCamera.focused && (
@@ -5184,7 +5252,8 @@ export default function App() {
                 >
                   {(streamingMsg.mode === 'debate' ||
                     streamingMsg.outputType !== 'chat' ||
-                    streamingMsg.thinkingSteps.length > 0) && (
+                    streamingMsg.thinkingSteps.length > 0 ||
+                    isLongResponseContent(streamingMsg.content.length)) && (
                     <ThinkingBar
                       label={streamingMsg.thinkingLabel}
                       steps={streamingMsg.thinkingSteps}
@@ -5211,6 +5280,8 @@ export default function App() {
                         handleSpeakSingleStep(streamingMsg.id, memberId, text, turnId)
                       }
                       onStopSpeech={handleStopSpeaking}
+                      contentLength={streamingMsg.content.length}
+                      readingProgress={chatReadingProgress}
                       reducedMotion={prefersReducedMotion}
                     />
                   )}

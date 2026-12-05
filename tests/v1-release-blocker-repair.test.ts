@@ -29,6 +29,7 @@ import {
   modifyTaskPlan,
   reconcileUnknownOutcome,
   recordConsequentialStepDispatch,
+  reloadTaskStoreFromDisk,
   resetTaskStoreForTesting,
   setStepUnknownOutcome,
   validateTaskDependencies,
@@ -948,13 +949,355 @@ test('V1 Release-Blocker Repair Regression Suite', async (t) => {
     }
   });
 
-  await t.test('9. V1 Approved Four-Model Chat Allowlist Invariant', () => {
-    const ids = V1_APPROVED_CHAT_MODELS.map((m) => m.modelId);
-    assert.deepEqual(ids, [
+  await t.test('9. V1 Approved Four-Model Chat Allowlist Invariant (Backend & Frontend)', () => {
+    const expected = [
       'gemini-4-hydrogen',
       'gemini-3.1-flash-lite',
       'openai/gpt-oss-120b',
       'openai/gpt-oss-20b',
-    ]);
+    ];
+    const backendIds = V1_APPROVED_CHAT_MODELS.map((m) => m.modelId);
+    assert.deepEqual(backendIds, expected);
+
+    const commandDockSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/components/CommandDock.tsx'),
+      'utf8',
+    );
+    const pillIds = [...commandDockSrc.matchAll(/id:\s*'(gemini-[^']+|openai\/[^']+)'/g)].map(
+      (m) => m[1],
+    );
+    assert.deepEqual(pillIds, expected);
+  });
+
+  await t.test('10. Task Checkpoint Recovery Atomicity, Full Checksum Coverage, Quarantine & Ledger Fail-Loud Invariants', () => {
+    const tempDir = createTempCheckpointDir('ultron-v1-checkpoint-');
+    setupCleanTempStore(tempDir);
+
+    try {
+      // 10a. Full checksum coverage: tampering with previously unchecksummed fields (pauseReason, currentStepIndex, step.error, step.executable) must be caught and quarantined
+      const plan = generateTaskPlan(
+        'thread_chk_1',
+        'Verify full checksum and quarantine on tamper',
+        [
+          { title: 'Step A', description: 'Read docs', actionType: 'read' },
+          { title: 'Step B', description: 'Summarize docs', actionType: 'summarize' },
+        ],
+        { callerKey: 'uid:user_alice_v1' },
+      );
+
+      const planFile = path.join(tempDir, `${plan.taskId}.task.json`);
+      const originalRaw = JSON.parse(fs.readFileSync(planFile, 'utf8'));
+
+      // Tamper with currentStepIndex without updating checksum
+      const tampered = structuredClone(originalRaw);
+      tampered.currentStepIndex = 1;
+      fs.writeFileSync(planFile, JSON.stringify(tampered, null, 2), 'utf8');
+
+      reloadTaskStoreFromDisk();
+      assert.equal(
+        getTaskPlan(plan.taskId, 'thread_chk_1', 'uid:user_alice_v1'),
+        null,
+        'Plan with tampered currentStepIndex must be rejected',
+      );
+
+      // Verify the tampered file was quarantined (.corrupt.) rather than unlinked
+      const filesAfterQuarantine = fs.readdirSync(tempDir);
+      const quarantinedTaskFiles = filesAfterQuarantine.filter((f) =>
+        f.startsWith(`${plan.taskId}.task.json.corrupt.`),
+      );
+      assert.equal(
+        quarantinedTaskFiles.length,
+        1,
+        'Tampered .task.json file must be preserved in quarantine rather than deleted',
+      );
+
+      // 10b. Corrupted _execution_ledger.json must fail loudly with LEDGER_CORRUPTED and never fall back to an empty ledger
+      const ledgerPath = path.join(tempDir, '_execution_ledger.json');
+      fs.writeFileSync(ledgerPath, '{corrupted-ledger-json', 'utf8');
+      configureTaskStoreDirForTesting(tempDir);
+
+      assert.throws(
+        () => reloadTaskStoreFromDisk(),
+        (err: unknown) =>
+          err instanceof TaskPersistenceError &&
+          err.code === 'LEDGER_CORRUPTED' &&
+          err.httpStatus === 500,
+      );
+
+      // Subsequent lazy initialization attempt (getTaskPlan -> ensureStoreInitialized) must ALSO fail deterministically rather than treating ledger as empty
+      assert.throws(
+        () => getTaskPlan(plan.taskId, 'thread_chk_1', 'uid:user_alice_v1'),
+        (err: unknown) =>
+          err instanceof TaskPersistenceError && err.code === 'LEDGER_CORRUPTED',
+      );
+
+      const ledgerSnapshots = fs
+        .readdirSync(tempDir)
+        .filter((f) => f.startsWith('_execution_ledger.json.corrupt.'));
+      assert.equal(
+        ledgerSnapshots.length,
+        1,
+        'Corrupted execution ledger must have a forensic .corrupt. snapshot preserved',
+      );
+
+      // Remove corrupted ledger and verify structurally invalid ledger array record also fails loudly
+      fs.writeFileSync(ledgerPath, JSON.stringify([{ key: 'invalid_record' }]), 'utf8');
+      assert.throws(
+        () => reloadTaskStoreFromDisk(),
+        (err: unknown) =>
+          err instanceof TaskPersistenceError && err.code === 'LEDGER_CORRUPTED',
+      );
+      fs.unlinkSync(ledgerPath);
+
+      // 10c. Corrupted _approvals.json must fail loudly with APPROVAL_STORE_CORRUPTED
+      const approvalsPath = path.join(tempDir, '_approvals.json');
+      fs.writeFileSync(approvalsPath, 'not-valid-json', 'utf8');
+      assert.throws(
+        () => reloadTaskStoreFromDisk(),
+        (err: unknown) =>
+          err instanceof TaskPersistenceError &&
+          err.code === 'APPROVAL_STORE_CORRUPTED' &&
+          err.httpStatus === 500,
+      );
+      fs.unlinkSync(approvalsPath);
+
+      // 10d. Interrupted running consequential step recovery must durably persist before reloadTaskStoreFromDisk succeeds
+      reloadTaskStoreFromDisk();
+      const runningPlan = generateTaskPlan(
+        'thread_rec_1',
+        'Test interrupted running step recovery persistence',
+        [{ title: 'Consequential step', description: 'Mutate external data', actionType: 'write' }],
+        { callerKey: 'uid:user_alice_v1' },
+      );
+      issueApprovalTicket(
+        runningPlan.taskId,
+        runningPlan.steps[0]!.id,
+        'write',
+        {},
+        { callerKey: 'uid:user_alice_v1', threadId: 'thread_rec_1' },
+      );
+      recordConsequentialStepDispatch(runningPlan.taskId, runningPlan.steps[0]!.id, {
+        callerKey: 'uid:user_alice_v1',
+        threadId: 'thread_rec_1',
+      });
+
+      const runningPlanPath = path.join(tempDir, `${runningPlan.taskId}.task.json`);
+      const onDiskBeforeRestart = JSON.parse(fs.readFileSync(runningPlanPath, 'utf8'));
+      assert.equal(onDiskBeforeRestart.steps[0].status, 'running');
+
+      // Reload from disk simulating server restart; recovery must rewrite step to unknown_outcome on disk
+      reloadTaskStoreFromDisk();
+      const recoveredInMem = getTaskPlan(runningPlan.taskId, 'thread_rec_1', 'uid:user_alice_v1');
+      assert.ok(recoveredInMem);
+      assert.equal(recoveredInMem.status, 'paused');
+      assert.equal(recoveredInMem.pauseReason, 'interrupted_consequential_step');
+      assert.equal(recoveredInMem.steps[0]?.status, 'unknown_outcome');
+
+      const onDiskAfterRestart = JSON.parse(fs.readFileSync(runningPlanPath, 'utf8'));
+      assert.equal(onDiskAfterRestart.steps[0].status, 'unknown_outcome');
+      assert.equal(onDiskAfterRestart.status, 'paused');
+
+      // 10e. Transient filesystem error during hydration must not poison the process
+      const badFilePath = path.join(tempDir, 'file-instead-of-dir');
+      fs.writeFileSync(badFilePath, 'blocker', 'utf8');
+      configureTaskStoreDirForTesting(badFilePath);
+      assert.throws(
+        () => getTaskPlan(runningPlan.taskId, 'thread_rec_1', 'uid:user_alice_v1'),
+        (err: unknown) => err instanceof TaskPersistenceError,
+      );
+      // Point back to valid directory -> deterministic recovery succeeds
+      configureTaskStoreDirForTesting(tempDir);
+      const afterRecovery = getTaskPlan(runningPlan.taskId, 'thread_rec_1', 'uid:user_alice_v1');
+      assert.ok(afterRecovery);
+      assert.equal(afterRecovery.taskId, runningPlan.taskId);
+    } finally {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  await t.test('11. Media Asset Fail-Closed Authorization on Undefined or Empty ownerKey', async () => {
+    resetRateLimitStoresForTesting();
+    let simulatedAsset: {
+      assetId: string;
+      filePath: string;
+      mimeType: string;
+      ext: string;
+      size: number;
+      ownerKey?: string;
+      metadataStatus?: 'valid' | 'missing' | 'corrupted';
+    } | null = null;
+
+    const app = createApiApp({
+      resolveMediaAssetPath: async () => simulatedAsset,
+    });
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = (server.address() as AddressInfo).port;
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    try {
+      // 11a. metadataStatus: 'valid' but ownerKey: undefined -> must fail closed with 403
+      simulatedAsset = {
+        assetId: 'a1b2c3d4e5f6a1b2.png',
+        filePath: '/tmp/nonexistent.png',
+        mimeType: 'image/png',
+        ext: 'png',
+        size: 64,
+        metadataStatus: 'valid',
+        ownerKey: undefined,
+      };
+      const undefinedOwnerRes = await fetch(`${baseUrl}/api/media/assets/a1b2c3d4e5f6a1b2.png`);
+      assert.equal(undefinedOwnerRes.status, 403);
+
+      // 11b. metadataStatus: 'valid' but ownerKey: '   ' (whitespace) -> must fail closed with 403
+      simulatedAsset = {
+        ...simulatedAsset,
+        ownerKey: '   ',
+      };
+      const emptyOwnerRes = await fetch(`${baseUrl}/api/media/assets/a1b2c3d4e5f6a1b2.png`);
+      assert.equal(emptyOwnerRes.status, 403);
+
+      // 11c. metadataStatus: undefined even when ownerKey matches -> must fail closed with 403
+      simulatedAsset = {
+        ...simulatedAsset,
+        metadataStatus: undefined,
+        ownerKey: 'ip:127.0.0.1',
+      };
+      const missingStatusRes = await fetch(`${baseUrl}/api/media/assets/a1b2c3d4e5f6a1b2.png`);
+      assert.equal(missingStatusRes.status, 403);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  await t.test('12. All-or-Nothing Task Plan Step Validation on /api/tasks/plan, /api/chat, and generateTaskPlan()', async () => {
+    const tempDir = createTempCheckpointDir('ultron-v1-stepval-');
+    setupCleanTempStore(tempDir);
+    const srv = await startTestApiServer();
+
+    try {
+      // 12a. Direct generateTaskPlan() rejects malformed step entries and over-length fields instead of coercing/truncating
+      assert.throws(
+        () =>
+          generateTaskPlan(
+            'thread_val_1',
+            'Test invalid step element',
+            [
+              { title: 'Valid step 1', description: 'Valid', actionType: 'read' },
+              null as unknown as { title: string; description: string },
+            ],
+            { callerKey: 'uid:user_alice_v1' },
+          ),
+        (err: unknown) => err instanceof TaskValidationError && err.code === 'INVALID_STEP',
+      );
+
+      assert.throws(
+        () =>
+          generateTaskPlan(
+            'thread_val_1',
+            'Test empty title',
+            [{ title: '   ', description: 'Missing title', actionType: 'read' }],
+            { callerKey: 'uid:user_alice_v1' },
+          ),
+        (err: unknown) => err instanceof TaskValidationError && err.code === 'INVALID_STEP_TITLE',
+      );
+
+      assert.throws(
+        () =>
+          generateTaskPlan(
+            'thread_val_1',
+            'Test over-length title',
+            [{ title: 'T'.repeat(201), description: 'Too long title', actionType: 'read' }],
+            { callerKey: 'uid:user_alice_v1' },
+          ),
+        (err: unknown) => err instanceof TaskValidationError && err.code === 'INVALID_STEP_TITLE',
+      );
+
+      assert.throws(
+        () =>
+          generateTaskPlan(
+            'thread_val_1',
+            'Test over-length description',
+            [{ title: 'Valid title', description: 'D'.repeat(2001), actionType: 'read' }],
+            { callerKey: 'uid:user_alice_v1' },
+          ),
+        (err: unknown) =>
+          err instanceof TaskValidationError && err.code === 'INVALID_STEP_DESCRIPTION',
+      );
+
+      assert.throws(
+        () =>
+          generateTaskPlan(
+            'thread_val_1',
+            'Test over-length actionType',
+            [{ title: 'Valid title', description: 'Valid', actionType: 'a'.repeat(101) }],
+            { callerKey: 'uid:user_alice_v1' },
+          ),
+        (err: unknown) => err instanceof TaskValidationError && err.code === 'INVALID_ACTION_TYPE',
+      );
+
+      // 12b. POST /api/tasks/plan rejects mixed valid + malformed steps with 400 (does not drop malformed entries)
+      const mixedStepsRes = await fetch(`${srv.baseUrl}/api/tasks/plan`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer valid.alice.token',
+        },
+        body: JSON.stringify({
+          threadId: 'thread_val_http',
+          goal: 'Should reject partial malformed steps array',
+          autoExecute: false,
+          steps: [
+            { title: 'Valid first step', description: 'Read docs', actionType: 'read' },
+            { description: 'Missing title field', actionType: 'summarize' },
+          ],
+        }),
+      });
+      assert.equal(mixedStepsRes.status, 400);
+      const mixedBody = (await mixedStepsRes.json()) as { code?: string };
+      assert.equal(mixedBody.code, 'INVALID_STEP_TITLE');
+
+      // 12c. POST /api/tasks/plan rejects explicit empty steps: [] with 400 EMPTY_STEPS
+      const emptyStepsRes = await fetch(`${srv.baseUrl}/api/tasks/plan`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer valid.alice.token',
+        },
+        body: JSON.stringify({
+          threadId: 'thread_val_http',
+          goal: 'Should reject explicit empty steps array',
+          autoExecute: false,
+          steps: [],
+        }),
+      });
+      assert.equal(emptyStepsRes.status, 400);
+      const emptyBody = (await emptyStepsRes.json()) as { code?: string };
+      assert.equal(emptyBody.code, 'EMPTY_STEPS');
+
+      // 12d. POST /api/chat rejects malformed rawTaskSteps with 400 before opening SSE stream
+      const chatBadStepsRes = await fetch(`${srv.baseUrl}/api/chat`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer valid.alice.token',
+        },
+        body: JSON.stringify({
+          prompt: 'Execute my custom steps',
+          mode: 'normal',
+          enableTaskPlanning: true,
+          rawTaskSteps: [
+            { title: 'Step 1', description: 'Valid step', actionType: 'read' },
+            { title: '', description: 'Invalid empty title', actionType: 'read' },
+          ],
+        }),
+      });
+      assert.equal(chatBadStepsRes.status, 400);
+      const chatBadStepsBody = (await chatBadStepsRes.json()) as { code?: string };
+      assert.equal(chatBadStepsBody.code, 'INVALID_STEP_TITLE');
+    } finally {
+      await srv.close();
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
   });
 });

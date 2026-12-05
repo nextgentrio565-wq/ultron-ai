@@ -514,6 +514,70 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
           }
         : undefined;
 
+    let rawTaskSteps: RawTaskStepInput[] | undefined;
+    if (body.rawTaskSteps !== undefined) {
+      if (!Array.isArray(body.rawTaskSteps)) {
+        res.status(400).json({
+          error: 'rawTaskSteps must be an array of task step objects when provided.',
+          code: 'INVALID_STEPS',
+        });
+        return;
+      }
+      if (body.rawTaskSteps.length === 0) {
+        res.status(400).json({
+          error: 'Task plan must contain at least 1 step.',
+          code: 'EMPTY_STEPS',
+        });
+        return;
+      }
+      if (body.rawTaskSteps.length > 12) {
+        res.status(400).json({
+          error: `Task plan cannot exceed 12 steps (received ${body.rawTaskSteps.length}).`,
+          code: 'MAX_STEPS_EXCEEDED',
+        });
+        return;
+      }
+      for (let idx = 0; idx < body.rawTaskSteps.length; idx++) {
+        const s = body.rawTaskSteps[idx];
+        if (!s || typeof s !== 'object' || Array.isArray(s)) {
+          res.status(400).json({
+            error: `Step at index ${idx} must be a non-null plain object.`,
+            code: 'INVALID_STEP',
+          });
+          return;
+        }
+        const rec = s as unknown as Record<string, unknown>;
+        if (typeof rec.title !== 'string' || !rec.title.trim() || rec.title.trim().length > 200) {
+          res.status(400).json({
+            error: `Step at index ${idx} must include a non-empty string title up to 200 characters.`,
+            code: 'INVALID_STEP_TITLE',
+          });
+          return;
+        }
+        if (
+          rec.description !== undefined &&
+          (typeof rec.description !== 'string' || rec.description.trim().length > 2000)
+        ) {
+          res.status(400).json({
+            error: `Step at index ${idx} description must be a string up to 2000 characters.`,
+            code: 'INVALID_STEP_DESCRIPTION',
+          });
+          return;
+        }
+        if (
+          rec.actionType !== undefined &&
+          (typeof rec.actionType !== 'string' || rec.actionType.trim().length > 100)
+        ) {
+          res.status(400).json({
+            error: `Step at index ${idx} actionType must be a string up to 100 characters.`,
+            code: 'INVALID_ACTION_TYPE',
+          });
+          return;
+        }
+      }
+      rawTaskSteps = body.rawTaskSteps as RawTaskStepInput[];
+    }
+
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
     res.setHeader('Connection', 'keep-alive');
@@ -540,15 +604,6 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
       isClosed: () =>
         sseWriteFailed || res.writableEnded || res.destroyed || guard.signal.aborted,
     };
-
-    const rawTaskSteps: RawTaskStepInput[] | undefined = Array.isArray(body.rawTaskSteps)
-      ? body.rawTaskSteps
-          .filter(
-            (s): s is RawTaskStepInput =>
-              Boolean(s && typeof s === 'object' && typeof (s as RawTaskStepInput).title === 'string'),
-          )
-          .slice(0, 16)
-      : undefined;
 
     const payload: ChatRequestPayload = {
       prompt,
@@ -1064,11 +1119,12 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
         return;
       }
 
-      // Enforce fail-closed tenant isolation on persisted assets (missing/corrupted sidecar or owner mismatch -> 403)
+      // Enforce fail-closed tenant isolation on persisted assets (missing/corrupted sidecar, missing ownerKey, or owner mismatch -> 403)
       if (
-        resolved.metadataStatus === 'corrupted' ||
-        resolved.metadataStatus === 'missing' ||
-        (resolved.ownerKey !== undefined && resolved.ownerKey !== gate.caller.key)
+        resolved.metadataStatus !== 'valid' ||
+        typeof resolved.ownerKey !== 'string' ||
+        !resolved.ownerKey.trim() ||
+        resolved.ownerKey !== gate.caller.key
       ) {
         res.status(403).json({ error: 'You do not have permission to access this media asset.' });
         return;
@@ -1639,7 +1695,7 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
       typeof req.body?.threadId === 'string' && req.body.threadId.trim()
         ? req.body.threadId.trim().slice(0, 128)
         : 'default_thread';
-    const goal = typeof req.body?.goal === 'string' ? req.body.goal.trim().slice(0, 10_000) : '';
+    const goal = typeof req.body?.goal === 'string' ? req.body.goal.trim() : '';
     if (req.body?.steps !== undefined && !Array.isArray(req.body.steps)) {
       res.status(400).json({
         error: 'steps must be an array of task step objects when provided.',
@@ -1647,17 +1703,8 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
       });
       return;
     }
-    const steps: RawTaskStepInput[] | undefined = Array.isArray(req.body?.steps)
-      ? req.body.steps.filter(
-          (s: unknown): s is RawTaskStepInput =>
-            Boolean(
-              s &&
-                typeof s === 'object' &&
-                !Array.isArray(s) &&
-                typeof (s as RawTaskStepInput).title === 'string',
-            ),
-        )
-      : undefined;
+    const steps: RawTaskStepInput[] | undefined =
+      req.body?.steps !== undefined ? (req.body.steps as RawTaskStepInput[]) : undefined;
     const autoExecute = req.body?.autoExecute !== false;
 
     const guard = createRequestAbortGuard(res, timeouts.chatNormalMs);
@@ -2121,7 +2168,14 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
 async function startServer() {
   const app = createApiApp();
 
-  const isProd = process.env.NODE_ENV === 'production';
+  const isCompiledServerBundle = path.basename(__dirname) === 'dist';
+  const distPath = isCompiledServerBundle ? __dirname : path.resolve(__dirname, 'dist');
+  const isProd =
+    process.env.NODE_ENV === 'production' ||
+    (process.env.NODE_ENV !== 'development' &&
+      isCompiledServerBundle &&
+      fs.existsSync(path.join(distPath, 'index.html')));
+
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
@@ -2130,7 +2184,6 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    const distPath = path.resolve(__dirname, 'dist');
     app.use(express.static(distPath));
     app.get('*', (_req, res) => {
       res.sendFile(path.join(distPath, 'index.html'));

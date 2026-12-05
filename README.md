@@ -45,10 +45,11 @@ npm install
 npm run dev
 
 # Run full automated test suite (Phases 1–11.1, Ultron Identity Lock & V1 Release-Blocker Suite)
-npx tsx --test tests/*.test.ts
+npm test
 
 # Run ESLint (including Firebase Security Rules checks) and TypeScript typecheck
 npm run lint
+npm run typecheck
 
 # Build frontend (dist/index.html) and bundled Node server (dist/server.mjs)
 npm run build

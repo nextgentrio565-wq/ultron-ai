@@ -168,11 +168,11 @@ export const WORKSPACE_FOLDERS: WorkspaceFolderDef[] = [
         name: 'modelRegistry.ts',
         lang: 'ts',
         lines: 96,
-        preview: `export const MODEL_TIERS = [\n  'gemini-4-neon', 'gemini-4-hydrogen',\n  'gemini-3.8-flash', 'gemini-3.5-flash-lite',\n] as const;`,
+        preview: `export const V1_CHAT_MODELS = [\n  'gemini-4-hydrogen', 'gemini-3.1-flash-lite',\n  'openai/gpt-oss-120b', 'openai/gpt-oss-20b',\n] as const;`,
       },
     ],
     contextSnippet:
-      'Folder: backend-services — Express API routes, server-side GEMINI_API_KEY routing with automatic model fallbacks, task execution checkpoints, and safe URL/attachment extraction.',
+      'Folder: backend-services — Express API routes, server-side multi-provider routing with automatic model fallbacks, task execution checkpoints, and safe URL/attachment extraction.',
   },
   {
     id: 'mobile-app',

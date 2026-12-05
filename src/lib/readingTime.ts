@@ -59,3 +59,41 @@ export function estimateReadingTime(
     tooltip: `${wordCount.toLocaleString()} words · ~${minutes} min read`,
   };
 }
+
+export const LONG_RESPONSE_CHAR_THRESHOLD = 600;
+export const LONG_RESPONSE_WORD_THRESHOLD = 110;
+
+/**
+ * Determines whether a response qualifies as a long response warranting
+ * generation-length and reading-progress visualization.
+ */
+export function isLongResponseContent(
+  charCount: number,
+  wordCount?: number,
+): boolean {
+  if (typeof wordCount === 'number' && wordCount >= LONG_RESPONSE_WORD_THRESHOLD) {
+    return true;
+  }
+  return charCount >= LONG_RESPONSE_CHAR_THRESHOLD;
+}
+
+/**
+ * Maps current streamed character count onto a smooth asymptotic 0..1 progress curve
+ * so the progress bar advances organically as the AI generates longer responses.
+ */
+export function computeGenerationLengthProgress(
+  charCount: number,
+  isStreaming: boolean,
+): number {
+  const safeChars = Math.max(0, charCount);
+  if (!isStreaming) {
+    return safeChars > 0 ? 1 : 0;
+  }
+  if (safeChars === 0) {
+    return 0.06;
+  }
+  // Smooth asymptotic curve: reaches ~40% at 500 chars, ~70% at 1,400 chars, ~92% at 3,200+ chars
+  const normalized = 1 - Math.exp(-safeChars / 1250);
+  return Math.min(0.96, Math.max(0.08, 0.08 + normalized * 0.88));
+}
+

@@ -791,6 +791,8 @@ test('Media Stream & Async Error Handling', 'handles createReadStream errors bef
         mimeType: 'video/mp4',
         ext: 'mp4',
         size: 100,
+        metadataStatus: 'valid' as const,
+        ownerKey: 'guest:ip:127.0.0.1',
       };
     },
     createReadStream: ((_filePath: fs.PathLike, options?: unknown) => {

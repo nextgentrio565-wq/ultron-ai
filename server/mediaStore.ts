@@ -163,7 +163,16 @@ export async function saveMediaBuffer(
     mimeType: safeMime,
     createdAt: Date.now(),
   };
-  await writeAtomicFile(getMetadataPath(assetId), JSON.stringify(meta));
+  try {
+    await writeAtomicFile(getMetadataPath(assetId), JSON.stringify(meta));
+  } catch (err) {
+    try {
+      await fs.unlink(targetPath);
+    } catch {
+      // Ignore cleanup error
+    }
+    throw err;
+  }
 
   // Run serialized pruning without blocking caller unnecessarily
   void schedulePruneCache();

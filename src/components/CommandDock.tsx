@@ -207,10 +207,10 @@ const DOCK_MODES: {
 ];
 
 export type StudioModelId =
-  | 'gemini-4-neon'
   | 'gemini-4-hydrogen'
-  | 'gemini-3.8-flash'
-  | 'gemini-3.5-flash-lite';
+  | 'gemini-3.1-flash-lite'
+  | 'openai/gpt-oss-120b'
+  | 'openai/gpt-oss-20b';
 
 export const STUDIO_MODEL_PILLS: Array<{
   id: StudioModelId;
@@ -219,28 +219,28 @@ export const STUDIO_MODEL_PILLS: Array<{
   hint: string;
 }> = [
   {
-    id: 'gemini-4-neon',
-    label: 'Gemini 4 Neon',
-    shortLabel: '4 Neon',
-    hint: 'Flagship reasoning & code synthesis',
-  },
-  {
     id: 'gemini-4-hydrogen',
     label: 'Gemini 4 Hydrogen',
     shortLabel: '4 Hydrogen',
-    hint: 'Deep architectural & creative balance',
+    hint: 'Flagship reasoning, web grounding & code synthesis',
   },
   {
-    id: 'gemini-3.8-flash',
-    label: 'Gemini 3.8 Flash',
-    shortLabel: '3.8 Flash',
-    hint: 'Fast, responsive coding & analysis',
+    id: 'gemini-3.1-flash-lite',
+    label: 'Gemini 3.1 Flash-Lite',
+    shortLabel: '3.1 Lite',
+    hint: 'Fast sibling fallback & grounded search',
   },
   {
-    id: 'gemini-3.5-flash-lite',
-    label: '3.5 Flash-Lite',
-    shortLabel: '3.5 Lite',
-    hint: 'Ultra-low-latency quick answers',
+    id: 'openai/gpt-oss-120b',
+    label: 'GPT-OSS 120B',
+    shortLabel: 'OSS 120B',
+    hint: 'Cross-provider deep reasoning & Debate proposer',
+  },
+  {
+    id: 'openai/gpt-oss-20b',
+    label: 'GPT-OSS 20B',
+    shortLabel: 'OSS 20B',
+    hint: 'Ultra-low-latency fast mode & Debate challenger',
   },
 ];
 
@@ -672,7 +672,7 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
   onToggleTaskPlanning,
   isFrontPage = false,
   user = null,
-  selectedModelId = 'gemini-4-neon',
+  selectedModelId = 'gemini-4-hydrogen',
   onSelectModel,
 }) => {
   const prefersReducedMotion = Boolean(useReducedMotion());

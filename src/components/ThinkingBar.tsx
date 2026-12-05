@@ -14,6 +14,10 @@ import { CouncilBadge, EqualizerBars } from './CouncilBadges';
 import { inferMemberId } from '../lib/voiceEngine';
 import { sanitizeDebateBubbleText } from '../lib/cleanText';
 import {
+  computeGenerationLengthProgress,
+  isLongResponseContent,
+} from '../lib/readingTime';
+import {
   EASE_PANEL,
   EASE_SPRING_BADGE,
   TACTILE_HOVER,
@@ -44,7 +48,16 @@ interface ThinkingBarProps {
   speakingTurnId?: string | null;
   onSpeakStep?: (memberId: CouncilMemberId, text: string, turnId?: string) => void;
   onStopSpeech?: () => void;
-  readingTime?: { label: string; tooltip: string } | null;
+  readingTime?: {
+    label: string;
+    tooltip: string;
+    wordCount?: number;
+    minutes?: number;
+  } | null;
+  /** Current character length of the AI response (for generation-length & long-response visualization) */
+  contentLength?: number;
+  /** Normalized 0..1 reading progress through the response / chat viewport */
+  readingProgress?: number;
   reducedMotion?: boolean;
 }
 
@@ -145,6 +158,8 @@ export const ThinkingBar: React.FC<ThinkingBarProps> = React.memo(({
   onSpeakStep,
   onStopSpeech,
   readingTime = null,
+  contentLength = 0,
+  readingProgress,
   reducedMotion = false,
 }) => {
   // Keep Council Live Chat open by default in Strong Debate so users immediately see the back-and-forth chat bubbles
@@ -152,6 +167,13 @@ export const ThinkingBar: React.FC<ThinkingBarProps> = React.memo(({
   const feedScrollRef = useRef<HTMLDivElement | null>(null);
   const osReducedMotion = useReducedMotion();
   const effectiveReducedMotion = Boolean(reducedMotion || osReducedMotion);
+
+  const isLongResponse = isLongResponseContent(contentLength, readingTime?.wordCount);
+  const showIntegratedProgressBar = isStreaming ? contentLength > 0 || isDebateMode : isLongResponse;
+  const activeProgressRatio = isStreaming
+    ? computeGenerationLengthProgress(contentLength, true)
+    : Math.min(1, Math.max(0.06, typeof readingProgress === 'number' ? readingProgress : 1));
+  const activeProgressPercent = Math.round(activeProgressRatio * 100);
 
   // Exclude judge meta-step from the 3-specialist Council Live Chat bubbles (Judge lives in Final Analyzer below)
   const chatSteps = useMemo(
@@ -563,6 +585,34 @@ export const ThinkingBar: React.FC<ThinkingBarProps> = React.memo(({
           </div>
         </button>
 
+        {/* Subtle Horizontal Generation Length / Reading Progress Bar */}
+        {showIntegratedProgressBar && (
+          <div
+            role="progressbar"
+            aria-label={isStreaming ? 'Response generation progress' : 'Response reading progress'}
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={activeProgressPercent}
+            className="h-[2.5px] w-full overflow-hidden"
+            style={{ backgroundColor: 'var(--border-subtle)' }}
+          >
+            <motion.div
+              className="h-full rounded-r-full"
+              initial={false}
+              animate={{ width: `${activeProgressPercent}%` }}
+              transition={
+                effectiveReducedMotion
+                  ? { duration: 0.01 }
+                  : { duration: isStreaming ? 0.18 : 0.22, ease: 'easeOut' }
+              }
+              style={{
+                background:
+                  'linear-gradient(90deg, var(--accent-soft), var(--accent-primary))',
+              }}
+            />
+          </div>
+        )}
+
         {/* Smooth 60fps CSS Grid + GPU Translate Expand/Collapse Chat Window */}
         <div
           className="ultron-accordion-grid"
@@ -730,7 +780,14 @@ export const ThinkingBar: React.FC<ThinkingBarProps> = React.memo(({
           ) : null}
         </motion.button>
 
-        {!isStreaming && readingTime && (
+        {isStreaming && isLongResponse ? (
+          <span
+            className="inline-flex items-center gap-1.5 text-[11px] font-mono tabular-nums whitespace-nowrap select-none shrink-0"
+            style={{ color: 'var(--text-muted)' }}
+          >
+            <span>{contentLength.toLocaleString()} chars</span>
+          </span>
+        ) : !isStreaming && readingTime ? (
           <span
             title={readingTime.tooltip}
             aria-label={readingTime.tooltip}
@@ -739,9 +796,40 @@ export const ThinkingBar: React.FC<ThinkingBarProps> = React.memo(({
           >
             <Clock className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
             <span>{readingTime.label}</span>
+            {isLongResponse && typeof readingProgress === 'number' && (
+              <span className="opacity-75">· {activeProgressPercent}%</span>
+            )}
           </span>
-        )}
+        ) : null}
       </div>
+
+      {/* Integrated Subtle Horizontal Progress Bar for Long Responses */}
+      {showIntegratedProgressBar && (
+        <div
+          role="progressbar"
+          aria-label={isStreaming ? 'Response generation length progress' : 'Long response reading progress'}
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={activeProgressPercent}
+          className="mt-1.5 h-[2.5px] w-full rounded-full overflow-hidden"
+          style={{ backgroundColor: 'var(--border-subtle)' }}
+        >
+          <motion.div
+            className="h-full rounded-full"
+            initial={false}
+            animate={{ width: `${activeProgressPercent}%` }}
+            transition={
+              effectiveReducedMotion
+                ? { duration: 0.01 }
+                : { duration: isStreaming ? 0.16 : 0.2, ease: 'easeOut' }
+            }
+            style={{
+              background:
+                'linear-gradient(90deg, var(--accent-soft), var(--accent-primary))',
+            }}
+          />
+        </div>
+      )}
 
       {steps.length > 0 && (
         <div
