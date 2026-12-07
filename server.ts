@@ -80,6 +80,35 @@ import {
   SkillValidationError,
 } from './server/skillRegistry.ts';
 import {
+  buildWorkflowBlueprintFromTaskPlan,
+  compileAndPlanAutomationWorkflow,
+  computeTechnicalIndicatorsAndRisk,
+  createMemoryPalaceExercise,
+  createSpacedRepetitionCard,
+  createVisualStudioBoard,
+  evaluateMemoryPalaceRecall,
+  extractApprovedBrandProfile,
+  fetchGitHubRepoIntelligence,
+  generateAndSaveDevelopmentProject,
+  generateMarketingCampaignAssets,
+  generateSkillLearningChallenge,
+  getLearningStudioSnapshot,
+  getPaperTradingAccount,
+  getToolCommunityRanking,
+  listCreativeProjects,
+  OPEN_SOURCE_TRADING_ENGINES,
+  recordHabitCheckIn,
+  resetPaperTradingAccount,
+  reviewSpacedRepetitionCard,
+  runHistoricalStrategyBacktest,
+  searchAndRecommendAiTools,
+  StudioValidationError,
+  submitPaperTradingOrder,
+  submitToolReview,
+  submitToolTierVote,
+  VERIFIED_HISTORICAL_DATASETS,
+} from './server/studiosService.ts';
+import {
   analyzeSkillInjectionRisk,
   safeFetchText,
   sanitizeMarkdownSkill,
@@ -2703,6 +2732,631 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
     } catch (err) {
       handleSkillApiError(res, err);
     }
+  }));
+
+  // ==========================================================================
+  // UNIFIED MULTI-STUDIO COMMAND CENTRE ENDPOINTS (SECTIONS 5, 6, 7, 8, 9)
+  // ==========================================================================
+
+  function handleStudioApiError(res: express.Response, err: unknown): void {
+    if (res.headersSent) return;
+    if (err instanceof StudioValidationError) {
+      res.status(err.httpStatus).json({
+        error: err.message,
+        code: err.code,
+      });
+      return;
+    }
+    if (err instanceof TaskValidationError) {
+      res.status(err.httpStatus).json({
+        error: err.message,
+        code: err.code,
+      });
+      return;
+    }
+    res.status(400).json({
+      error: sanitizeFriendlyError(err),
+      code: 'STUDIO_REQUEST_ERROR',
+    });
+  }
+
+  // 1. AI Tools Discovery Studio
+  app.get('/api/studios/discovery/tools', asyncHandler(async (req, res) => {
+    const gate = await enforceEndpointGate(
+      req,
+      res,
+      'studios-discovery',
+      60,
+      'Discovery Studio rate limit reached. Please wait a moment.',
+    );
+    if (!gate) return;
+
+    const query = typeof req.query.query === 'string' ? req.query.query.trim().slice(0, 200) : undefined;
+    const category = typeof req.query.category === 'string' ? req.query.category.trim() : undefined;
+    const rawPricing = typeof req.query.pricingFilter === 'string' ? req.query.pricingFilter.trim() : 'all';
+    const pricingFilter: 'all' | 'free_only' | 'open_source_only' | 'freemium_or_free' =
+      rawPricing === 'free_only' ||
+      rawPricing === 'open_source_only' ||
+      rawPricing === 'freemium_or_free'
+        ? rawPricing
+        : 'all';
+    const platform = typeof req.query.platform === 'string' ? req.query.platform.trim().slice(0, 80) : undefined;
+
+    const payload = searchAndRecommendAiTools({
+      query,
+      category,
+      pricingFilter,
+      platform,
+    });
+    res.json({ ok: true, ...payload });
+  }));
+
+  app.get('/api/studios/discovery/tools/:toolId/ranking', asyncHandler(async (req, res) => {
+    const gate = await enforceEndpointGate(
+      req,
+      res,
+      'studios-discovery',
+      60,
+      'Discovery Studio rate limit reached. Please wait a moment.',
+    );
+    if (!gate) return;
+
+    const ranking = getToolCommunityRanking(req.params.toolId);
+    res.json({ ok: true, ranking });
+  }));
+
+  app.post('/api/studios/discovery/tools/:toolId/vote', jsonSmall, asyncHandler(async (req, res) => {
+    const gate = await enforceEndpointGate(
+      req,
+      res,
+      'studios-discovery-vote',
+      25,
+      'Tool voting rate limit reached. Please wait a moment.',
+    );
+    if (!gate) return;
+
+    try {
+      const ranking = submitToolTierVote({
+        callerKey: gate.caller.key,
+        toolId: req.params.toolId,
+        tier: typeof req.body?.tier === 'string' ? req.body.tier : '',
+        rationale: typeof req.body?.rationale === 'string' ? req.body.rationale : undefined,
+      });
+      res.json({ ok: true, ranking });
+    } catch (err) {
+      handleStudioApiError(res, err);
+    }
+  }));
+
+  app.post('/api/studios/discovery/tools/:toolId/review', jsonSmall, asyncHandler(async (req, res) => {
+    const gate = await enforceEndpointGate(
+      req,
+      res,
+      'studios-discovery-review',
+      15,
+      'Tool review rate limit reached. Please wait a moment.',
+    );
+    if (!gate) return;
+
+    try {
+      const outcome = submitToolReview({
+        callerKey: gate.caller.key,
+        toolId: req.params.toolId,
+        rating: Number(req.body?.rating),
+        pros: typeof req.body?.pros === 'string' ? req.body.pros : undefined,
+        cons: typeof req.body?.cons === 'string' ? req.body.cons : undefined,
+        useCase: typeof req.body?.useCase === 'string' ? req.body.useCase : undefined,
+        body: typeof req.body?.body === 'string' ? req.body.body : '',
+      });
+      res.json({ ok: true, ...outcome });
+    } catch (err) {
+      handleStudioApiError(res, err);
+    }
+  }));
+
+  app.get('/api/studios/discovery/github', asyncHandler(async (req, res) => {
+    const gate = await enforceEndpointGate(
+      req,
+      res,
+      'studios-github',
+      20,
+      'GitHub intelligence rate limit reached. Please wait a moment.',
+    );
+    if (!gate) return;
+
+    const repo = typeof req.query.repo === 'string' ? req.query.repo.trim() : '';
+    const guard = createRequestAbortGuard(res, 10_000);
+    try {
+      const intelligence = await fetchGitHubRepoIntelligence(repo, {
+        signal: guard.signal,
+      });
+      if (!guard.clientAborted() && !res.headersSent) {
+        res.json({ ok: true, intelligence });
+      }
+    } catch (err) {
+      if (guard.clientAborted()) return;
+      handleStudioApiError(res, err);
+    } finally {
+      guard.cleanup();
+    }
+  }));
+
+  // 2. Creative Studio (Marketing, Development & Visual Studios)
+  app.post('/api/studios/creative/brand-profile', jsonSmall, asyncHandler(async (req, res) => {
+    const gate = await enforceEndpointGate(
+      req,
+      res,
+      'studios-creative',
+      25,
+      'Creative Studio rate limit reached. Please wait a moment.',
+    );
+    if (!gate) return;
+
+    const guard = createRequestAbortGuard(res, timeouts.fetchUrlMs);
+    try {
+      const brandProfile = await extractApprovedBrandProfile({
+        callerKey: gate.caller.key,
+        brandName: typeof req.body?.brandName === 'string' ? req.body.brandName : undefined,
+        url: typeof req.body?.url === 'string' ? req.body.url : undefined,
+        userApprovedExternalFetch: req.body?.userApprovedExternalFetch === true,
+        manualBrandNotes:
+          typeof req.body?.manualBrandNotes === 'string' ? req.body.manualBrandNotes : undefined,
+        targetAudienceHint:
+          typeof req.body?.targetAudienceHint === 'string' ? req.body.targetAudienceHint : undefined,
+        fetchTextFn: deps.safeFetchText,
+        signal: guard.signal,
+      });
+      if (!guard.clientAborted() && !res.headersSent) {
+        res.json({ ok: true, brandProfile });
+      }
+    } catch (err) {
+      if (guard.clientAborted()) return;
+      handleStudioApiError(res, err);
+    } finally {
+      guard.cleanup();
+    }
+  }));
+
+  app.post('/api/studios/creative/marketing-campaign', jsonSmall, asyncHandler(async (req, res) => {
+    const gate = await enforceEndpointGate(
+      req,
+      res,
+      'studios-creative',
+      30,
+      'Creative Studio rate limit reached. Please wait a moment.',
+    );
+    if (!gate) return;
+
+    try {
+      const rawProfile = req.body?.brandProfile;
+      if (!rawProfile || typeof rawProfile !== 'object') {
+        res.status(400).json({
+          error: 'brandProfile object is required to generate marketing assets.',
+          code: 'BRAND_PROFILE_REQUIRED',
+        });
+        return;
+      }
+      const campaign = generateMarketingCampaignAssets({
+        brandProfile: rawProfile,
+        campaignGoal: typeof req.body?.campaignGoal === 'string' ? req.body.campaignGoal : '',
+        productOffer: typeof req.body?.productOffer === 'string' ? req.body.productOffer : '',
+        formats: Array.isArray(req.body?.formats) ? req.body.formats : undefined,
+      });
+      res.json({ ok: true, campaign });
+    } catch (err) {
+      handleStudioApiError(res, err);
+    }
+  }));
+
+  app.get('/api/studios/creative/projects', asyncHandler(async (req, res) => {
+    const gate = await enforceEndpointGate(
+      req,
+      res,
+      'studios-creative',
+      60,
+      'Creative Studio rate limit reached. Please wait a moment.',
+    );
+    if (!gate) return;
+
+    const projects = listCreativeProjects(gate.caller.key);
+    res.json({ ok: true, projects });
+  }));
+
+  app.post('/api/studios/creative/projects', jsonSmall, asyncHandler(async (req, res) => {
+    const gate = await enforceEndpointGate(
+      req,
+      res,
+      'studios-creative',
+      30,
+      'Creative Studio rate limit reached. Please wait a moment.',
+    );
+    if (!gate) return;
+
+    try {
+      const project = generateAndSaveDevelopmentProject({
+        callerKey: gate.caller.key,
+        projectId: typeof req.body?.projectId === 'string' ? req.body.projectId : undefined,
+        title: typeof req.body?.title === 'string' ? req.body.title : undefined,
+        prompt: typeof req.body?.prompt === 'string' ? req.body.prompt : '',
+        projectType: typeof req.body?.projectType === 'string' ? req.body.projectType : undefined,
+        targetStack: typeof req.body?.targetStack === 'string' ? req.body.targetStack : undefined,
+        customHtml: typeof req.body?.customHtml === 'string' ? req.body.customHtml : undefined,
+        customCss: typeof req.body?.customCss === 'string' ? req.body.customCss : undefined,
+        customJs: typeof req.body?.customJs === 'string' ? req.body.customJs : undefined,
+      });
+      res.json({ ok: true, project });
+    } catch (err) {
+      handleStudioApiError(res, err);
+    }
+  }));
+
+  app.post('/api/studios/creative/visual-board', jsonSmall, asyncHandler(async (req, res) => {
+    const gate = await enforceEndpointGate(
+      req,
+      res,
+      'studios-creative',
+      30,
+      'Creative Studio rate limit reached. Please wait a moment.',
+    );
+    if (!gate) return;
+
+    try {
+      const board = createVisualStudioBoard({
+        title: typeof req.body?.title === 'string' ? req.body.title : '',
+        creativeDirection:
+          typeof req.body?.creativeDirection === 'string' ? req.body.creativeDirection : '',
+        aspectRatio: typeof req.body?.aspectRatio === 'string' ? req.body.aspectRatio : undefined,
+        stylePreset: typeof req.body?.stylePreset === 'string' ? req.body.stylePreset : undefined,
+      });
+      res.json({ ok: true, board });
+    } catch (err) {
+      handleStudioApiError(res, err);
+    }
+  }));
+
+  // 3. Automation Studio (Backed by Unified IntelligenceOrchestrator)
+  app.post('/api/studios/automation/compile', jsonSmall, asyncHandler(async (req, res) => {
+    const gate = await enforceEndpointGate(
+      req,
+      res,
+      'studios-automation',
+      30,
+      'Automation Studio rate limit reached. Please wait a moment.',
+    );
+    if (!gate) return;
+
+    const guard = createRequestAbortGuard(res, timeouts.chatNormalMs);
+    try {
+      const workflow = await compileAndPlanAutomationWorkflow({
+        callerKey: gate.caller.key,
+        threadId: typeof req.body?.threadId === 'string' ? req.body.threadId : undefined,
+        naturalLanguagePrompt: typeof req.body?.prompt === 'string' ? req.body.prompt : '',
+        customSteps: Array.isArray(req.body?.steps) ? req.body.steps : undefined,
+        autoExecuteSafeSteps: req.body?.autoExecuteSafeSteps !== false,
+        parentSignal: guard.signal,
+      });
+      if (!guard.clientAborted() && !res.headersSent) {
+        res.json({ ok: true, workflow });
+      }
+    } catch (err) {
+      if (guard.clientAborted()) return;
+      handleStudioApiError(res, err);
+    } finally {
+      guard.cleanup();
+    }
+  }));
+
+  app.get('/api/studios/automation/workflows/:taskId', asyncHandler(async (req, res) => {
+    const gate = await enforceEndpointGate(
+      req,
+      res,
+      'studios-automation',
+      60,
+      'Automation Studio rate limit reached. Please wait a moment.',
+    );
+    if (!gate) return;
+
+    const threadId =
+      typeof req.query.threadId === 'string' && req.query.threadId.trim()
+        ? req.query.threadId.trim().slice(0, 128)
+        : undefined;
+    const plan = getTaskPlan(req.params.taskId, threadId, gate.caller.key);
+    if (!plan) {
+      res.status(403).json({
+        error: 'Access denied: workflow does not belong to this caller.',
+        code: 'WORKFLOW_ACCESS_DENIED',
+      });
+      return;
+    }
+    const workflow = buildWorkflowBlueprintFromTaskPlan(plan);
+    res.json({ ok: true, workflow });
+  }));
+
+  // 4. Learning Studio (Memory Palace, SM-2 Flashcards, Skill Challenges, Habits, Box Breathing)
+  app.get('/api/studios/learning/snapshot', asyncHandler(async (req, res) => {
+    const gate = await enforceEndpointGate(
+      req,
+      res,
+      'studios-learning',
+      60,
+      'Learning Studio rate limit reached. Please wait a moment.',
+    );
+    if (!gate) return;
+
+    const snapshot = getLearningStudioSnapshot(gate.caller.key);
+    res.json({ ok: true, ...snapshot });
+  }));
+
+  app.post('/api/studios/learning/memory-palace', jsonSmall, asyncHandler(async (req, res) => {
+    const gate = await enforceEndpointGate(
+      req,
+      res,
+      'studios-learning',
+      30,
+      'Learning Studio rate limit reached. Please wait a moment.',
+    );
+    if (!gate) return;
+
+    try {
+      const palace = createMemoryPalaceExercise({
+        callerKey: gate.caller.key,
+        title: typeof req.body?.title === 'string' ? req.body.title : undefined,
+        topic: typeof req.body?.topic === 'string' ? req.body.topic : '',
+        concepts: Array.isArray(req.body?.concepts) ? req.body.concepts : undefined,
+      });
+      res.json({ ok: true, palace });
+    } catch (err) {
+      handleStudioApiError(res, err);
+    }
+  }));
+
+  app.post('/api/studios/learning/memory-palace/:palaceId/evaluate', jsonSmall, asyncHandler(async (req, res) => {
+    const gate = await enforceEndpointGate(
+      req,
+      res,
+      'studios-learning',
+      30,
+      'Learning Studio rate limit reached. Please wait a moment.',
+    );
+    if (!gate) return;
+
+    try {
+      const evaluation = evaluateMemoryPalaceRecall({
+        callerKey: gate.caller.key,
+        palaceId: req.params.palaceId,
+        answersByLocusId:
+          req.body?.answersByLocusId && typeof req.body.answersByLocusId === 'object'
+            ? (req.body.answersByLocusId as Record<string, string>)
+            : {},
+      });
+      res.json({ ok: true, ...evaluation });
+    } catch (err) {
+      handleStudioApiError(res, err);
+    }
+  }));
+
+  app.post('/api/studios/learning/flashcards', jsonSmall, asyncHandler(async (req, res) => {
+    const gate = await enforceEndpointGate(
+      req,
+      res,
+      'studios-learning',
+      45,
+      'Learning Studio rate limit reached. Please wait a moment.',
+    );
+    if (!gate) return;
+
+    try {
+      const card = createSpacedRepetitionCard({
+        callerKey: gate.caller.key,
+        deckTopic: typeof req.body?.deckTopic === 'string' ? req.body.deckTopic : '',
+        frontPrompt: typeof req.body?.frontPrompt === 'string' ? req.body.frontPrompt : '',
+        backAnswer: typeof req.body?.backAnswer === 'string' ? req.body.backAnswer : '',
+      });
+      res.json({ ok: true, card });
+    } catch (err) {
+      handleStudioApiError(res, err);
+    }
+  }));
+
+  app.post('/api/studios/learning/flashcards/:cardId/review', jsonSmall, asyncHandler(async (req, res) => {
+    const gate = await enforceEndpointGate(
+      req,
+      res,
+      'studios-learning',
+      60,
+      'Learning Studio rate limit reached. Please wait a moment.',
+    );
+    if (!gate) return;
+
+    try {
+      const card = reviewSpacedRepetitionCard({
+        callerKey: gate.caller.key,
+        cardId: req.params.cardId,
+        quality: Number(req.body?.quality),
+      });
+      res.json({ ok: true, card });
+    } catch (err) {
+      handleStudioApiError(res, err);
+    }
+  }));
+
+  app.post('/api/studios/learning/skill-challenge', jsonSmall, asyncHandler(async (req, res) => {
+    const gate = await enforceEndpointGate(
+      req,
+      res,
+      'studios-learning',
+      30,
+      'Learning Studio rate limit reached. Please wait a moment.',
+    );
+    if (!gate) return;
+
+    try {
+      const challenge = generateSkillLearningChallenge({
+        callerKey: gate.caller.key,
+        skillName: typeof req.body?.skillName === 'string' ? req.body.skillName : '',
+        currentLevel: typeof req.body?.currentLevel === 'string' ? req.body.currentLevel : undefined,
+        weeklyHoursAvailable: Number(req.body?.weeklyHoursAvailable),
+        learningGoal: typeof req.body?.learningGoal === 'string' ? req.body.learningGoal : undefined,
+      });
+      res.json({ ok: true, challenge });
+    } catch (err) {
+      handleStudioApiError(res, err);
+    }
+  }));
+
+  app.post('/api/studios/learning/habits/checkin', jsonSmall, asyncHandler(async (req, res) => {
+    const gate = await enforceEndpointGate(
+      req,
+      res,
+      'studios-learning',
+      45,
+      'Learning Studio rate limit reached. Please wait a moment.',
+    );
+    if (!gate) return;
+
+    try {
+      const habit = recordHabitCheckIn({
+        callerKey: gate.caller.key,
+        habitId: typeof req.body?.habitId === 'string' ? req.body.habitId : undefined,
+        name: typeof req.body?.name === 'string' ? req.body.name : '',
+        category: req.body?.category,
+        targetFrequency: req.body?.targetFrequency,
+        dateIso: typeof req.body?.dateIso === 'string' ? req.body.dateIso : undefined,
+      });
+      res.json({ ok: true, habit });
+    } catch (err) {
+      handleStudioApiError(res, err);
+    }
+  }));
+
+  // 5. Trading & Financial Research Studio (Paper Trading & Historical Backtesting Only)
+  app.get('/api/studios/trading/overview', asyncHandler(async (req, res) => {
+    const gate = await enforceEndpointGate(
+      req,
+      res,
+      'studios-trading',
+      60,
+      'Trading Studio rate limit reached. Please wait a moment.',
+    );
+    if (!gate) return;
+
+    const datasets = Object.values(VERIFIED_HISTORICAL_DATASETS).map((d) => ({
+      symbol: d.symbol,
+      name: d.name,
+      assetClass: d.assetClass,
+      timeframe: d.timeframe,
+      datasetSource: d.datasetSource,
+      periodStart: d.periodStart,
+      periodEnd: d.periodEnd,
+      isLiveFeed: d.isLiveFeed,
+      provenanceNotice: d.provenanceNotice,
+      candleCount: d.candles.length,
+      latestClose: d.candles[d.candles.length - 1]?.close ?? null,
+    }));
+
+    const account = getPaperTradingAccount(gate.caller.key);
+    res.json({
+      ok: true,
+      simulationModeOnly: true,
+      liveTradingAllowed: false,
+      openSourceEnginesAudit: OPEN_SOURCE_TRADING_ENGINES,
+      datasets,
+      paperAccount: account,
+    });
+  }));
+
+  app.post('/api/studios/trading/indicators', jsonSmall, asyncHandler(async (req, res) => {
+    const gate = await enforceEndpointGate(
+      req,
+      res,
+      'studios-trading',
+      45,
+      'Trading Studio rate limit reached. Please wait a moment.',
+    );
+    if (!gate) return;
+
+    try {
+      const analysis = computeTechnicalIndicatorsAndRisk({
+        symbol: typeof req.body?.symbol === 'string' ? req.body.symbol : '',
+        customCandles: Array.isArray(req.body?.customCandles) ? req.body.customCandles : undefined,
+      });
+      res.json({ ok: true, analysis });
+    } catch (err) {
+      handleStudioApiError(res, err);
+    }
+  }));
+
+  app.post('/api/studios/trading/backtest', jsonSmall, asyncHandler(async (req, res) => {
+    const gate = await enforceEndpointGate(
+      req,
+      res,
+      'studios-trading',
+      30,
+      'Trading Studio rate limit reached. Please wait a moment.',
+    );
+    if (!gate) return;
+
+    try {
+      const backtest = runHistoricalStrategyBacktest({
+        symbol: typeof req.body?.symbol === 'string' ? req.body.symbol : undefined,
+        strategyType: req.body?.strategyType,
+        fastPeriod: Number(req.body?.fastPeriod),
+        slowPeriod: Number(req.body?.slowPeriod),
+        initialCapitalUsd: Number(req.body?.initialCapitalUsd),
+        feeBps: req.body?.feeBps !== undefined ? Number(req.body.feeBps) : undefined,
+        slippageBps: req.body?.slippageBps !== undefined ? Number(req.body.slippageBps) : undefined,
+        customCandles: Array.isArray(req.body?.customCandles) ? req.body.customCandles : undefined,
+      });
+      res.json({ ok: true, backtest });
+    } catch (err) {
+      handleStudioApiError(res, err);
+    }
+  }));
+
+  app.post('/api/studios/trading/paper/order', jsonSmall, asyncHandler(async (req, res) => {
+    const gate = await enforceEndpointGate(
+      req,
+      res,
+      'studios-trading-order',
+      30,
+      'Paper trading order rate limit reached. Please wait a moment.',
+    );
+    if (!gate) return;
+
+    try {
+      const outcome = submitPaperTradingOrder({
+        callerKey: gate.caller.key,
+        symbol: typeof req.body?.symbol === 'string' ? req.body.symbol : '',
+        side: req.body?.side,
+        quantity: Number(req.body?.quantity),
+        referencePrice:
+          req.body?.referencePrice !== undefined ? Number(req.body.referencePrice) : undefined,
+        feeBps: req.body?.feeBps !== undefined ? Number(req.body.feeBps) : undefined,
+        slippageBps: req.body?.slippageBps !== undefined ? Number(req.body.slippageBps) : undefined,
+        executionMode: typeof req.body?.executionMode === 'string' ? req.body.executionMode : undefined,
+        realMoney: req.body?.realMoney === true,
+        brokerApiKey: typeof req.body?.brokerApiKey === 'string' ? req.body.brokerApiKey : undefined,
+        exchangeSecret:
+          typeof req.body?.exchangeSecret === 'string' ? req.body.exchangeSecret : undefined,
+      });
+      res.json({ ok: true, ...outcome });
+    } catch (err) {
+      handleStudioApiError(res, err);
+    }
+  }));
+
+  app.post('/api/studios/trading/paper/reset', jsonSmall, asyncHandler(async (req, res) => {
+    const gate = await enforceEndpointGate(
+      req,
+      res,
+      'studios-trading-order',
+      15,
+      'Paper trading reset rate limit reached. Please wait a moment.',
+    );
+    if (!gate) return;
+
+    const account = resetPaperTradingAccount(gate.caller.key);
+    res.json({ ok: true, account });
   }));
 
   // Ensure unmatched /api/* routes return JSON 404 and never fall through to the SPA catch-all

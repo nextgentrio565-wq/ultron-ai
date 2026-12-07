@@ -57,6 +57,10 @@ import {
   SearchSenderFilter,
   tokenizeSearchQuery,
 } from '../lib/threadSearch';
+import {
+  ULTRON_COMMAND_SECTIONS,
+  type UltronCommandSection,
+} from './UnifiedStudiosView';
 
 interface SidebarProps {
   isOpen: boolean;
@@ -96,6 +100,8 @@ interface SidebarProps {
   onToggleRightPanel?: () => void;
   onSignInGoogle: () => void;
   onSignOut: () => void;
+  activeCommandSection?: UltronCommandSection;
+  onSelectCommandSection?: (section: UltronCommandSection) => void;
 }
 
 function groupThreadsByDate(threads: ChatThread[]) {
@@ -208,6 +214,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onToggleRightPanel,
   onSignInGoogle,
   onSignOut,
+  activeCommandSection = 'workspace',
+  onSelectCommandSection,
 }) => {
   const prefersReducedMotion = Boolean(useReducedMotion());
   const [activeRailItem, setActiveRailItem] = useState<
@@ -748,6 +756,40 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 })}
               </motion.nav>
             </LayoutGroup>
+
+            {onSelectCommandSection && (
+              <div
+                className="pt-1 pb-1.5 border-t space-y-1"
+                style={{ borderColor: 'var(--border-subtle)' }}
+              >
+                <div
+                  className="px-2 text-[10px] font-mono uppercase tracking-wider"
+                  style={{ color: 'var(--text-muted)' }}
+                >
+                  Command Studios
+                </div>
+                <div className="grid grid-cols-2 gap-1">
+                  {ULTRON_COMMAND_SECTIONS.map((sec) => {
+                    const isSecActive = activeCommandSection === sec.id;
+                    return (
+                      <button
+                        key={sec.id}
+                        type="button"
+                        onClick={() => onSelectCommandSection(sec.id)}
+                        className="px-2 py-1 rounded-lg border text-left text-[11px] font-medium truncate transition-colors cursor-pointer"
+                        style={{
+                          backgroundColor: isSecActive ? 'var(--accent-soft)' : 'var(--bg-input)',
+                          borderColor: isSecActive ? 'var(--accent-border)' : 'var(--border-subtle)',
+                          color: isSecActive ? 'var(--accent-primary)' : 'var(--text-secondary)',
+                        }}
+                      >
+                        {sec.shortLabel}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
 
             <div className="space-y-1.5">
               <div className="relative">

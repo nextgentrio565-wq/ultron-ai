@@ -24,6 +24,10 @@ import {
   TACTILE_TAP,
   TACTILE_TRANSITION,
 } from '../lib/motionPresets';
+import {
+  ULTRON_COMMAND_SECTIONS,
+  type UltronCommandSection,
+} from './UnifiedStudiosView';
 
 interface FloatingNavbarProps {
   showWelcome: boolean;
@@ -48,6 +52,8 @@ interface FloatingNavbarProps {
   attachedContextCount?: number;
   spatialFocused?: boolean;
   onToggleSpatialFocus?: () => void;
+  activeCommandSection?: UltronCommandSection;
+  onSelectCommandSection?: (section: UltronCommandSection) => void;
 }
 
 export const FloatingNavbar: React.FC<FloatingNavbarProps> = React.memo(
@@ -74,9 +80,41 @@ export const FloatingNavbar: React.FC<FloatingNavbarProps> = React.memo(
     attachedContextCount = 0,
     spatialFocused = false,
     onToggleSpatialFocus,
+    activeCommandSection = 'workspace',
+    onSelectCommandSection,
   }) => {
     const prefersReducedMotion = Boolean(useReducedMotion());
     const isDark = appearance === 'dark';
+
+    const commandSectionNav = onSelectCommandSection ? (
+      <nav
+        aria-label="ULTRON Unified Command Centre Sections"
+        className="hidden md:flex items-center gap-1 overflow-x-auto max-w-[680px] px-1 py-0.5 rounded-xl border"
+        style={{
+          backgroundColor: 'var(--bg-elevated)',
+          borderColor: 'var(--border-subtle)',
+        }}
+      >
+        {ULTRON_COMMAND_SECTIONS.map((sec) => {
+          const active = activeCommandSection === sec.id;
+          return (
+            <button
+              key={sec.id}
+              type="button"
+              onClick={() => onSelectCommandSection(sec.id)}
+              title={sec.description}
+              className="px-2.5 py-1 rounded-lg text-[11.5px] font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              style={{
+                backgroundColor: active ? 'var(--accent-soft)' : 'transparent',
+                color: active ? 'var(--accent-primary)' : 'var(--text-secondary)',
+              }}
+            >
+              {sec.shortLabel}
+            </button>
+          );
+        })}
+      </nav>
+    ) : null;
 
     const userDisplayName = useMemo(() => {
       if (!user) return '';
@@ -203,7 +241,7 @@ export const FloatingNavbar: React.FC<FloatingNavbarProps> = React.memo(
       </motion.button>
     ) : null;
 
-    // Ultra-Minimal Homepage Header: ONLY Sidebar toggle, Sun/Moon toggle, Settings, Account
+    // Ultra-Minimal Homepage Header: Sidebar toggle, Command Studios Nav, Sun/Moon toggle, Settings, Account
     if (showWelcome) {
       return (
         <motion.header
@@ -232,6 +270,7 @@ export const FloatingNavbar: React.FC<FloatingNavbarProps> = React.memo(
                 <PanelLeftOpen className="w-[18px] h-[18px]" />
               </motion.button>
             )}
+            {commandSectionNav}
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
@@ -331,6 +370,8 @@ export const FloatingNavbar: React.FC<FloatingNavbarProps> = React.memo(
             )}
           </AnimatePresence>
         </div>
+
+        {commandSectionNav}
 
         {/* Right Zone: Icon-Led Minimalist Utilities + Sun/Moon Toggle + File Explorer + Account */}
         <div className="flex items-center gap-1 shrink-0">

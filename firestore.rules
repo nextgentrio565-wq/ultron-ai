@@ -348,6 +348,58 @@ service cloud.firestore {
       allow delete: if isVerifiedUser() && isValidId(skillId) && existing().ownerId == request.auth.uid;
     }
 
+    function isValidStudioDocument(data) {
+      return data.keys().hasAll(['ownerId', 'title', 'payloadJson', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'title', 'studioKind', 'payloadJson', 'createdAt', 'updatedAt'])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
+        && (!('studioKind' in data) || (data.studioKind is string && data.studioKind.size() <= 40))
+        && data.payloadJson is string && data.payloadJson.size() >= 2 && data.payloadJson.size() <= 120000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAiToolVote(data) {
+      return data.keys().hasAll(['ownerId', 'toolId', 'tier', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'toolId', 'tier', 'rationale', 'createdAt', 'updatedAt'])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && isValidId(data.toolId)
+        && data.tier is string && (data.tier == 'S' || data.tier == 'A' || data.tier == 'B' || data.tier == 'C' || data.tier == 'D')
+        && (!('rationale' in data) || (data.rationale is string && data.rationale.size() <= 400))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAiToolReview(data) {
+      return data.keys().hasAll(['ownerId', 'toolId', 'rating', 'body', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'toolId', 'rating', 'pros', 'cons', 'useCase', 'body', 'createdAt', 'updatedAt'])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && isValidId(data.toolId)
+        && data.rating is number && data.rating >= 1 && data.rating <= 5
+        && data.body is string && data.body.size() >= 10 && data.body.size() <= 1200
+        && (!('pros' in data) || (data.pros is string && data.pros.size() <= 300))
+        && (!('cons' in data) || (data.cons is string && data.cons.size() <= 300))
+        && (!('useCase' in data) || (data.useCase is string && data.useCase.size() <= 200))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPaperTradingAccount(data, userId) {
+      return data.keys().hasAll(['ownerId', 'cashBalanceUsd', 'liveTradingAllowed', 'payloadJson', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'cashBalanceUsd', 'liveTradingAllowed', 'payloadJson', 'createdAt', 'updatedAt'])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.ownerId == userId
+        && data.liveTradingAllowed == false
+        && data.cashBalanceUsd is number && data.cashBalanceUsd >= 0 && data.cashBalanceUsd <= 10000000
+        && data.payloadJson is string && data.payloadJson.size() <= 120000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     // --- Collection: /publicShares/{shareId} (Opt-in Read-Only Shared Snapshots with Expiry Guard) ---
     match /publicShares/{shareId} {
       allow get: if isValidId(shareId) && (
@@ -373,6 +425,115 @@ service cloud.firestore {
           incoming().diff(existing()).affectedKeys().hasOnly(['title', 'authorName', 'messages', 'active', 'expiresAt', 'updatedAt'])
         );
       allow delete: if isVerifiedUser() && isValidId(shareId) && existing().ownerId == request.auth.uid;
+    }
+
+    // --- Collection: /aiToolVotes/{voteId} (Caller-Scoped Tier Votes) ---
+    match /aiToolVotes/{voteId} {
+      allow get, list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow create: if isVerifiedUser()
+        && isValidId(voteId)
+        && isValidAiToolVote(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(voteId)
+        && isValidAiToolVote(incoming())
+        && existing().ownerId == request.auth.uid
+        && incoming().ownerId == existing().ownerId
+        && incoming().toolId == existing().toolId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if isVerifiedUser() && isValidId(voteId) && existing().ownerId == request.auth.uid;
+    }
+
+    // --- Collection: /aiToolReviews/{reviewId} (Caller-Scoped Moderated Tool Reviews) ---
+    match /aiToolReviews/{reviewId} {
+      allow get, list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow create: if isVerifiedUser()
+        && isValidId(reviewId)
+        && isValidAiToolReview(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(reviewId)
+        && isValidAiToolReview(incoming())
+        && existing().ownerId == request.auth.uid
+        && incoming().ownerId == existing().ownerId
+        && incoming().toolId == existing().toolId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if isVerifiedUser() && isValidId(reviewId) && existing().ownerId == request.auth.uid;
+    }
+
+    // --- Owner-Isolated Multi-Studio Collections: creativeProjects, learningPlans, habitRecords, workflows, tradingWatchlists ---
+    match /creativeProjects/{docId} {
+      allow get, list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow create: if isVerifiedUser() && isValidId(docId) && isValidStudioDocument(incoming())
+        && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser() && isValidId(docId) && isValidStudioDocument(incoming())
+        && existing().ownerId == request.auth.uid && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time;
+      allow delete: if isVerifiedUser() && isValidId(docId) && existing().ownerId == request.auth.uid;
+    }
+
+    match /learningPlans/{docId} {
+      allow get, list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow create: if isVerifiedUser() && isValidId(docId) && isValidStudioDocument(incoming())
+        && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser() && isValidId(docId) && isValidStudioDocument(incoming())
+        && existing().ownerId == request.auth.uid && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time;
+      allow delete: if isVerifiedUser() && isValidId(docId) && existing().ownerId == request.auth.uid;
+    }
+
+    match /habitRecords/{docId} {
+      allow get, list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow create: if isVerifiedUser() && isValidId(docId) && isValidStudioDocument(incoming())
+        && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser() && isValidId(docId) && isValidStudioDocument(incoming())
+        && existing().ownerId == request.auth.uid && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time;
+      allow delete: if isVerifiedUser() && isValidId(docId) && existing().ownerId == request.auth.uid;
+    }
+
+    match /workflows/{docId} {
+      allow get, list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow create: if isVerifiedUser() && isValidId(docId) && isValidStudioDocument(incoming())
+        && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser() && isValidId(docId) && isValidStudioDocument(incoming())
+        && existing().ownerId == request.auth.uid && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time;
+      allow delete: if isVerifiedUser() && isValidId(docId) && existing().ownerId == request.auth.uid;
+    }
+
+    match /tradingWatchlists/{docId} {
+      allow get, list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow create: if isVerifiedUser() && isValidId(docId) && isValidStudioDocument(incoming())
+        && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser() && isValidId(docId) && isValidStudioDocument(incoming())
+        && existing().ownerId == request.auth.uid && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time;
+      allow delete: if isVerifiedUser() && isValidId(docId) && existing().ownerId == request.auth.uid;
+    }
+
+    // --- Collection: /paperTradingAccounts/{userId} (Strict Simulation-Only Invariant: liveTradingAllowed == false) ---
+    match /paperTradingAccounts/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create: if isVerifiedUser()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidPaperTradingAccount(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidPaperTradingAccount(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if isVerifiedUser() && isValidId(userId) && isOwner(userId);
     }
   }
 }

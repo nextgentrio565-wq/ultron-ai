@@ -213,6 +213,10 @@ const VisualRegionSearchModal = lazy(() =>
     default: m.VisualRegionSearchModal,
   })),
 );
+import {
+  UnifiedStudiosView,
+  type UltronCommandSection,
+} from './components/UnifiedStudiosView';
 
 // Module-scoped motion configs & ranges (prevents Motion/React 19 useSpring update-depth loops)
 const STAGE_POINTER_SPRING = { stiffness: 160, damping: 24, mass: 0.7 };
@@ -543,6 +547,8 @@ export default function App() {
   const [externalWorkspaceDoc, setExternalWorkspaceDoc] = useState<WorkspaceDocumentItem | null>(
     null,
   );
+  const [activeCommandSection, setActiveCommandSection] =
+    useState<UltronCommandSection>('workspace');
 
   const [selectedModelId, setSelectedModelId] = useState<StudioModelId>('gemini-4-hydrogen');
   const [spatialCamera, setSpatialCamera] = useState<{
@@ -4968,6 +4974,11 @@ export default function App() {
           onToggleRightPanel={handleToggleRightPanel}
           onSignInGoogle={() => void handleGoogleSignIn()}
           onSignOut={() => void handleSignOut()}
+          activeCommandSection={activeCommandSection}
+          onSelectCommandSection={(sec) => {
+            setActiveCommandSection(sec);
+            if (window.innerWidth < 1024) setSidebarOpen(false);
+          }}
         />
 
           {/* Main Center Workspace with Reactive Mode-Shifting Ambient Canvas & Magnetic Pointer Aura */}
@@ -5065,6 +5076,8 @@ export default function App() {
               attachedContextCount={attachedFolderCount}
               spatialFocused={spatialCamera.focused}
               onToggleSpatialFocus={handleToggleSpatialFocus}
+              activeCommandSection={activeCommandSection}
+              onSelectCommandSection={setActiveCommandSection}
             />
 
             {/* Subtle Top-of-Chat Horizontal Progress Bar (AI Response Generation Length & Reading Progress) */}
@@ -5155,7 +5168,31 @@ export default function App() {
           className="relative z-10 flex-1 min-h-0 overflow-y-auto overflow-x-hidden overscroll-contain"
           style={{ overflowAnchor: 'none' }}
         >
-          {showWelcome ? (
+          {activeCommandSection !== 'workspace' ? (
+            <UnifiedStudiosView
+              activeSection={activeCommandSection}
+              onSelectSection={setActiveCommandSection}
+              getAuthHeaders={() => buildAuthApiHeaders(user)}
+              activeThreadId={activeThreadId}
+              onSendPromptToWorkspace={(nextPrompt) => {
+                setActiveCommandSection('workspace');
+                setOutputType('chat');
+                void executePrompt(nextPrompt, { outputType: 'chat' });
+              }}
+              onPublishDocumentToWorkspace={(doc) => {
+                setExternalWorkspaceDoc(doc);
+                setRightPanelOpen(true);
+              }}
+              taskPlansById={taskPlansById}
+              onApproveTaskStep={handleApproveTaskStep}
+              onRequestFreshTaskApproval={handleRequestFreshTaskApproval}
+              onReconcileTaskStep={handleReconcileTaskStep}
+              onCancelTask={handleCancelTask}
+              onPauseTask={handlePauseTask}
+              onResumeTask={handleResumeTask}
+              onModifyTaskStep={handleModifyTaskStep}
+            />
+          ) : showWelcome ? (
             <motion.div
               key="studio-empty-stage"
               initial={prefersReducedMotion ? false : { opacity: 0 }}
@@ -5910,7 +5947,7 @@ export default function App() {
         </AnimatePresence>
 
         {/* Bottom Studio Composer Dock — Shown in Active Chat Workspace */}
-        {!showWelcome && (
+        {activeCommandSection === 'workspace' && !showWelcome && (
           <motion.div
             className="relative z-10 shrink-0"
             initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: 14, scale: 0.985 }}

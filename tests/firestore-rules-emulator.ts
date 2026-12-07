@@ -402,6 +402,75 @@ test('Firestore Emulator Rules: publicShares enforces active/expiry gates for pu
   await assertSucceeds(deleteDoc(doc(dbA, 'publicShares', 'revokedShare')));
 });
 
+test('Firestore Emulator Rules: Studio collections enforce owner isolation, review/vote validation, and paperTradingAccounts liveTradingAllowed == false', async () => {
+  const dbA = verifiedUserDb('userA');
+  const dbB = verifiedUserDb('userB');
+  const now = Timestamp.now();
+
+  // aiToolVotes: owner read/write, valid tier S/A/B/C/D
+  await assertSucceeds(
+    setDoc(doc(dbA, 'aiToolVotes', 'vote1'), {
+      ownerId: 'userA',
+      toolId: 'ollama',
+      tier: 'S',
+      createdAt: now,
+      updatedAt: now,
+    }),
+  );
+  await assertFails(getDoc(doc(dbB, 'aiToolVotes', 'vote1')));
+  await assertFails(
+    updateDoc(doc(dbB, 'aiToolVotes', 'vote1'), {
+      tier: 'D',
+      updatedAt: now,
+    }),
+  );
+  await assertFails(
+    setDoc(doc(dbA, 'aiToolVotes', 'voteInvalid'), {
+      ownerId: 'userA',
+      toolId: 'ollama',
+      tier: 'Z',
+      createdAt: now,
+      updatedAt: now,
+    }),
+  );
+
+  // creativeProjects: owner-only read/write
+  await assertSucceeds(
+    setDoc(doc(dbA, 'creativeProjects', 'proj1'), {
+      ownerId: 'userA',
+      title: 'SaaS Landing Page',
+      studioKind: 'development',
+      payloadJson: '{"html":"<h1>Hello</h1>"}',
+      createdAt: now,
+      updatedAt: now,
+    }),
+  );
+  await assertFails(getDoc(doc(dbB, 'creativeProjects', 'proj1')));
+
+  // paperTradingAccounts: liveTradingAllowed == false is mandatory
+  await assertFails(
+    setDoc(doc(dbA, 'paperTradingAccounts', 'userA'), {
+      ownerId: 'userA',
+      cashBalanceUsd: 100000,
+      liveTradingAllowed: true,
+      payloadJson: '{"positions":{}}',
+      createdAt: now,
+      updatedAt: now,
+    }),
+  );
+  await assertSucceeds(
+    setDoc(doc(dbA, 'paperTradingAccounts', 'userA'), {
+      ownerId: 'userA',
+      cashBalanceUsd: 100000,
+      liveTradingAllowed: false,
+      payloadJson: '{"positions":{}}',
+      createdAt: now,
+      updatedAt: now,
+    }),
+  );
+  await assertFails(getDoc(doc(dbB, 'paperTradingAccounts', 'userA')));
+});
+
 test('Firestore Emulator Rules: Default-deny rejects access to undeclared collections', async () => {
   const dbA = verifiedUserDb('userA');
   await assertFails(getDoc(doc(dbA, 'unknownCollection', 'doc1')));
@@ -411,3 +480,4 @@ test('Firestore Emulator Rules: Default-deny rejects access to undeclared collec
     }),
   );
 });
+
