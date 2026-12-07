@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import { analyzeSkillInjectionRisk } from './urlSafety';
 
 export type SkillPermission =
@@ -50,10 +52,12 @@ export interface SkillPackageManifest {
 }
 
 export interface SkillRegistryEntry extends SkillPackageManifest {
+  ownerKey?: string;
   installed: boolean;
   enabled: boolean;
   installedAt?: number;
   updatedAt?: number;
+  revision?: number;
   previousSnapshot?: {
     version: string;
     content: string;
@@ -63,7 +67,19 @@ export interface SkillRegistryEntry extends SkillPackageManifest {
   securityReport: SkillSecurityReport;
 }
 
-const VALID_PERMISSIONS = new Set<SkillPermission>([
+export class SkillValidationError extends Error {
+  public readonly httpStatus: number;
+  public readonly code: string;
+
+  constructor(message: string, httpStatus = 400, code = 'SKILL_VALIDATION_ERROR') {
+    super(message);
+    this.name = 'SkillValidationError';
+    this.httpStatus = httpStatus;
+    this.code = code;
+  }
+}
+
+export const ALLOWED_V1_SKILL_PERMISSIONS = new Set<SkillPermission>([
   'read_files',
   'write_files',
   'network_access',
@@ -281,6 +297,7 @@ export function inspectSkillPackage(input: {
   sourceUrl: string;
   permissions?: string[];
   content: string;
+  expectedIntegrityHash?: string;
 }): {
   manifest: SkillPackageManifest;
   securityReport: SkillSecurityReport;
@@ -291,11 +308,16 @@ export function inspectSkillPackage(input: {
   const cleanContent = (input.content || '').replace(/\r\n/g, '\n').trim();
   const cleanSourceUrl = (input.sourceUrl || '').trim().slice(0, 600);
 
-  const normalizedPermissions: SkillPermission[] = Array.isArray(input.permissions)
-    ? input.permissions.filter((p): p is SkillPermission =>
-        VALID_PERMISSIONS.has(p as SkillPermission),
-      )
-    : ['conversation_context'];
+  const rawPermissions = Array.isArray(input.permissions) ? input.permissions : ['conversation_context'];
+  const unsupportedPermissions = rawPermissions.filter(
+    (p) => !ALLOWED_V1_SKILL_PERMISSIONS.has(p as SkillPermission),
+  );
+  const normalizedPermissions: SkillPermission[] = rawPermissions.filter((p): p is SkillPermission =>
+    ALLOWED_V1_SKILL_PERMISSIONS.has(p as SkillPermission),
+  );
+  if (normalizedPermissions.length === 0) {
+    normalizedPermissions.push('conversation_context');
+  }
 
   const catalogMatch = APPROVED_SKILL_CATALOG.find(
     (c) => c.id === input.id || c.sourceUrl === cleanSourceUrl,
@@ -308,11 +330,13 @@ export function inspectSkillPackage(input: {
       ? 'user_imported'
       : 'untrusted';
 
+  const computedHash = computeSkillIntegrityHash(cleanContent);
   const securityReport = inspectSkillSecurity(cleanContent, normalizedPermissions);
   const compatible =
     cleanName.length >= 2 &&
     cleanContent.length >= 10 &&
-    cleanContent.length <= 24_000;
+    cleanContent.length <= 24_000 &&
+    unsupportedPermissions.length === 0;
 
   let rejectionReason: string | undefined;
   if (!cleanName || cleanName.length < 2) {
@@ -321,13 +345,25 @@ export function inspectSkillPackage(input: {
     rejectionReason = 'Skill package content is too short or empty.';
   } else if (cleanContent.length > 24_000) {
     rejectionReason = 'Skill package exceeds the 24,000-character safety budget.';
-  } else if (securityReport.hasExecutableScriptAttempt) {
-    rejectionReason = `Skill blocked by security policy: ${securityReport.blockedPatterns.join('; ')}`;
+  } else if (unsupportedPermissions.length > 0) {
+    rejectionReason = `Skill requests unsupported permissions: ${unsupportedPermissions.join(', ')}`;
+  } else if (
+    typeof input.expectedIntegrityHash === 'string' &&
+    input.expectedIntegrityHash.trim().length > 0 &&
+    input.expectedIntegrityHash.trim() !== computedHash
+  ) {
+    rejectionReason = `Skill integrity hash mismatch (expected ${input.expectedIntegrityHash.trim().slice(0, 12)}, got ${computedHash.slice(0, 12)}).`;
+  } else if (securityReport.hasExecutableScriptAttempt || !securityReport.isSafe) {
+    const reasons =
+      securityReport.issues.length > 0
+        ? securityReport.issues.join('; ')
+        : securityReport.blockedPatterns.join('; ');
+    rejectionReason = `Skill blocked by security policy: ${reasons}`;
   }
 
   const manifest: SkillPackageManifest = {
     id:
-      input.id ||
+      (input.id ? input.id.trim().replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 96) : '') ||
       catalogMatch?.id ||
       `skill-${cleanName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')}`,
     name: cleanName || 'Unnamed Skill',
@@ -342,7 +378,7 @@ export function inspectSkillPackage(input: {
     trustLevel,
     permissions: normalizedPermissions,
     content: cleanContent,
-    integrityHash: computeSkillIntegrityHash(cleanContent),
+    integrityHash: computedHash,
     compatible,
     ...(rejectionReason ? { compatibilityNote: rejectionReason } : {}),
   };
@@ -350,32 +386,153 @@ export function inspectSkillPackage(input: {
   return {
     manifest,
     securityReport,
-    canInstall: compatible && !securityReport.hasExecutableScriptAttempt,
+    canInstall: compatible && !rejectionReason && securityReport.isSafe,
     ...(rejectionReason ? { rejectionReason } : {}),
   };
 }
 
+export interface ConcurrencyExpectation {
+  expectedVersion?: string;
+  expectedUpdatedAt?: number;
+  expectedRevision?: number;
+}
+
 /**
- * In-memory caller-scoped Skill Lifecycle Manager supporting install, enable, disable,
- * update, rollback, uninstall, and runtime permission boundary checks.
+ * Caller-scoped Skill Lifecycle Manager supporting install, enable, disable,
+ * update, rollback, uninstall, optimistic concurrency control, and disk persistence.
+ * Skills are declarative Markdown instruction packages ONLY; server-side code execution is never allowed.
  */
 export class SkillLifecycleRegistry {
   private readonly entries = new Map<string, SkillRegistryEntry>();
+  private readonly ownerKey: string;
+  private readonly persistFilePath?: string;
 
-  constructor(preloadBuiltIns = true) {
-    if (preloadBuiltIns) {
+  constructor(
+    preloadBuiltIns = true,
+    options?: {
+      ownerKey?: string;
+      persistFilePath?: string;
+    },
+  ) {
+    this.ownerKey = options?.ownerKey || 'anonymous';
+    this.persistFilePath = options?.persistFilePath;
+
+    const loadedFromDisk = this.loadFromDisk();
+    if (!loadedFromDisk && preloadBuiltIns) {
+      const now = Date.now();
       for (const item of APPROVED_SKILL_CATALOG) {
         if (item.trustLevel === 'verified_builtin') {
           this.entries.set(item.id, {
             ...item,
+            ownerKey: this.ownerKey,
             installed: true,
             enabled: false,
-            installedAt: Date.now(),
-            updatedAt: Date.now(),
+            installedAt: now,
+            updatedAt: now,
+            revision: 1,
             securityReport: inspectSkillSecurity(item.content, item.permissions),
           });
         }
       }
+      this.saveToDisk();
+    }
+  }
+
+  private loadFromDisk(): boolean {
+    if (!this.persistFilePath) return false;
+    try {
+      if (!fs.existsSync(this.persistFilePath)) return false;
+      const raw = fs.readFileSync(this.persistFilePath, 'utf8');
+      const parsed = JSON.parse(raw) as {
+        ownerKey?: string;
+        entries?: SkillRegistryEntry[];
+      };
+      if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.entries)) {
+        return false;
+      }
+      if (parsed.ownerKey && parsed.ownerKey !== this.ownerKey) {
+        return false;
+      }
+      this.entries.clear();
+      for (const entry of parsed.entries) {
+        if (!entry || typeof entry.id !== 'string' || typeof entry.content !== 'string') {
+          continue;
+        }
+        const computedHash = computeSkillIntegrityHash(entry.content);
+        if (computedHash !== entry.integrityHash) {
+          // Reject tampered on-disk entries fail-closed
+          continue;
+        }
+        const secReport = inspectSkillSecurity(entry.content, entry.permissions || []);
+        if (!secReport.isSafe || secReport.hasExecutableScriptAttempt) {
+          continue;
+        }
+        this.entries.set(entry.id, {
+          ...entry,
+          ownerKey: this.ownerKey,
+          revision: typeof entry.revision === 'number' ? entry.revision : 1,
+          securityReport: secReport,
+        });
+      }
+      return this.entries.size > 0;
+    } catch {
+      return false;
+    }
+  }
+
+  private saveToDisk(): void {
+    if (!this.persistFilePath) return;
+    try {
+      const dir = path.dirname(this.persistFilePath);
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const tempPath = `${this.persistFilePath}.${process.pid}.${Date.now()}.tmp`;
+      const payload = JSON.stringify(
+        {
+          ownerKey: this.ownerKey,
+          updatedAt: Date.now(),
+          entries: Array.from(this.entries.values()),
+        },
+        null,
+        2,
+      );
+      fs.writeFileSync(tempPath, payload, { encoding: 'utf8', mode: 0o600 });
+      fs.renameSync(tempPath, this.persistFilePath);
+    } catch {
+      // Non-fatal if running on a read-only filesystem
+    }
+  }
+
+  private assertConcurrency(existing: SkillRegistryEntry, expectation?: ConcurrencyExpectation): void {
+    if (!expectation) return;
+    if (
+      expectation.expectedVersion !== undefined &&
+      expectation.expectedVersion !== existing.version
+    ) {
+      throw new SkillValidationError(
+        `Skill "${existing.id}" was modified concurrently (expected version ${expectation.expectedVersion}, current is ${existing.version}).`,
+        409,
+        'SKILL_CONCURRENCY_CONFLICT',
+      );
+    }
+    if (
+      expectation.expectedUpdatedAt !== undefined &&
+      expectation.expectedUpdatedAt !== existing.updatedAt
+    ) {
+      throw new SkillValidationError(
+        `Skill "${existing.id}" was modified concurrently (stale updatedAt timestamp).`,
+        409,
+        'SKILL_CONCURRENCY_CONFLICT',
+      );
+    }
+    if (
+      expectation.expectedRevision !== undefined &&
+      expectation.expectedRevision !== (existing.revision ?? 1)
+    ) {
+      throw new SkillValidationError(
+        `Skill "${existing.id}" was modified concurrently (expected revision ${expectation.expectedRevision}, current is ${existing.revision ?? 1}).`,
+        409,
+        'SKILL_CONCURRENCY_CONFLICT',
+      );
     }
   }
 
@@ -387,19 +544,28 @@ export class SkillLifecycleRegistry {
     return this.entries.get(id);
   }
 
-  install(input: Parameters<typeof inspectSkillPackage>[0], enableImmediately = true): SkillRegistryEntry {
+  install(
+    input: Parameters<typeof inspectSkillPackage>[0],
+    enableImmediately = true,
+  ): SkillRegistryEntry {
     const inspection = inspectSkillPackage(input);
     if (!inspection.canInstall) {
-      throw new Error(inspection.rejectionReason || 'Skill package failed validation.');
+      throw new SkillValidationError(
+        inspection.rejectionReason || 'Skill package failed validation.',
+        400,
+        'SKILL_REJECTED',
+      );
     }
     const now = Date.now();
     const existing = this.entries.get(inspection.manifest.id);
     const entry: SkillRegistryEntry = {
       ...inspection.manifest,
+      ownerKey: this.ownerKey,
       installed: true,
       enabled: enableImmediately,
       installedAt: existing?.installedAt ?? now,
       updatedAt: now,
+      revision: (existing?.revision ?? 0) + 1,
       ...(existing
         ? {
             previousSnapshot: {
@@ -413,31 +579,54 @@ export class SkillLifecycleRegistry {
       securityReport: inspection.securityReport,
     };
     this.entries.set(entry.id, entry);
+    this.saveToDisk();
     return entry;
   }
 
-  setEnabled(id: string, enabled: boolean): SkillRegistryEntry {
+  setEnabled(
+    id: string,
+    enabled: boolean,
+    expectation?: ConcurrencyExpectation,
+  ): SkillRegistryEntry {
     const existing = this.entries.get(id);
     if (!existing) {
-      throw new Error(`Skill "${id}" is not installed.`);
+      throw new SkillValidationError(`Skill "${id}" is not installed.`, 404, 'SKILL_NOT_FOUND');
+    }
+    this.assertConcurrency(existing, expectation);
+    const integrity = this.validateIntegrity(id);
+    if (!integrity.valid) {
+      throw new SkillValidationError(
+        `Cannot enable skill "${id}": ${integrity.reason}`,
+        400,
+        'SKILL_INTEGRITY_ERROR',
+      );
     }
     const updated: SkillRegistryEntry = {
       ...existing,
       enabled,
       updatedAt: Date.now(),
+      revision: (existing.revision ?? 1) + 1,
     };
     this.entries.set(id, updated);
+    this.saveToDisk();
     return updated;
   }
 
   update(
     id: string,
-    patch: { version: string; content: string; permissions?: SkillPermission[] },
+    patch: {
+      version: string;
+      content: string;
+      permissions?: SkillPermission[];
+      expectedIntegrityHash?: string;
+    },
+    expectation?: ConcurrencyExpectation,
   ): SkillRegistryEntry {
     const existing = this.entries.get(id);
     if (!existing) {
-      throw new Error(`Skill "${id}" is not installed.`);
+      throw new SkillValidationError(`Skill "${id}" is not installed.`, 404, 'SKILL_NOT_FOUND');
     }
+    this.assertConcurrency(existing, expectation);
     const inspection = inspectSkillPackage({
       id: existing.id,
       name: existing.name,
@@ -448,9 +637,14 @@ export class SkillLifecycleRegistry {
       sourceUrl: existing.sourceUrl,
       permissions: patch.permissions ?? existing.permissions,
       content: patch.content,
+      expectedIntegrityHash: patch.expectedIntegrityHash,
     });
     if (!inspection.canInstall) {
-      throw new Error(inspection.rejectionReason || 'Skill update failed security validation.');
+      throw new SkillValidationError(
+        inspection.rejectionReason || 'Skill update failed security validation.',
+        400,
+        'SKILL_UPDATE_REJECTED',
+      );
     }
     const updated: SkillRegistryEntry = {
       ...existing,
@@ -459,6 +653,7 @@ export class SkillLifecycleRegistry {
       permissions: inspection.manifest.permissions,
       integrityHash: inspection.manifest.integrityHash,
       updatedAt: Date.now(),
+      revision: (existing.revision ?? 1) + 1,
       previousSnapshot: {
         version: existing.version,
         content: existing.content,
@@ -468,18 +663,32 @@ export class SkillLifecycleRegistry {
       securityReport: inspection.securityReport,
     };
     this.entries.set(id, updated);
+    this.saveToDisk();
     return updated;
   }
 
-  rollback(id: string): SkillRegistryEntry {
+  rollback(id: string, expectation?: ConcurrencyExpectation): SkillRegistryEntry {
     const existing = this.entries.get(id);
     if (!existing) {
-      throw new Error(`Skill "${id}" is not installed.`);
+      throw new SkillValidationError(`Skill "${id}" is not installed.`, 404, 'SKILL_NOT_FOUND');
     }
+    this.assertConcurrency(existing, expectation);
     if (!existing.previousSnapshot) {
-      throw new Error(`No previous version snapshot available to roll back skill "${id}".`);
+      throw new SkillValidationError(
+        `No previous version snapshot available to roll back skill "${id}".`,
+        400,
+        'SKILL_NO_SNAPSHOT',
+      );
     }
     const snap = existing.previousSnapshot;
+    const snapHash = computeSkillIntegrityHash(snap.content);
+    if (snapHash !== snap.integrityHash) {
+      throw new SkillValidationError(
+        `Previous snapshot for skill "${id}" failed integrity verification.`,
+        400,
+        'SKILL_INTEGRITY_ERROR',
+      );
+    }
     const restored: SkillRegistryEntry = {
       ...existing,
       version: snap.version,
@@ -487,22 +696,35 @@ export class SkillLifecycleRegistry {
       integrityHash: snap.integrityHash,
       permissions: snap.permissions,
       updatedAt: Date.now(),
+      revision: (existing.revision ?? 1) + 1,
       previousSnapshot: undefined,
       securityReport: inspectSkillSecurity(snap.content, snap.permissions),
     };
     this.entries.set(id, restored);
+    this.saveToDisk();
     return restored;
   }
 
-  uninstall(id: string): boolean {
+  uninstall(id: string, expectation?: ConcurrencyExpectation): boolean {
     const existing = this.entries.get(id);
     if (!existing) return false;
+    this.assertConcurrency(existing, expectation);
     if (existing.trustLevel === 'verified_builtin') {
       // Built-in starter skills can be disabled rather than permanently deleted
-      this.entries.set(id, { ...existing, enabled: false, updatedAt: Date.now() });
+      this.entries.set(id, {
+        ...existing,
+        enabled: false,
+        updatedAt: Date.now(),
+        revision: (existing.revision ?? 1) + 1,
+      });
+      this.saveToDisk();
       return true;
     }
-    return this.entries.delete(id);
+    const removed = this.entries.delete(id);
+    if (removed) {
+      this.saveToDisk();
+    }
+    return removed;
   }
 
   validateIntegrity(id: string): { valid: boolean; reason?: string } {
@@ -517,4 +739,42 @@ export class SkillLifecycleRegistry {
     }
     return { valid: true };
   }
+}
+
+let skillStoreBaseDir = path.resolve(process.cwd(), '.ultron-skills-store');
+const callerSkillRegistries = new Map<string, SkillLifecycleRegistry>();
+
+function callerKeyToSafeFilename(callerKey: string): string {
+  const hash = crypto.createHash('sha256').update(callerKey, 'utf8').digest('hex').slice(0, 32);
+  const prefix = callerKey.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 24);
+  return `${prefix}_${hash}.json`;
+}
+
+export function getCallerSkillRegistry(callerKey: string): SkillLifecycleRegistry {
+  const normalizedCaller = (callerKey || '').trim();
+  if (!normalizedCaller) {
+    throw new SkillValidationError('Authenticated caller identity is required.', 401, 'SKILL_AUTH_REQUIRED');
+  }
+  const existing = callerSkillRegistries.get(normalizedCaller);
+  if (existing) {
+    return existing;
+  }
+  const persistFilePath = path.join(skillStoreBaseDir, callerKeyToSafeFilename(normalizedCaller));
+  const registry = new SkillLifecycleRegistry(true, {
+    ownerKey: normalizedCaller,
+    persistFilePath,
+  });
+  callerSkillRegistries.set(normalizedCaller, registry);
+  return registry;
+}
+
+export function configureSkillStoreDirForTesting(customDir?: string): void {
+  callerSkillRegistries.clear();
+  skillStoreBaseDir = customDir
+    ? path.resolve(customDir)
+    : path.resolve(process.cwd(), '.ultron-skills-store');
+}
+
+export function reloadSkillStoreFromDisk(): void {
+  callerSkillRegistries.clear();
 }

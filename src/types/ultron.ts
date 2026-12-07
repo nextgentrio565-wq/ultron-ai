@@ -213,13 +213,17 @@ export interface RouteSummaryResultUI {
   };
   distanceKm: number;
   distanceLabel: string;
-  durationMinutes: number;
+  durationMinutes: number | null;
   durationLabel: string;
   travelMode: 'driving' | 'walking' | 'bicycling' | 'transit';
   googleMapsDirectionsUrl: string;
   source: 'google_maps' | 'openstreetmap_osrm' | 'geodesic_estimate';
+  provenance?: 'verified_provider_route' | 'estimated_geodesic' | 'external_navigation_handoff';
+  travelModeSupported?: boolean;
   isEstimate?: boolean;
+  geometryCoordinates?: Array<{ latitude: number; longitude: number }>;
   stepsSummary?: string[];
+  notice?: string;
 }
 
 export interface MapPayloadUI {
@@ -231,7 +235,7 @@ export interface MapPayloadUI {
     longitude: number;
   };
   zoom: number;
-  provider: 'google_maps' | 'openstreetmap';
+  provider: 'google_maps' | 'open_source_routing' | 'openstreetmap';
   attribution: string;
   places: PlaceResultCardUI[];
   route?: RouteSummaryResultUI;

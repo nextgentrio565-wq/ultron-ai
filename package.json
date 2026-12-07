@@ -14,10 +14,12 @@
     "lint": "eslint . && tsc --noEmit",
     "lint:code": "eslint .",
     "typecheck": "tsc --noEmit",
-    "test": "tsx --test tests/*.test.ts"
+    "test": "tsx --test tests/*.test.ts",
+    "test:firestore:emulator": "firebase emulators:exec --only firestore --project demo-ultron-v1-rules \"tsx --test tests/firestore-rules-emulator.ts\""
   },
   "dependencies": {
     "@firebase/eslint-plugin-security-rules": "^0.0.2",
+    "@firebase/rules-unit-testing": "^6.0.0",
     "@google/genai": "^3.6.1",
     "@tailwindcss/vite": "^4.3.3",
     "@vitejs/plugin-react": "^6.1.1",

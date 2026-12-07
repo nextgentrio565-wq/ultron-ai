@@ -131,23 +131,30 @@ export const Drawers: React.FC<DrawersProps> = ({
     (async () => {
       try {
         const headers = await buildAuthApiHeaders(user ?? auth.currentUser);
-        const res = await fetch('/api/skills/catalog', { headers });
-        if (!res.ok) return;
-        const data = (await res.json()) as {
-          skills?: Array<{
-            id: string;
-            name: string;
-            description: string;
-            version: string;
-            author: string;
-            category: string;
-            permissions: string[];
-            integrityHash: string;
-            content: string;
-          }>;
-        };
-        if (!cancelled && Array.isArray(data.skills)) {
-          setCatalogSkills(data.skills);
+        const [catRes, instRes] = await Promise.all([
+          fetch('/api/skills/catalog', { headers }),
+          fetch('/api/skills/installed', { headers }),
+        ]);
+        if (catRes.ok) {
+          const data = (await catRes.json()) as {
+            skills?: Array<{
+              id: string;
+              name: string;
+              description: string;
+              version: string;
+              author: string;
+              category: string;
+              permissions: string[];
+              integrityHash: string;
+              content: string;
+            }>;
+          };
+          if (!cancelled && Array.isArray(data.skills)) {
+            setCatalogSkills(data.skills);
+          }
+        }
+        if (instRes.ok) {
+          await instRes.json().catch(() => null);
         }
       } catch {
         // Keep empty or cached catalog on network error
@@ -248,10 +255,28 @@ export const Drawers: React.FC<DrawersProps> = ({
   const handleConfirmSaveSkill = async () => {
     if (!previewSkill) return;
     setLoadingSkill(true);
+    setSkillError('');
     try {
+      const headers = await buildAuthApiHeaders(user ?? auth.currentUser);
+      const installRes = await fetch('/api/skills/install', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          name: previewSkill.name,
+          sourceUrl: previewSkill.sourceUrl,
+          content: previewSkill.content,
+          enabled: true,
+        }),
+      });
+      const installData = await installRes.json().catch(() => ({}));
+      if (!installRes.ok) {
+        throw new Error(installData.error || 'Skill package failed backend security verification.');
+      }
       await onAddGitHubSkill(previewSkill);
       setPreviewSkill(null);
       setSkillUrl('');
+    } catch (err) {
+      setSkillError(err instanceof Error ? err.message : 'Unable to install skill.');
     } finally {
       setLoadingSkill(false);
     }
@@ -790,7 +815,18 @@ export const Drawers: React.FC<DrawersProps> = ({
                             {!skill.isBuiltIn && (
                               <button
                                 type="button"
-                                onClick={() => onDeleteSkill(skill.id)}
+                                onClick={async () => {
+                                  try {
+                                    const headers = await buildAuthApiHeaders(user ?? auth.currentUser);
+                                    await fetch(`/api/skills/${encodeURIComponent(skill.id)}`, {
+                                      method: 'DELETE',
+                                      headers,
+                                    });
+                                  } catch {
+                                    // Proceed with local/Firestore cleanup even if offline
+                                  }
+                                  await onDeleteSkill(skill.id);
+                                }}
                                 aria-label={`Delete ${skill.name}`}
                                 className="p-1.5 rounded-md hover:text-rose-400 hover:bg-white/10"
                                 style={{ color: 'var(--text-muted)' }}
@@ -802,7 +838,19 @@ export const Drawers: React.FC<DrawersProps> = ({
                               type="button"
                               role="switch"
                               aria-checked={skill.enabled}
-                              onClick={() => onToggleSkill(skill)}
+                              onClick={async () => {
+                                try {
+                                  const headers = await buildAuthApiHeaders(user ?? auth.currentUser);
+                                  await fetch(`/api/skills/${encodeURIComponent(skill.id)}/state`, {
+                                    method: 'PATCH',
+                                    headers,
+                                    body: JSON.stringify({ enabled: !skill.enabled }),
+                                  });
+                                } catch {
+                                  // Proceed with local/Firestore state toggle even if offline
+                                }
+                                await onToggleSkill(skill);
+                              }}
                               className="relative inline-flex h-5 w-9 items-center rounded-full transition-colors"
                               style={{
                                 backgroundColor: skill.enabled
@@ -919,12 +967,41 @@ export const Drawers: React.FC<DrawersProps> = ({
                                   disabled={alreadyInstalled || loadingSkill}
                                   onClick={async () => {
                                     setLoadingSkill(true);
+                                    setSkillError('');
                                     try {
+                                      const headers = await buildAuthApiHeaders(user ?? auth.currentUser);
+                                      const installRes = await fetch('/api/skills/install', {
+                                        method: 'POST',
+                                        headers,
+                                        body: JSON.stringify({
+                                          id: cat.id,
+                                          name: cat.name,
+                                          version: cat.version,
+                                          author: cat.author,
+                                          category: cat.category,
+                                          description: cat.description,
+                                          permissions: cat.permissions,
+                                          sourceUrl: `ultron://catalog/${cat.id}@${cat.version}`,
+                                          content: cat.content,
+                                          expectedIntegrityHash: cat.integrityHash,
+                                          enabled: true,
+                                        }),
+                                      });
+                                      const installData = await installRes.json().catch(() => ({}));
+                                      if (!installRes.ok) {
+                                        throw new Error(
+                                          installData.error || 'Failed to install catalog skill.',
+                                        );
+                                      }
                                       await onAddGitHubSkill({
                                         name: cat.name,
                                         sourceUrl: `ultron://catalog/${cat.id}@${cat.version}`,
                                         content: cat.content,
                                       });
+                                    } catch (err) {
+                                      setSkillError(
+                                        err instanceof Error ? err.message : 'Failed to install skill.',
+                                      );
                                     } finally {
                                       setLoadingSkill(false);
                                     }

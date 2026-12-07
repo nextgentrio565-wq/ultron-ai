@@ -451,12 +451,63 @@ export const InteractiveMapCard: React.FC<InteractiveMapCardProps> = ({
           />
         ))}
 
-        {/* Route Polyline SVG Overlay */}
+        {/* Route Polyline or Geodesic Straight-Line SVG Overlay */}
         {livePayload.route && (
           <svg className="absolute inset-0 w-full h-full pointer-events-none">
             {(() => {
+              const isVerifiedRoute =
+                livePayload.route.provenance === 'verified_provider_route' &&
+                Array.isArray(livePayload.route.geometryCoordinates) &&
+                livePayload.route.geometryCoordinates.length >= 2;
               const p1 = tileLayout.projectPoint(livePayload.route.originCoordinates);
               const p2 = tileLayout.projectPoint(livePayload.route.destinationCoordinates);
+
+              if (isVerifiedRoute && livePayload.route.geometryCoordinates) {
+                const pointsAttr = livePayload.route.geometryCoordinates
+                  .map((coord) => {
+                    const pt = tileLayout.projectPoint(coord);
+                    return `${Math.round(pt.x)},${Math.round(pt.y)}`;
+                  })
+                  .join(' ');
+                return (
+                  <>
+                    <polyline
+                      fill="none"
+                      points={pointsAttr}
+                      stroke="rgba(16, 185, 129, 0.35)"
+                      strokeWidth={9}
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
+                    <polyline
+                      fill="none"
+                      points={pointsAttr}
+                      stroke="#10b981"
+                      strokeWidth={4}
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
+                    <circle
+                      cx={p1.x}
+                      cy={p1.y}
+                      r={6}
+                      fill="#10b981"
+                      stroke="#0f172a"
+                      strokeWidth={2}
+                    />
+                    <circle
+                      cx={p2.x}
+                      cy={p2.y}
+                      r={6}
+                      fill="#3b82f6"
+                      stroke="#0f172a"
+                      strokeWidth={2}
+                    />
+                  </>
+                );
+              }
+
+              // Geodesic straight-line estimate (explicitly dashed amber line, NOT a road route)
               return (
                 <>
                   <line
@@ -464,8 +515,8 @@ export const InteractiveMapCard: React.FC<InteractiveMapCardProps> = ({
                     y1={p1.y}
                     x2={p2.x}
                     y2={p2.y}
-                    stroke="rgba(16, 185, 129, 0.32)"
-                    strokeWidth={8}
+                    stroke="rgba(245, 158, 11, 0.25)"
+                    strokeWidth={7}
                     strokeLinecap="round"
                   />
                   <line
@@ -473,16 +524,16 @@ export const InteractiveMapCard: React.FC<InteractiveMapCardProps> = ({
                     y1={p1.y}
                     x2={p2.x}
                     y2={p2.y}
-                    stroke="#10b981"
-                    strokeWidth={3.5}
-                    strokeDasharray="8 5"
+                    stroke="#f59e0b"
+                    strokeWidth={2.5}
+                    strokeDasharray="6 6"
                     strokeLinecap="round"
                   />
                   <circle
                     cx={p1.x}
                     cy={p1.y}
                     r={6}
-                    fill="#10b981"
+                    fill="#f59e0b"
                     stroke="#0f172a"
                     strokeWidth={2}
                   />
@@ -592,14 +643,14 @@ export const InteractiveMapCard: React.FC<InteractiveMapCardProps> = ({
         </div>
       </div>
 
-      {/* Route Summary Banner (when route_directions intent or route data is present) */}
+      {/* Route Summary Banner (distinguishing verified road route vs. straight-line geodesic estimate) */}
       {livePayload.route && (
         <div className="px-4 py-3 bg-emerald-500/[0.08] border-t border-white/10 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-3 min-w-0">
             <div className="w-9 h-9 rounded-xl bg-emerald-500/20 border border-emerald-400/30 flex items-center justify-center text-emerald-300 shrink-0">
               <Route className="w-4 h-4" />
             </div>
-            <div>
+            <div className="min-w-0">
               <div className="flex items-center gap-2 flex-wrap">
                 <span className="text-xs font-semibold text-white">
                   {livePayload.route.originLabel} → {livePayload.route.destinationLabel}
@@ -607,16 +658,39 @@ export const InteractiveMapCard: React.FC<InteractiveMapCardProps> = ({
                 <span className="text-[11px] px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-200 font-medium capitalize">
                   {livePayload.route.travelMode}
                 </span>
+                {livePayload.route.provenance === 'verified_provider_route' ? (
+                  <span
+                    className="text-[10.5px] px-2 py-0.5 rounded bg-emerald-500/20 border border-emerald-400/30 text-emerald-200 font-medium"
+                    data-testid="route-provenance-badge"
+                  >
+                    Verified Road Route
+                  </span>
+                ) : (
+                  <span
+                    className="text-[10.5px] px-2 py-0.5 rounded bg-amber-500/20 border border-amber-400/30 text-amber-200 font-medium"
+                    data-testid="route-provenance-badge"
+                  >
+                    Straight-Line Geodesic Estimate (No Road Route Computed)
+                  </span>
+                )}
               </div>
-              <div className="flex items-center gap-3 text-xs text-slate-300 mt-0.5">
+              <div className="flex items-center gap-3 text-xs text-slate-300 mt-0.5 flex-wrap">
                 <span className="font-semibold text-emerald-300">
                   {livePayload.route.distanceLabel}
                 </span>
                 <span>•</span>
                 <span className="font-semibold text-sky-300">
-                  {livePayload.route.durationLabel}
+                  {livePayload.route.provenance === 'verified_provider_route' &&
+                  livePayload.route.durationMinutes !== null
+                    ? livePayload.route.durationLabel
+                    : 'Road travel time requires routing provider'}
                 </span>
               </div>
+              {livePayload.route.notice && (
+                <p className="text-[11px] text-amber-200/90 mt-1">
+                  {livePayload.route.notice}
+                </p>
+              )}
             </div>
           </div>
 
@@ -624,10 +698,10 @@ export const InteractiveMapCard: React.FC<InteractiveMapCardProps> = ({
             href={livePayload.route.googleMapsDirectionsUrl}
             target="_blank"
             rel="noopener noreferrer"
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-200 border border-emerald-400/30 transition-colors"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-200 border border-emerald-400/30 transition-colors shrink-0"
           >
             <Navigation className="w-3.5 h-3.5" />
-            <span>Turn-by-Turn in Google Maps</span>
+            <span>Open directions in Google Maps</span>
           </a>
         </div>
       )}

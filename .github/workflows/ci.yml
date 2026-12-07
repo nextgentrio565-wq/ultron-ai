@@ -24,6 +24,12 @@ jobs:
         with:
           node-version: '22'
 
+      - name: Set up Java 21 for Firebase Firestore Emulator
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
       - name: Set up Bun
         uses: oven-sh/setup-bun@v2
         with:
@@ -40,6 +46,9 @@ jobs:
 
       - name: Run automated verification and regression test suite
         run: npm test
+
+      - name: Run real Firebase Firestore Emulator security rules suite
+        run: npm run test:firestore:emulator
 
       - name: Build production client and server bundles
         run: npm run build

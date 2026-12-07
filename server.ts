@@ -74,7 +74,10 @@ import type {
 } from './server/providers/types.ts';
 import {
   discoverApprovedSkills,
+  getCallerSkillRegistry,
   inspectSkillPackage,
+  type SkillPermission,
+  SkillValidationError,
 } from './server/skillRegistry.ts';
 import {
   analyzeSkillInjectionRisk,
@@ -2457,6 +2460,249 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
       ok: inspection.canInstall && inspection.securityReport.isSafe,
       inspection,
     });
+  }));
+
+  function assertNoSpoofedSkillOwner(req: express.Request, callerKey: string): void {
+    const rawOwner =
+      typeof req.body?.ownerId === 'string'
+        ? req.body.ownerId.trim()
+        : typeof req.body?.callerKey === 'string'
+          ? req.body.callerKey.trim()
+          : '';
+    if (rawOwner && rawOwner !== callerKey && rawOwner !== callerKey.replace(/^(?:uid|session):/, '')) {
+      throw new SkillValidationError(
+        'Access denied: cannot install or mutate skills on behalf of another user.',
+        403,
+        'SKILL_OWNER_SPOOFING_DENIED',
+      );
+    }
+  }
+
+  function extractSkillConcurrencyExpectation(req: express.Request) {
+    const expectedVersion =
+      typeof req.body?.expectedVersion === 'string' && req.body.expectedVersion.trim()
+        ? req.body.expectedVersion.trim()
+        : undefined;
+    const expectedUpdatedAt =
+      typeof req.body?.expectedUpdatedAt === 'number' && Number.isFinite(req.body.expectedUpdatedAt)
+        ? req.body.expectedUpdatedAt
+        : undefined;
+    const expectedRevision =
+      typeof req.body?.expectedRevision === 'number' && Number.isFinite(req.body.expectedRevision)
+        ? req.body.expectedRevision
+        : undefined;
+    if (
+      expectedVersion === undefined &&
+      expectedUpdatedAt === undefined &&
+      expectedRevision === undefined
+    ) {
+      return undefined;
+    }
+    return { expectedVersion, expectedUpdatedAt, expectedRevision };
+  }
+
+  function handleSkillApiError(res: express.Response, err: unknown): void {
+    if (res.headersSent) return;
+    if (err instanceof SkillValidationError) {
+      res.status(err.httpStatus).json({
+        error: err.message,
+        code: err.code,
+      });
+      return;
+    }
+    res.status(400).json({
+      error: sanitizeFriendlyError(err),
+      code: 'SKILL_ERROR',
+    });
+  }
+
+  app.get('/api/skills/installed', asyncHandler(async (req, res) => {
+    const gate = await enforceEndpointGate(
+      req,
+      res,
+      'skills-lifecycle',
+      60,
+      'Skill lifecycle rate limit reached. Please wait a moment.',
+    );
+    if (!gate) return;
+
+    try {
+      const registry = getCallerSkillRegistry(gate.caller.key);
+      res.json({
+        ok: true,
+        ownerKey: gate.caller.key,
+        skills: registry.listInstalled(),
+      });
+    } catch (err) {
+      handleSkillApiError(res, err);
+    }
+  }));
+
+  app.post('/api/skills/install', jsonSmall, asyncHandler(async (req, res) => {
+    const gate = await enforceEndpointGate(
+      req,
+      res,
+      'skills-lifecycle',
+      30,
+      'Skill installation rate limit reached. Please wait a moment.',
+    );
+    if (!gate) return;
+
+    try {
+      assertNoSpoofedSkillOwner(req, gate.caller.key);
+      const registry = getCallerSkillRegistry(gate.caller.key);
+      const enableImmediately = req.body?.enabled !== false;
+      const entry = registry.install(
+        {
+          id: typeof req.body?.id === 'string' ? req.body.id : undefined,
+          name: typeof req.body?.name === 'string' ? req.body.name : '',
+          description: typeof req.body?.description === 'string' ? req.body.description : undefined,
+          version: typeof req.body?.version === 'string' ? req.body.version : undefined,
+          author: typeof req.body?.author === 'string' ? req.body.author : undefined,
+          category: req.body?.category,
+          permissions: Array.isArray(req.body?.permissions) ? req.body.permissions : undefined,
+          content: typeof req.body?.content === 'string' ? req.body.content : '',
+          sourceUrl: typeof req.body?.sourceUrl === 'string' ? req.body.sourceUrl : '',
+          expectedIntegrityHash:
+            typeof req.body?.expectedIntegrityHash === 'string'
+              ? req.body.expectedIntegrityHash
+              : undefined,
+        },
+        enableImmediately,
+      );
+      res.json({ ok: true, skill: entry });
+    } catch (err) {
+      handleSkillApiError(res, err);
+    }
+  }));
+
+  app.patch('/api/skills/:id/state', jsonSmall, asyncHandler(async (req, res) => {
+    const gate = await enforceEndpointGate(
+      req,
+      res,
+      'skills-lifecycle',
+      30,
+      'Skill state update rate limit reached. Please wait a moment.',
+    );
+    if (!gate) return;
+
+    try {
+      assertNoSpoofedSkillOwner(req, gate.caller.key);
+      if (typeof req.body?.enabled !== 'boolean') {
+        res.status(400).json({
+          error: 'enabled boolean field is required.',
+          code: 'INVALID_SKILL_STATE',
+        });
+        return;
+      }
+      const registry = getCallerSkillRegistry(gate.caller.key);
+      const updated = registry.setEnabled(
+        req.params.id,
+        req.body.enabled,
+        extractSkillConcurrencyExpectation(req),
+      );
+      res.json({ ok: true, skill: updated });
+    } catch (err) {
+      handleSkillApiError(res, err);
+    }
+  }));
+
+  app.put('/api/skills/:id', jsonSmall, asyncHandler(async (req, res) => {
+    const gate = await enforceEndpointGate(
+      req,
+      res,
+      'skills-lifecycle',
+      30,
+      'Skill update rate limit reached. Please wait a moment.',
+    );
+    if (!gate) return;
+
+    try {
+      assertNoSpoofedSkillOwner(req, gate.caller.key);
+      const version = typeof req.body?.version === 'string' ? req.body.version.trim() : '';
+      const content = typeof req.body?.content === 'string' ? req.body.content : '';
+      if (!version || !content) {
+        res.status(400).json({
+          error: 'Both version and content are required when updating a skill.',
+          code: 'INVALID_SKILL_UPDATE',
+        });
+        return;
+      }
+      const permissions = Array.isArray(req.body?.permissions)
+        ? (req.body.permissions as SkillPermission[])
+        : undefined;
+      const expectedIntegrityHash =
+        typeof req.body?.expectedIntegrityHash === 'string'
+          ? req.body.expectedIntegrityHash
+          : undefined;
+      const registry = getCallerSkillRegistry(gate.caller.key);
+      const updated = registry.update(
+        req.params.id,
+        {
+          version,
+          content,
+          permissions,
+          expectedIntegrityHash,
+        },
+        extractSkillConcurrencyExpectation(req),
+      );
+      res.json({ ok: true, skill: updated });
+    } catch (err) {
+      handleSkillApiError(res, err);
+    }
+  }));
+
+  app.post('/api/skills/:id/rollback', jsonSmall, asyncHandler(async (req, res) => {
+    const gate = await enforceEndpointGate(
+      req,
+      res,
+      'skills-lifecycle',
+      30,
+      'Skill rollback rate limit reached. Please wait a moment.',
+    );
+    if (!gate) return;
+
+    try {
+      assertNoSpoofedSkillOwner(req, gate.caller.key);
+      const registry = getCallerSkillRegistry(gate.caller.key);
+      const restored = registry.rollback(
+        req.params.id,
+        extractSkillConcurrencyExpectation(req),
+      );
+      res.json({ ok: true, skill: restored });
+    } catch (err) {
+      handleSkillApiError(res, err);
+    }
+  }));
+
+  app.delete('/api/skills/:id', jsonSmall, asyncHandler(async (req, res) => {
+    const gate = await enforceEndpointGate(
+      req,
+      res,
+      'skills-lifecycle',
+      30,
+      'Skill uninstall rate limit reached. Please wait a moment.',
+    );
+    if (!gate) return;
+
+    try {
+      assertNoSpoofedSkillOwner(req, gate.caller.key);
+      const registry = getCallerSkillRegistry(gate.caller.key);
+      const removed = registry.uninstall(
+        req.params.id,
+        extractSkillConcurrencyExpectation(req),
+      );
+      if (!removed) {
+        res.status(404).json({
+          error: `Skill "${req.params.id}" is not installed.`,
+          code: 'SKILL_NOT_FOUND',
+        });
+        return;
+      }
+      res.json({ ok: true, id: req.params.id, uninstalled: true });
+    } catch (err) {
+      handleSkillApiError(res, err);
+    }
   }));
 
   // Ensure unmatched /api/* routes return JSON 404 and never fall through to the SPA catch-all

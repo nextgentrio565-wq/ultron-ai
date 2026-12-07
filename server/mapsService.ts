@@ -1,20 +1,39 @@
 /**
  * ULTRON AI V1 — Provider-Independent Maps & Location Intelligence Service
  *
- * Architecture:
- * - Decouples conversational location intelligence from any single commercial vendor via
- *   `MapProvider`, `PlacesProvider`, and `RoutingProvider` interfaces.
- * - Supports optional Google Maps Platform integration (`GoogleMapsProvider`) when
- *   `GOOGLE_MAPS_API_KEY` is configured on the server.
- * - Automatically falls back to `OpenStreetMapProvider` (Leaflet / OSM tile compatibility,
- *   policy-compliant Nominatim geocoding with 1 req/s rate limit + LRU cache + custom User-Agent,
- *   and a verified global & Indian geodata atlas for offline/hermetic reliability).
- * - Never fabricates ratings, review counts, phone numbers, or live opening hours when
- *   returned by open fallback providers.
+ * Architecture & Hardening Guarantees:
+ * 1. Provider Independence: Decouples location intelligence via `PlacesProvider` and
+ *    `RoutingProvider` interfaces (`GoogleMapsProvider`, `OpenSourceRoutingProvider`,
+ *    and `OpenStreetMapProvider`).
+ * 2. Server-Only Google Maps Key Boundary: `GoogleMapsProvider` reads ONLY server-side
+ *    `process.env.GOOGLE_MAPS_API_KEY` (never falling back to browser-exposed `VITE_*` vars)
+ *    and never leaks key material in logs, error messages, or client payloads.
+ * 3. Policy-Compliant Serialized Nominatim Queue (`SerializedRateLimitQueue`):
+ *    - Enforces strict >= 1 req/sec spacing between outbound request starts (FIFO ordered).
+ *    - Deduplicates identical concurrent in-flight queries so N identical callers share 1 request.
+ *    - Supports `AbortSignal` cancellation while waiting in queue or during active fetch.
+ *    - Bounds queue depth (`maxQueueSize`) to prevent unbounded memory growth under burst load.
+ *    - Uses an injectable clock/scheduler (`nowFn`, `sleepFn`) for fast deterministic unit tests.
+ *    - Requires explicit valid `NOMINATIM_USER_AGENT` / `GEOCODING_USER_AGENT` (rejecting
+ *      placeholder `.local` / `example.com` values) and explicit `NOMINATIM_BASE_URL` or
+ *      `ALLOW_PUBLIC_NOMINATIM=true` before contacting public Nominatim servers.
+ * 4. Honest Routing Provenance:
+ *    - `verified_provider_route`: Real road network geometry, distance, and duration returned by
+ *      Google Routes API or a configured open-source routing service (`OSRM_BASE_URL` /
+ *      `OPEN_ROUTING_BASE_URL`).
+ *    - `estimated_geodesic`: Mathematical Haversine straight-line distance between coordinates
+ *      when no routing engine is configured. Never fabricates road multipliers, highway names,
+ *      or fake turn-by-turn steps.
+ *    - `external_navigation_handoff`: Direct Google Maps directions URL (`utm_source` attributed).
  */
 
-export type MapsProviderKind = 'google_maps' | 'openstreetmap';
+export type MapsProviderKind = 'google_maps' | 'open_source_routing' | 'openstreetmap';
 export type TravelMode = 'driving' | 'walking' | 'transit' | 'bicycling';
+
+export type RouteProvenance =
+  | 'verified_provider_route'
+  | 'estimated_geodesic'
+  | 'external_navigation_handoff';
 
 export interface GeoCoordinates {
   lat: number;
@@ -55,12 +74,15 @@ export interface RouteSummaryResult {
   destinationName: string;
   destinationCoordinates: GeoCoordinates;
   travelMode: TravelMode;
+  provenance: RouteProvenance;
+  travelModeSupported: boolean;
   distanceKm: number;
   distanceText: string;
-  durationMinutes: number;
+  durationMinutes: number | null;
   durationText: string;
   routeSummary: string;
   isEstimatedGeodesic: boolean;
+  geometryCoordinates?: GeoCoordinates[];
   steps: RouteStepSummary[];
   googleMapsDirectionsUrl: string;
   sourceProvider: MapsProviderKind;
@@ -106,7 +128,10 @@ export interface PlacesProvider {
   readonly attribution: string;
   isConfigured(): boolean;
   searchPlaces(req: PlacesSearchRequest, signal?: AbortSignal): Promise<PlaceResultCard[]>;
-  geocodeLocation(query: string, signal?: AbortSignal): Promise<{
+  geocodeLocation(
+    query: string,
+    signal?: AbortSignal,
+  ): Promise<{
     name: string;
     address: string;
     coordinates: GeoCoordinates;
@@ -120,21 +145,32 @@ export interface RoutingProvider {
   computeRoute(req: RoutingRequest, signal?: AbortSignal): Promise<RouteSummaryResult>;
 }
 
+export interface NominatimConfigStatus {
+  configured: boolean;
+  baseUrl: string;
+  isPublicNominatim: boolean;
+  userAgentValid: boolean;
+  statusReason: string;
+}
+
 export interface MapProviderConfig {
   activeProvider: MapsProviderKind;
   googleMapsConfigured: boolean;
+  openSourceRoutingConfigured: boolean;
+  nominatimStatus: NominatimConfigStatus;
   fallbackProvider: MapsProviderKind;
   attribution: string;
   tileUrlTemplate: string;
   tileAttributionHtml: string;
   supportsLiveTrafficRouting: boolean;
+  supportsVerifiedRoadGeometry: boolean;
   supportsVerifiedRatings: boolean;
 }
 
 const GMP_ATTRIBUTION_ID = 'gmp_mcp_codeassist_v1_aistudio';
 const OSM_ATTRIBUTION_TEXT = '© OpenStreetMap contributors';
 const OSM_TILE_URL_TEMPLATE = 'https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png';
-const NOMINATIM_USER_AGENT = 'UltronAI-Assistant/1.0 (open-source-free-tech; contact@ultron-ai.local)';
+const PUBLIC_NOMINATIM_DEFAULT_URL = 'https://nominatim.openstreetmap.org';
 
 export function isValidCoordinates(coords: unknown): coords is GeoCoordinates {
   if (!coords || typeof coords !== 'object') return false;
@@ -152,7 +188,7 @@ export function isValidCoordinates(coords: unknown): coords is GeoCoordinates {
 }
 
 /**
- * Calculates great-circle distance between two WGS84 coordinates in kilometers.
+ * Calculates great-circle (geodesic) distance between two WGS84 coordinates in kilometers.
  */
 export function computeHaversineDistanceKm(a: GeoCoordinates, b: GeoCoordinates): number {
   const toRad = (deg: number) => (deg * Math.PI) / 180;
@@ -164,9 +200,7 @@ export function computeHaversineDistanceKm(a: GeoCoordinates, b: GeoCoordinates)
 
   const sinDLat = Math.sin(dLat / 2);
   const sinDLng = Math.sin(dLng / 2);
-  const h =
-    sinDLat * sinDLat +
-    Math.cos(lat1) * Math.cos(lat2) * sinDLng * sinDLng;
+  const h = sinDLat * sinDLat + Math.cos(lat1) * Math.cos(lat2) * sinDLng * sinDLng;
   const c = 2 * Math.atan2(Math.sqrt(h), Math.sqrt(Math.max(0, 1 - h)));
   return Number((R * c).toFixed(2));
 }
@@ -185,6 +219,51 @@ export function formatDurationMinutes(minutes: number): string {
   const hrs = Math.floor(m / 60);
   const rem = m % 60;
   return rem > 0 ? `${hrs} hr ${rem} min` : `${hrs} hr`;
+}
+
+/**
+ * Decodes a Google / OSRM precision-5 encoded polyline into WGS84 coordinates.
+ */
+export function decodeEncodedPolyline(encoded: string): GeoCoordinates[] {
+  if (!encoded || typeof encoded !== 'string') return [];
+  const coordinates: GeoCoordinates[] = [];
+  let index = 0;
+  let lat = 0;
+  let lng = 0;
+
+  while (index < encoded.length) {
+    let shift = 0;
+    let result = 0;
+    let byte = 0;
+    do {
+      if (index >= encoded.length) return coordinates;
+      byte = encoded.charCodeAt(index++) - 63;
+      result |= (byte & 0x1f) << shift;
+      shift += 5;
+    } while (byte >= 0x20);
+    const deltaLat = result & 1 ? ~(result >> 1) : result >> 1;
+    lat += deltaLat;
+
+    shift = 0;
+    result = 0;
+    do {
+      if (index >= encoded.length) return coordinates;
+      byte = encoded.charCodeAt(index++) - 63;
+      result |= (byte & 0x1f) << shift;
+      shift += 5;
+    } while (byte >= 0x20);
+    const deltaLng = result & 1 ? ~(result >> 1) : result >> 1;
+    lng += deltaLng;
+
+    const point: GeoCoordinates = {
+      lat: Number((lat / 1e5).toFixed(5)),
+      lng: Number((lng / 1e5).toFixed(5)),
+    };
+    if (isValidCoordinates(point)) {
+      coordinates.push(point);
+    }
+  }
+  return coordinates;
 }
 
 export function buildGoogleMapsSearchUrl(query: string, coords?: GeoCoordinates): string {
@@ -225,7 +304,389 @@ export function buildGoogleMapsDirectionsUrl(params: {
   return url.toString();
 }
 
+// ============================================================================
+// PHASE B: NOMINATIM PROVIDER COMPLIANCE & SERIALIZED REQUEST QUEUE
+// ============================================================================
+
+const FORBIDDEN_PLACEHOLDER_PATTERNS = [
+  /\.local\b/i,
+  /\bexample\.com\b/i,
+  /\bexample\.org\b/i,
+  /\byour[-_]?email\b/i,
+  /\bplaceholder\b/i,
+  /\bchangeme\b/i,
+  /^mozilla\/5\.0/i,
+  /^curl\//i,
+  /^node-fetch/i,
+  /^undici/i,
+];
+
+/**
+ * Validates that a configured Nominatim / Geocoding User-Agent identifies the application
+ * and includes real operator contact information (email or URL), rejecting fake `.local`
+ * or `example.com` placeholders and generic browser/HTTP library strings.
+ */
+export function validateGeocodingUserAgent(rawUserAgent: string | undefined): {
+  valid: boolean;
+  userAgent: string;
+  reason: string;
+} {
+  const trimmed = (rawUserAgent || '').trim();
+  if (!trimmed) {
+    return {
+      valid: false,
+      userAgent: '',
+      reason:
+        'Missing NOMINATIM_USER_AGENT (or GEOCODING_USER_AGENT). Public Nominatim policy requires an application User-Agent with valid operator contact information.',
+    };
+  }
+  if (trimmed.length < 14 || trimmed.length > 240) {
+    return {
+      valid: false,
+      userAgent: '',
+      reason: 'User-Agent must be between 14 and 240 characters.',
+    };
+  }
+  for (const pattern of FORBIDDEN_PLACEHOLDER_PATTERNS) {
+    if (pattern.test(trimmed)) {
+      return {
+        valid: false,
+        userAgent: '',
+        reason: `User-Agent rejected because it contains a placeholder or generic identifier matching ${pattern}.`,
+      };
+    }
+  }
+  const hasContactOrUrl =
+    /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i.test(trimmed) ||
+    /https?:\/\/[a-z0-9.-]+\.[a-z]{2,}/i.test(trimmed);
+  if (!hasContactOrUrl) {
+    return {
+      valid: false,
+      userAgent: '',
+      reason:
+        'User-Agent must include a valid operator contact email or public project URL per Nominatim Usage Policy.',
+    };
+  }
+  return {
+    valid: true,
+    userAgent: trimmed,
+    reason: 'Compliant application User-Agent configured.',
+  };
+}
+
+export function getNominatimConfigStatus(env: Record<string, string | undefined> = process.env): NominatimConfigStatus {
+  const rawBaseUrl = (env.NOMINATIM_BASE_URL || '').trim() || PUBLIC_NOMINATIM_DEFAULT_URL;
+  const isPublicNominatim = /nominatim\.openstreetmap\.org/i.test(rawBaseUrl);
+  const rawUa = env.NOMINATIM_USER_AGENT || env.GEOCODING_USER_AGENT;
+  const uaValidation = validateGeocodingUserAgent(rawUa);
+  const publicOptIn = env.ALLOW_PUBLIC_NOMINATIM === 'true' || env.ALLOW_PUBLIC_NOMINATIM === '1';
+
+  if (!uaValidation.valid) {
+    return {
+      configured: false,
+      baseUrl: rawBaseUrl,
+      isPublicNominatim,
+      userAgentValid: false,
+      statusReason: uaValidation.reason,
+    };
+  }
+
+  if (isPublicNominatim && !publicOptIn) {
+    return {
+      configured: false,
+      baseUrl: rawBaseUrl,
+      isPublicNominatim: true,
+      userAgentValid: true,
+      statusReason:
+        'Public OSM Nominatim requires explicit opt-in (ALLOW_PUBLIC_NOMINATIM=true) or a self-hosted NOMINATIM_BASE_URL.',
+    };
+  }
+
+  return {
+    configured: true,
+    baseUrl: rawBaseUrl.replace(/\/+$/, ''),
+    isPublicNominatim,
+    userAgentValid: true,
+    statusReason: isPublicNominatim
+      ? 'Configured for public OSM Nominatim with compliant User-Agent and rate-limited serialized queue.'
+      : `Configured for custom Nominatim endpoint (${rawBaseUrl}) with serialized queue.`,
+  };
+}
+
+export interface SerializedQueueOptions {
+  minIntervalMs?: number;
+  maxQueueSize?: number;
+  nowFn?: () => number;
+  sleepFn?: (ms: number, signal?: AbortSignal) => Promise<void>;
+}
+
+export interface SerializedQueueStats {
+  pendingCount: number;
+  inFlightKeys: number;
+  totalExecuted: number;
+  totalDeduplicated: number;
+  totalAbortedInQueue: number;
+  totalRejectedOverflow: number;
+  lastRequestStartAt: number;
+}
+
+interface QueuedTask<T> {
+  dedupKey: string;
+  execute: (signal: AbortSignal) => Promise<T>;
+  subscribers: Array<{
+    resolve: (val: T) => void;
+    reject: (err: unknown) => void;
+    signal?: AbortSignal;
+    aborted: boolean;
+    cleanupAbort?: () => void;
+  }>;
+  taskController: AbortController;
+}
+
+function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new Error('Request aborted while waiting for rate-limit slot.'));
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new Error('Request aborted while waiting for rate-limit slot.'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+/**
+ * Serialized FIFO rate-limiting request queue with:
+ * - Strict minimum interval (`minIntervalMs`) between request starts.
+ * - In-flight deduplication by `dedupKey` (concurrent callers for the same query share one outbound request).
+ * - `AbortSignal` support for both queued and active requests (if one subscriber aborts, others still receive the result; if all subscribers abort, the queued item is removed without consuming rate capacity or the active fetch is aborted).
+ * - Clean recovery after provider errors or timeouts.
+ * - Bounded queue size (`maxQueueSize`) to prevent memory exhaustion under heavy concurrency.
+ */
+export class SerializedRateLimitQueue {
+  private readonly minIntervalMs: number;
+  private readonly maxQueueSize: number;
+  private readonly nowFn: () => number;
+  private readonly sleepFn: (ms: number, signal?: AbortSignal) => Promise<void>;
+
+  private readonly queue: Array<QueuedTask<unknown>> = [];
+  private readonly inFlightByKey = new Map<string, QueuedTask<unknown>>();
+  private processing = false;
+  private lastRequestStartAt = 0;
+
+  private totalExecuted = 0;
+  private totalDeduplicated = 0;
+  private totalAbortedInQueue = 0;
+  private totalRejectedOverflow = 0;
+
+  constructor(options: SerializedQueueOptions = {}) {
+    this.minIntervalMs = Math.max(0, options.minIntervalMs ?? 1100);
+    this.maxQueueSize = Math.max(1, options.maxQueueSize ?? 50);
+    this.nowFn = options.nowFn ?? (() => Date.now());
+    this.sleepFn = options.sleepFn ?? defaultSleep;
+  }
+
+  getStats(): SerializedQueueStats {
+    return {
+      pendingCount: this.queue.length,
+      inFlightKeys: this.inFlightByKey.size,
+      totalExecuted: this.totalExecuted,
+      totalDeduplicated: this.totalDeduplicated,
+      totalAbortedInQueue: this.totalAbortedInQueue,
+      totalRejectedOverflow: this.totalRejectedOverflow,
+      lastRequestStartAt: this.lastRequestStartAt,
+    };
+  }
+
+  resetForTesting(): void {
+    this.queue.length = 0;
+    this.inFlightByKey.clear();
+    this.processing = false;
+    this.lastRequestStartAt = 0;
+    this.totalExecuted = 0;
+    this.totalDeduplicated = 0;
+    this.totalAbortedInQueue = 0;
+    this.totalRejectedOverflow = 0;
+  }
+
+  enqueue<T>(
+    dedupKey: string,
+    execute: (signal: AbortSignal) => Promise<T>,
+    signal?: AbortSignal,
+  ): Promise<T> {
+    if (signal?.aborted) {
+      return Promise.reject(new Error('Request aborted before entering queue.'));
+    }
+
+    const normalizedKey = dedupKey.trim().toLowerCase();
+    const existingTask = normalizedKey ? (this.inFlightByKey.get(normalizedKey) as QueuedTask<T> | undefined) : undefined;
+
+    if (existingTask) {
+      this.totalDeduplicated += 1;
+      return this.attachSubscriber(existingTask, signal);
+    }
+
+    if (this.queue.length >= this.maxQueueSize) {
+      this.totalRejectedOverflow += 1;
+      return Promise.reject(
+        new Error(`Geocoding rate-limit queue capacity (${this.maxQueueSize}) exceeded.`),
+      );
+    }
+
+    const newTask: QueuedTask<T> = {
+      dedupKey: normalizedKey,
+      execute,
+      subscribers: [],
+      taskController: new AbortController(),
+    };
+
+    if (normalizedKey) {
+      this.inFlightByKey.set(normalizedKey, newTask as QueuedTask<unknown>);
+    }
+
+    this.queue.push(newTask as QueuedTask<unknown>);
+    const promise = this.attachSubscriber(newTask, signal);
+    void this.pump();
+    return promise;
+  }
+
+  private attachSubscriber<T>(task: QueuedTask<T>, signal?: AbortSignal): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      const sub: QueuedTask<T>['subscribers'][number] = {
+        resolve,
+        reject,
+        signal,
+        aborted: false,
+      };
+
+      if (signal) {
+        const onAbort = () => {
+          if (sub.aborted) return;
+          sub.aborted = true;
+          sub.reject(new Error('Geocoding request aborted by caller.'));
+
+          const hasActiveSubscriber = task.subscribers.some((s) => !s.aborted);
+          if (!hasActiveSubscriber) {
+            const queueIdx = this.queue.indexOf(task as QueuedTask<unknown>);
+            if (queueIdx !== -1) {
+              this.queue.splice(queueIdx, 1);
+              this.totalAbortedInQueue += 1;
+              if (task.dedupKey) {
+                this.inFlightByKey.delete(task.dedupKey);
+              }
+            }
+            task.taskController.abort();
+          }
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+        sub.cleanupAbort = () => signal.removeEventListener('abort', onAbort);
+      }
+
+      task.subscribers.push(sub);
+    });
+  }
+
+  private async pump(): Promise<void> {
+    if (this.processing) return;
+    this.processing = true;
+
+    try {
+      while (this.queue.length > 0) {
+        const nextTask = this.queue[0]!;
+        const activeSubscribers = nextTask.subscribers.filter((s) => !s.aborted);
+        if (activeSubscribers.length === 0) {
+          this.queue.shift();
+          if (nextTask.dedupKey) {
+            this.inFlightByKey.delete(nextTask.dedupKey);
+          }
+          continue;
+        }
+
+        if (this.lastRequestStartAt > 0 && this.minIntervalMs > 0) {
+          const elapsed = this.nowFn() - this.lastRequestStartAt;
+          const waitMs = this.minIntervalMs - elapsed;
+          if (waitMs > 0) {
+            try {
+              await this.sleepFn(waitMs, nextTask.taskController.signal);
+            } catch {
+              // Task was aborted by all subscribers while sleeping for its rate-limit slot
+              const idx = this.queue.indexOf(nextTask);
+              if (idx !== -1) {
+                this.queue.splice(idx, 1);
+              }
+              if (nextTask.dedupKey) {
+                this.inFlightByKey.delete(nextTask.dedupKey);
+              }
+              continue;
+            }
+          }
+        }
+
+        // Re-check that the task is still at head and not aborted during sleep
+        if (this.queue[0] !== nextTask) {
+          continue;
+        }
+        this.queue.shift();
+
+        if (!nextTask.subscribers.some((s) => !s.aborted)) {
+          if (nextTask.dedupKey) {
+            this.inFlightByKey.delete(nextTask.dedupKey);
+          }
+          continue;
+        }
+
+        this.lastRequestStartAt = this.nowFn();
+        this.totalExecuted += 1;
+
+        try {
+          const result = await nextTask.execute(nextTask.taskController.signal);
+          for (const sub of nextTask.subscribers) {
+            sub.cleanupAbort?.();
+            if (!sub.aborted) {
+              sub.resolve(result);
+            }
+          }
+        } catch (err) {
+          for (const sub of nextTask.subscribers) {
+            sub.cleanupAbort?.();
+            if (!sub.aborted) {
+              sub.reject(err);
+            }
+          }
+        } finally {
+          if (nextTask.dedupKey) {
+            this.inFlightByKey.delete(nextTask.dedupKey);
+          }
+        }
+      }
+    } finally {
+      this.processing = false;
+      if (this.queue.length > 0) {
+        void this.pump();
+      }
+    }
+  }
+}
+
+const defaultNominatimQueue = new SerializedRateLimitQueue({
+  minIntervalMs: 1100,
+  maxQueueSize: 50,
+});
+
+export function getDefaultNominatimQueue(): SerializedRateLimitQueue {
+  return defaultNominatimQueue;
+}
+
 // --- Verified Curated Open Geodata Atlas (Zero-Key & Offline/Hermetic Fallback) ---
+// NOTE: OpenStreetMap and our curated open atlas provide verified coordinates, addresses,
+// and categories ONLY. They never populate synthetic ratings, review counts, or live openNow flags.
 
 interface CuratedAtlasPlace {
   id: string;
@@ -367,7 +828,7 @@ const VERIFIED_CITY_CENTERS: Record<
   sydney: {
     name: 'Sydney, Australia',
     country: 'Australia',
-    coordinates: { lat: 33.8688, lng: 151.2093 },
+    coordinates: { lat: -33.8688, lng: 151.2093 },
     defaultZoom: 12,
   },
 };
@@ -688,7 +1149,7 @@ const VERIFIED_GLOBAL_PLACES_ATLAS: CuratedAtlasPlace[] = [
   },
 ];
 
-// --- Bounded LRU Cache & 1-req/sec Policy Rate Limiter for OpenStreetMap / Nominatim ---
+// --- Bounded LRU Cache for Places, Geocoding & Routes ---
 
 interface CacheEntry<T> {
   value: T;
@@ -709,7 +1170,6 @@ export class BoundedTtlCache<T> {
       this.store.delete(key);
       return undefined;
     }
-    // Refresh LRU order
     this.store.delete(key);
     this.store.set(key, entry);
     return entry.value;
@@ -742,19 +1202,24 @@ const geocodeCache = new BoundedTtlCache<{
   address: string;
   coordinates: GeoCoordinates;
 }>(250, 30 * 60 * 1000);
-
-let lastNominatimRequestAt = 0;
+const nominatimQueryCache = new BoundedTtlCache<PlaceResultCard[]>(250, 15 * 60 * 1000);
 
 export function clearMapsCachesForTesting(): void {
   placesSearchCache.clear();
   geocodeCache.clear();
-  lastNominatimRequestAt = 0;
+  nominatimQueryCache.clear();
+  defaultNominatimQueue.resetForTesting();
 }
 
-export function getMapsCacheStats(): { placesEntries: number; geocodeEntries: number } {
+export function getMapsCacheStats(): {
+  placesEntries: number;
+  geocodeEntries: number;
+  nominatimEntries: number;
+} {
   return {
     placesEntries: placesSearchCache.size(),
     geocodeEntries: geocodeCache.size(),
+    nominatimEntries: nominatimQueryCache.size(),
   };
 }
 
@@ -802,18 +1267,25 @@ export function deduplicateAndRankPlaces(
   }));
 }
 
-// --- Google Maps Platform Provider (Server-Side Key Protected) ---
+// ============================================================================
+// GOOGLE MAPS PLATFORM PROVIDER (STRICT SERVER-ONLY KEY BOUNDARY)
+// ============================================================================
 
 export class GoogleMapsProvider implements PlacesProvider, RoutingProvider {
   readonly kind: MapsProviderKind = 'google_maps';
   readonly attribution = 'Google Maps';
 
+  constructor(
+    private readonly fetchImpl: typeof fetch = (...args: Parameters<typeof fetch>) =>
+      globalThis.fetch(...args),
+  ) {}
+
+  /**
+   * Strictly reads server-side `process.env.GOOGLE_MAPS_API_KEY` only.
+   * Never reads `VITE_GOOGLE_MAPS_API_KEY` as a server secret.
+   */
   private getApiKey(): string {
-    return (
-      process.env.GOOGLE_MAPS_API_KEY ||
-      process.env.VITE_GOOGLE_MAPS_API_KEY ||
-      ''
-    ).trim();
+    return (process.env.GOOGLE_MAPS_API_KEY || '').trim();
   }
 
   isConfigured(): boolean {
@@ -827,7 +1299,7 @@ export class GoogleMapsProvider implements PlacesProvider, RoutingProvider {
   ): Promise<PlaceResultCard[]> {
     const apiKey = this.getApiKey();
     if (!apiKey) {
-      throw new Error('Google Maps API key is not configured.');
+      throw new Error('Server-side GOOGLE_MAPS_API_KEY is not configured.');
     }
     const textQuery = [req.query, req.category, req.nearCity]
       .filter(Boolean)
@@ -855,7 +1327,7 @@ export class GoogleMapsProvider implements PlacesProvider, RoutingProvider {
       };
     }
 
-    const res = await fetch('https://places.googleapis.com/v1/places:searchText', {
+    const res = await this.fetchImpl('https://places.googleapis.com/v1/places:searchText', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -946,31 +1418,42 @@ export class GoogleMapsProvider implements PlacesProvider, RoutingProvider {
     req: RoutingRequest,
     signal?: AbortSignal,
   ): Promise<RouteSummaryResult> {
-    // Delegate to OpenStreetMapProvider's coordinate resolution + Google Routes API when key is active
     const apiKey = this.getApiKey();
     if (!apiKey) {
-      throw new Error('Google Maps API key is not configured.');
+      throw new Error('Server-side GOOGLE_MAPS_API_KEY is not configured.');
     }
-    const fallback = new OpenStreetMapProvider();
-    const originResolved =
-      typeof req.origin === 'string'
-        ? await this.geocodeLocation(req.origin, signal)
-        : {
-            name: `${req.origin.lat.toFixed(4)}, ${req.origin.lng.toFixed(4)}`,
-            address: 'Current Location',
-            coordinates: req.origin,
-          };
-    const destResolved =
-      typeof req.destination === 'string'
-        ? await this.geocodeLocation(req.destination, signal)
-        : {
-            name: `${req.destination.lat.toFixed(4)}, ${req.destination.lng.toFixed(4)}`,
-            address: 'Destination',
-            coordinates: req.destination,
-          };
 
-    if (!originResolved || !destResolved) {
-      return fallback.computeRoute(req, signal);
+    const osmHelper = new OpenStreetMapProvider();
+    const resolveEndpoint = async (endpoint: string | GeoCoordinates) => {
+      if (typeof endpoint !== 'string') {
+        if (!isValidCoordinates(endpoint)) return null;
+        return {
+          name: `${endpoint.lat.toFixed(4)}, ${endpoint.lng.toFixed(4)}`,
+          address: 'Coordinates',
+          coordinates: endpoint,
+        };
+      }
+      try {
+        const gmpResolved = await this.geocodeLocation(endpoint, signal);
+        if (gmpResolved) return gmpResolved;
+      } catch {
+        // Fall through to open atlas / geocoder resolution
+      }
+      return osmHelper.geocodeLocation(endpoint, signal);
+    };
+
+    const originResolved = await resolveEndpoint(req.origin);
+    const destResolved = await resolveEndpoint(req.destination);
+
+    if (!originResolved) {
+      throw new Error(
+        `Could not resolve origin location "${typeof req.origin === 'string' ? req.origin : 'coordinates'}".`,
+      );
+    }
+    if (!destResolved) {
+      throw new Error(
+        `Could not resolve destination location "${typeof req.destination === 'string' ? req.destination : 'coordinates'}".`,
+      );
     }
 
     const modeMap: Record<TravelMode, string> = {
@@ -981,34 +1464,38 @@ export class GoogleMapsProvider implements PlacesProvider, RoutingProvider {
     };
     const travelMode = req.travelMode ?? 'driving';
 
-    const res = await fetch('https://routes.googleapis.com/directions/v2:computeRoutes', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Goog-Api-Key': apiKey,
-        'X-Goog-FieldMask': 'routes.distanceMeters,routes.duration,routes.description',
+    const res = await this.fetchImpl(
+      'https://routes.googleapis.com/directions/v2:computeRoutes',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Goog-Api-Key': apiKey,
+          'X-Goog-FieldMask':
+            'routes.distanceMeters,routes.duration,routes.description,routes.polyline.encodedPolyline',
+        },
+        body: JSON.stringify({
+          origin: {
+            location: {
+              latLng: {
+                latitude: originResolved.coordinates.lat,
+                longitude: originResolved.coordinates.lng,
+              },
+            },
+          },
+          destination: {
+            location: {
+              latLng: {
+                latitude: destResolved.coordinates.lat,
+                longitude: destResolved.coordinates.lng,
+              },
+            },
+          },
+          travelMode: modeMap[travelMode] || 'DRIVE',
+        }),
+        signal,
       },
-      body: JSON.stringify({
-        origin: {
-          location: {
-            latLng: {
-              latitude: originResolved.coordinates.lat,
-              longitude: originResolved.coordinates.lng,
-            },
-          },
-        },
-        destination: {
-          location: {
-            latLng: {
-              latitude: destResolved.coordinates.lat,
-              longitude: destResolved.coordinates.lng,
-            },
-          },
-        },
-        travelMode: modeMap[travelMode] || 'DRIVE',
-      }),
-      signal,
-    });
+    );
 
     if (!res.ok) {
       throw new Error(`Google Routes API returned HTTP ${res.status}`);
@@ -1019,18 +1506,27 @@ export class GoogleMapsProvider implements PlacesProvider, RoutingProvider {
         distanceMeters?: number;
         duration?: string;
         description?: string;
+        polyline?: { encodedPolyline?: string };
       }>;
     };
     const first = data.routes?.[0];
     if (!first || typeof first.distanceMeters !== 'number') {
-      return fallback.computeRoute(req, signal);
+      throw new Error('Google Routes API returned no route for the requested endpoints.');
     }
 
     const distanceKm = Number((first.distanceMeters / 1000).toFixed(1));
-    const secMatch = /^(\d+)s$/.exec(first.duration || '');
+    const secMatch = /^(\d+)(?:\.\d+)?s$/.exec(first.duration || '');
     const durationMinutes = secMatch
       ? Math.max(1, Math.round(Number(secMatch[1]) / 60))
-      : Math.max(1, Math.round(distanceKm * 1.2));
+      : null;
+
+    const decodedGeometry = first.polyline?.encodedPolyline
+      ? decodeEncodedPolyline(first.polyline.encodedPolyline)
+      : [];
+    const geometryCoordinates =
+      decodedGeometry.length >= 2
+        ? decodedGeometry
+        : [originResolved.coordinates, destResolved.coordinates];
 
     return {
       originName: originResolved.name,
@@ -1038,28 +1534,28 @@ export class GoogleMapsProvider implements PlacesProvider, RoutingProvider {
       destinationName: destResolved.name,
       destinationCoordinates: destResolved.coordinates,
       travelMode,
+      provenance: 'verified_provider_route',
+      travelModeSupported: true,
       distanceKm,
       distanceText: formatDistanceKm(distanceKm),
       durationMinutes,
-      durationText: formatDurationMinutes(durationMinutes),
+      durationText:
+        durationMinutes !== null ? formatDurationMinutes(durationMinutes) : 'Duration unavailable',
       routeSummary: first.description
-        ? `Via ${first.description}`
-        : `Direct ${travelMode} route from ${originResolved.name} to ${destResolved.name}`,
+        ? `Verified route via ${first.description}`
+        : `Verified ${travelMode} route from ${originResolved.name} to ${destResolved.name}`,
       isEstimatedGeodesic: false,
-      steps: [
-        {
-          instruction: `Depart ${originResolved.name}`,
-          distanceText: '0 km',
-          durationText: 'Start',
-        },
-        {
-          instruction: first.description
-            ? `Follow ${first.description} toward ${destResolved.name}`
-            : `Proceed along primary ${travelMode} corridor toward ${destResolved.name}`,
-          distanceText: formatDistanceKm(distanceKm),
-          durationText: formatDurationMinutes(durationMinutes),
-        },
-      ],
+      geometryCoordinates,
+      steps: first.description
+        ? [
+            {
+              instruction: `Route via ${first.description}`,
+              distanceText: formatDistanceKm(distanceKm),
+              durationText:
+                durationMinutes !== null ? formatDurationMinutes(durationMinutes) : '',
+            },
+          ]
+        : [],
       googleMapsDirectionsUrl: buildGoogleMapsDirectionsUrl({
         origin: typeof req.origin === 'string' ? req.origin : originResolved.coordinates,
         destination:
@@ -1074,14 +1570,203 @@ export class GoogleMapsProvider implements PlacesProvider, RoutingProvider {
   }
 }
 
-// --- OpenStreetMap / Free Open Geodata Provider ---
+// ============================================================================
+// OPEN-SOURCE ROUTING ENGINE PROVIDER (OSRM / OPEN_ROUTING_BASE_URL)
+// ============================================================================
+
+export class OpenSourceRoutingProvider implements RoutingProvider {
+  readonly kind: MapsProviderKind = 'open_source_routing';
+  readonly attribution = `${OSM_ATTRIBUTION_TEXT} · Open-Source Routing Engine`;
+
+  constructor(
+    private readonly fetchImpl: typeof fetch = (...args: Parameters<typeof fetch>) =>
+      globalThis.fetch(...args),
+    private readonly customBaseUrl?: string,
+  ) {}
+
+  private getBaseUrl(): string {
+    return (
+      this.customBaseUrl ??
+      process.env.OSRM_BASE_URL ??
+      process.env.OPEN_ROUTING_BASE_URL ??
+      ''
+    )
+      .trim()
+      .replace(/\/+$/, '');
+  }
+
+  isConfigured(): boolean {
+    const base = this.getBaseUrl();
+    return Boolean(base && /^https?:\/\//i.test(base));
+  }
+
+  async computeRoute(
+    req: RoutingRequest,
+    signal?: AbortSignal,
+  ): Promise<RouteSummaryResult> {
+    const baseUrl = this.getBaseUrl();
+    if (!baseUrl) {
+      throw new Error('Open-source routing endpoint (OSRM_BASE_URL) is not configured.');
+    }
+
+    const travelMode: TravelMode = req.travelMode ?? 'driving';
+    if (travelMode === 'transit') {
+      throw new Error(
+        'UNSUPPORTED_TRAVEL_MODE: Open-source road routing engine supports driving, walking, and bicycling, not public transit schedules.',
+      );
+    }
+
+    const osmGeocoder = new OpenStreetMapProvider(this.fetchImpl);
+    const originResolved =
+      typeof req.origin === 'string'
+        ? await osmGeocoder.geocodeLocation(req.origin, signal)
+        : isValidCoordinates(req.origin)
+          ? {
+              name: `${req.origin.lat.toFixed(4)}, ${req.origin.lng.toFixed(4)}`,
+              address: 'Origin coordinates',
+              coordinates: req.origin,
+            }
+          : null;
+
+    const destResolved =
+      typeof req.destination === 'string'
+        ? await osmGeocoder.geocodeLocation(req.destination, signal)
+        : isValidCoordinates(req.destination)
+          ? {
+              name: `${req.destination.lat.toFixed(4)}, ${req.destination.lng.toFixed(4)}`,
+              address: 'Destination coordinates',
+              coordinates: req.destination,
+            }
+          : null;
+
+    if (!originResolved) {
+      throw new Error(
+        `Could not resolve origin location "${typeof req.origin === 'string' ? req.origin : 'coordinates'}".`,
+      );
+    }
+    if (!destResolved) {
+      throw new Error(
+        `Could not resolve destination location "${typeof req.destination === 'string' ? req.destination : 'coordinates'}".`,
+      );
+    }
+
+    const profileMap: Record<Exclude<TravelMode, 'transit'>, string> = {
+      driving: 'driving',
+      walking: 'foot',
+      bicycling: 'bike',
+    };
+    const profile = profileMap[travelMode];
+    const coordsPair = `${originResolved.coordinates.lng},${originResolved.coordinates.lat};${destResolved.coordinates.lng},${destResolved.coordinates.lat}`;
+    const url = `${baseUrl}/route/v1/${profile}/${coordsPair}?overview=full&geometries=geojson&steps=true`;
+
+    const res = await this.fetchImpl(url, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      signal,
+    });
+
+    if (!res.ok) {
+      throw new Error(`Open-source routing service returned HTTP ${res.status}`);
+    }
+
+    const data = (await res.json()) as {
+      code?: string;
+      routes?: Array<{
+        distance?: number;
+        duration?: number;
+        geometry?: {
+          type?: string;
+          coordinates?: Array<[number, number]>;
+        } | string;
+        legs?: Array<{
+          summary?: string;
+          steps?: Array<{
+            name?: string;
+            distance?: number;
+            duration?: number;
+            maneuver?: { type?: string; modifier?: string };
+          }>;
+        }>;
+      }>;
+    };
+
+    const routeObj = data.routes?.[0];
+    if (!routeObj || typeof routeObj.distance !== 'number' || typeof routeObj.duration !== 'number') {
+      throw new Error('Open-source routing service returned no valid route.');
+    }
+
+    const distanceKm = Number((routeObj.distance / 1000).toFixed(1));
+    const durationMinutes = Math.max(1, Math.round(routeObj.duration / 60));
+
+    let geometryCoordinates: GeoCoordinates[] = [];
+    if (typeof routeObj.geometry === 'string') {
+      geometryCoordinates = decodeEncodedPolyline(routeObj.geometry);
+    } else if (routeObj.geometry && Array.isArray(routeObj.geometry.coordinates)) {
+      geometryCoordinates = routeObj.geometry.coordinates
+        .map(([lon, lat]) => ({ lat: Number(lat), lng: Number(lon) }))
+        .filter((pt) => isValidCoordinates(pt));
+    }
+
+    const rawSteps = routeObj.legs?.[0]?.steps ?? [];
+    const steps: RouteStepSummary[] = rawSteps
+      .filter((s) => typeof s.name === 'string' && s.name.trim().length > 0)
+      .slice(0, 8)
+      .map((s) => ({
+        instruction: `${s.maneuver?.type ? `${s.maneuver.type} onto ` : ''}${s.name}`,
+        distanceText: formatDistanceKm((s.distance ?? 0) / 1000),
+        durationText: formatDurationMinutes(Math.max(1, Math.round((s.duration ?? 60) / 60))),
+      }));
+
+    const legSummary = routeObj.legs?.[0]?.summary?.trim();
+
+    return {
+      originName: originResolved.name,
+      originCoordinates: originResolved.coordinates,
+      destinationName: destResolved.name,
+      destinationCoordinates: destResolved.coordinates,
+      travelMode,
+      provenance: 'verified_provider_route',
+      travelModeSupported: true,
+      distanceKm,
+      distanceText: formatDistanceKm(distanceKm),
+      durationMinutes,
+      durationText: formatDurationMinutes(durationMinutes),
+      routeSummary: legSummary
+        ? `Verified road route via ${legSummary}`
+        : `Verified ${travelMode} route (${formatDistanceKm(distanceKm)})`,
+      isEstimatedGeodesic: false,
+      ...(geometryCoordinates.length >= 2 ? { geometryCoordinates } : {}),
+      steps,
+      googleMapsDirectionsUrl: buildGoogleMapsDirectionsUrl({
+        origin: typeof req.origin === 'string' ? req.origin : originResolved.coordinates,
+        destination:
+          typeof req.destination === 'string'
+            ? req.destination
+            : destResolved.coordinates,
+        travelMode,
+      }),
+      sourceProvider: 'open_source_routing',
+      attribution: this.attribution,
+    };
+  }
+}
+
+// ============================================================================
+// OPENSTREETMAP / CURATED ATLAS PROVIDER & HONEST GEODESIC FALLBACK
+// ============================================================================
 
 export class OpenStreetMapProvider implements PlacesProvider, RoutingProvider {
   readonly kind: MapsProviderKind = 'openstreetmap';
   readonly attribution = OSM_ATTRIBUTION_TEXT;
 
+  constructor(
+    private readonly fetchImpl: typeof fetch = (...args: Parameters<typeof fetch>) =>
+      globalThis.fetch(...args),
+    private readonly queue: SerializedRateLimitQueue = defaultNominatimQueue,
+  ) {}
+
   isConfigured(): boolean {
-    return true; // Always available with zero API keys
+    return true; // Curated atlas + Haversine geodesic fallback are always available
   }
 
   private searchCuratedAtlas(req: PlacesSearchRequest): PlaceResultCard[] {
@@ -1092,15 +1777,42 @@ export class OpenStreetMapProvider implements PlacesProvider, RoutingProvider {
     const tokens = rawQuery
       .replace(/[^a-z0-9\s]/g, ' ')
       .split(/\s+/)
-      .filter((t) => t.length >= 2 && !['find', 'the', 'best', 'good', 'top', 'popular', 'near', 'in', 'to', 'for', 'me', 'places', 'visit', 'show', 'search'].includes(t));
+      .filter(
+        (t) =>
+          t.length >= 2 &&
+          ![
+            'find',
+            'the',
+            'best',
+            'good',
+            'top',
+            'popular',
+            'near',
+            'in',
+            'to',
+            'for',
+            'me',
+            'places',
+            'visit',
+            'show',
+            'search',
+          ].includes(t),
+      );
 
     const matchedCity = Object.keys(VERIFIED_CITY_CENTERS).find((cityKey) =>
       rawQuery.includes(cityKey),
     );
 
-    const wantsHospital = /\b(hospital|hospitals|medical|clinic|doctor|emergency|healthcare|aiims)\b/i.test(rawQuery);
-    const wantsRestaurant = /\b(restaurant|restaurants|food|cafe|coffee|dining|bakery|eat|lunch|dinner|breakfast)\b/i.test(rawQuery);
-    const wantsAttraction = /\b(attraction|attractions|visit|sightseeing|monument|landmark|fort|palace|museum|temple|shrine|tour|tourist|trip|places)\b/i.test(rawQuery);
+    const wantsHospital =
+      /\b(hospital|hospitals|medical|clinic|doctor|emergency|healthcare|aiims)\b/i.test(rawQuery);
+    const wantsRestaurant =
+      /\b(restaurant|restaurants|food|cafe|coffee|dining|bakery|eat|lunch|dinner|breakfast)\b/i.test(
+        rawQuery,
+      );
+    const wantsAttraction =
+      /\b(attraction|attractions|visit|sightseeing|monument|landmark|fort|palace|museum|temple|shrine|tour|tourist|trip|places)\b/i.test(
+        rawQuery,
+      );
 
     const scored: Array<{ place: CuratedAtlasPlace; score: number }> = [];
 
@@ -1110,7 +1822,9 @@ export class OpenStreetMapProvider implements PlacesProvider, RoutingProvider {
       if (matchedCity) {
         const cityMatch =
           item.city.toLowerCase() === matchedCity ||
-          item.cityAliases.some((alias) => alias === matchedCity || matchedCity.includes(alias));
+          item.cityAliases.some(
+            (alias) => alias === matchedCity || matchedCity.includes(alias),
+          );
         if (!cityMatch) continue;
         score += 10;
       } else if (req.userLocation && isValidCoordinates(req.userLocation)) {
@@ -1133,7 +1847,8 @@ export class OpenStreetMapProvider implements PlacesProvider, RoutingProvider {
         if (item.tags.includes('attraction')) score += 12;
       }
 
-      const searchable = `${item.name} ${item.city} ${item.category} ${item.tags.join(' ')} ${item.address}`.toLowerCase();
+      const searchable =
+        `${item.name} ${item.city} ${item.category} ${item.tags.join(' ')} ${item.address}`.toLowerCase();
       for (const tok of tokens) {
         if (searchable.includes(tok)) {
           score += 4;
@@ -1156,102 +1871,140 @@ export class OpenStreetMapProvider implements PlacesProvider, RoutingProvider {
       coordinates: place.coordinates,
       summary: place.summary,
       ...(place.website ? { website: place.website } : {}),
-      googleMapsUrl: buildGoogleMapsSearchUrl(`${place.name}, ${place.address}`, place.coordinates),
+      googleMapsUrl: buildGoogleMapsSearchUrl(
+        `${place.name}, ${place.address}`,
+        place.coordinates,
+      ),
       directionsUrl: buildGoogleMapsDirectionsUrl({
         origin: req.userLocation,
         destination: place.coordinates,
       }),
       sourceProvider: 'openstreetmap',
       dataVerificationNote:
-        'Verified coordinates & address via OpenStreetMap / Ultron Open Atlas (live commercial ratings & hours require Google Places API or checking Google Maps).',
+        'Verified coordinates & address via OpenStreetMap / Ultron Open Atlas (commercial ratings & real-time opening hours are not provided by OpenStreetMap).',
     }));
 
     return deduplicateAndRankPlaces(cards, req.userLocation, req.limit ?? 6);
   }
 
-  private async queryNominatimIfPermitted(
+  /**
+   * Executes a policy-compliant Nominatim search using the serialized request queue.
+   * - Checks `nominatimQueryCache` BEFORE entering the rate-limit queue so cache hits
+   *   never consume rate capacity.
+   * - Validates `getNominatimConfigStatus()` before making any outbound call; never sends
+   *   a placeholder User-Agent (`contact@ultron-ai.local`).
+   */
+  async queryNominatimWithQueue(
     searchText: string,
     limit: number,
     signal?: AbortSignal,
   ): Promise<PlaceResultCard[]> {
-    // Skip live external network calls during unit tests unless explicitly enabled
-    if (process.env.NODE_ENV === 'test' || process.env.ULTRON_HERMETIC_MAPS === '1') {
+    const cleanSearch = (searchText || '').trim();
+    if (!cleanSearch) return [];
+
+    const clampedLimit = Math.min(8, Math.max(1, limit));
+    const cacheKey = `nom:${cleanSearch.toLowerCase()}:${clampedLimit}`;
+    const cached = nominatimQueryCache.get(cacheKey);
+    if (cached) {
+      return cached;
+    }
+
+    if (process.env.ULTRON_HERMETIC_MAPS === '1') {
       return [];
     }
 
-    const now = Date.now();
-    if (now - lastNominatimRequestAt < 1050) {
-      // Respect Nominatim 1 req/sec policy strictly without hammering
+    const configStatus = getNominatimConfigStatus();
+    if (!configStatus.configured) {
       return [];
     }
-    lastNominatimRequestAt = now;
 
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 3200);
-    const onParentAbort = () => controller.abort();
-    signal?.addEventListener('abort', onParentAbort, { once: true });
-
-    try {
-      const url = new URL('https://nominatim.openstreetmap.org/search');
-      url.searchParams.set('q', searchText);
-      url.searchParams.set('format', 'jsonv2');
-      url.searchParams.set('addressdetails', '1');
-      url.searchParams.set('limit', String(Math.min(8, Math.max(1, limit))));
-
-      const res = await fetch(url.toString(), {
-        method: 'GET',
-        headers: {
-          Accept: 'application/json',
-          'User-Agent': NOMINATIM_USER_AGENT,
-        },
-        signal: controller.signal,
-      });
-
-      if (!res.ok) return [];
-      const items = (await res.json()) as Array<{
-        place_id?: number | string;
-        name?: string;
-        display_name?: string;
-        lat?: string;
-        lon?: string;
-        type?: string;
-        category?: string;
-      }>;
-      if (!Array.isArray(items)) return [];
-
-      const out: PlaceResultCard[] = [];
-      for (let i = 0; i < items.length; i++) {
-        const item = items[i]!;
-        const lat = Number(item.lat);
-        const lng = Number(item.lon);
-        if (!Number.isFinite(lat) || !Number.isFinite(lng)) continue;
-        const displayName = (item.display_name || '').trim();
-        const name = (item.name || displayName.split(',')[0] || '').trim();
-        if (!name) continue;
-        const categoryRaw = (item.type || item.category || 'Place').replace(/_/g, ' ');
-        const category = categoryRaw.charAt(0).toUpperCase() + categoryRaw.slice(1);
-        const coordinates: GeoCoordinates = { lat, lng };
-        out.push({
-          id: `nominatim-${item.place_id ?? i + 1}`,
-          markerNumber: i + 1,
-          name,
-          category,
-          address: displayName || name,
-          coordinates,
-          googleMapsUrl: buildGoogleMapsSearchUrl(displayName || name, coordinates),
-          directionsUrl: buildGoogleMapsDirectionsUrl({ destination: coordinates }),
-          sourceProvider: 'openstreetmap',
-          dataVerificationNote:
-            'Geodata retrieved from OpenStreetMap Nominatim (live ratings/hours not provided by OSM).',
-        });
-      }
-      return out;
-    } catch {
+    const uaValidation = validateGeocodingUserAgent(
+      process.env.NOMINATIM_USER_AGENT || process.env.GEOCODING_USER_AGENT,
+    );
+    if (!uaValidation.valid) {
       return [];
-    } finally {
-      clearTimeout(timer);
-      signal?.removeEventListener('abort', onParentAbort);
     }
+
+    return this.queue.enqueue<PlaceResultCard[]>(
+      cacheKey,
+      async (queueSignal) => {
+        const cachedInsideQueue = nominatimQueryCache.get(cacheKey);
+        if (cachedInsideQueue) {
+          return cachedInsideQueue;
+        }
+
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 4000);
+        const onParentAbort = () => controller.abort();
+        queueSignal.addEventListener('abort', onParentAbort, { once: true });
+
+        try {
+          const url = new URL(`${configStatus.baseUrl}/search`);
+          url.searchParams.set('q', cleanSearch);
+          url.searchParams.set('format', 'jsonv2');
+          url.searchParams.set('addressdetails', '1');
+          url.searchParams.set('limit', String(clampedLimit));
+
+          const res = await this.fetchImpl(url.toString(), {
+            method: 'GET',
+            headers: {
+              Accept: 'application/json',
+              'User-Agent': uaValidation.userAgent,
+            },
+            signal: controller.signal,
+          });
+
+          if (!res.ok) {
+            throw new Error(`Nominatim provider returned HTTP ${res.status}`);
+          }
+
+          const items = (await res.json()) as Array<{
+            place_id?: number | string;
+            name?: string;
+            display_name?: string;
+            lat?: string;
+            lon?: string;
+            type?: string;
+            category?: string;
+          }>;
+          if (!Array.isArray(items)) return [];
+
+          const out: PlaceResultCard[] = [];
+          for (let i = 0; i < items.length; i++) {
+            const item = items[i]!;
+            const lat = Number(item.lat);
+            const lng = Number(item.lon);
+            if (!Number.isFinite(lat) || !Number.isFinite(lng)) continue;
+            const displayName = (item.display_name || '').trim();
+            const name = (item.name || displayName.split(',')[0] || '').trim();
+            if (!name) continue;
+            const categoryRaw = (item.type || item.category || 'Place').replace(/_/g, ' ');
+            const category = categoryRaw.charAt(0).toUpperCase() + categoryRaw.slice(1);
+            const coordinates: GeoCoordinates = { lat, lng };
+            out.push({
+              id: `nominatim-${item.place_id ?? i + 1}`,
+              markerNumber: i + 1,
+              name,
+              category,
+              address: displayName || name,
+              coordinates,
+              googleMapsUrl: buildGoogleMapsSearchUrl(displayName || name, coordinates),
+              directionsUrl: buildGoogleMapsDirectionsUrl({ destination: coordinates }),
+              sourceProvider: 'openstreetmap',
+              dataVerificationNote:
+                'Geodata retrieved from OpenStreetMap Nominatim (commercial ratings and real-time opening hours are not provided by OSM).',
+            });
+          }
+
+          nominatimQueryCache.set(cacheKey, out);
+          return out;
+        } finally {
+          clearTimeout(timer);
+          queueSignal.removeEventListener('abort', onParentAbort);
+        }
+      },
+      signal,
+    );
   }
 
   async searchPlaces(
@@ -1274,9 +2027,15 @@ export class OpenStreetMapProvider implements PlacesProvider, RoutingProvider {
     }
 
     const searchText = [cleanQuery, req.category, req.nearCity].filter(Boolean).join(' ').trim();
-    const liveOsm = searchText
-      ? await this.queryNominatimIfPermitted(searchText, req.limit ?? 6, signal)
-      : [];
+    let liveOsm: PlaceResultCard[] = [];
+    if (searchText) {
+      try {
+        liveOsm = await this.queryNominatimWithQueue(searchText, req.limit ?? 6, signal);
+      } catch {
+        // Recover cleanly to curated results if live Nominatim errors or is aborted
+        liveOsm = [];
+      }
+    }
 
     const merged = deduplicateAndRankPlaces(
       [...curated, ...liveOsm],
@@ -1298,7 +2057,7 @@ export class OpenStreetMapProvider implements PlacesProvider, RoutingProvider {
     const cached = geocodeCache.get(clean);
     if (cached) return cached;
 
-    // 1. Check verified city centers first
+    // 1. Check verified city centers first (cache hit / local lookup never touches Nominatim queue)
     for (const [key, city] of Object.entries(VERIFIED_CITY_CENTERS)) {
       if (clean === key || clean.includes(key)) {
         const result = {
@@ -1327,22 +2086,31 @@ export class OpenStreetMapProvider implements PlacesProvider, RoutingProvider {
       return result;
     }
 
-    // 3. Query Nominatim if permitted
-    const live = await this.queryNominatimIfPermitted(query, 1, signal);
-    if (live.length > 0) {
-      const first = live[0]!;
-      const result = {
-        name: first.name,
-        address: first.address,
-        coordinates: first.coordinates,
-      };
-      geocodeCache.set(clean, result);
-      return result;
+    // 3. Query serialized Nominatim queue if configured & compliant
+    try {
+      const live = await this.queryNominatimWithQueue(query, 1, signal);
+      if (live.length > 0) {
+        const first = live[0]!;
+        const result = {
+          name: first.name,
+          address: first.address,
+          coordinates: first.coordinates,
+        };
+        geocodeCache.set(clean, result);
+        return result;
+      }
+    } catch {
+      return null;
     }
 
     return null;
   }
 
+  /**
+   * Computes an honest mathematical straight-line geodesic distance estimate (`estimated_geodesic`)
+   * plus an external Google Maps navigation handoff URL.
+   * Never fabricates road multipliers, highway names, or synthetic turn-by-turn directions.
+   */
   async computeRoute(
     req: RoutingRequest,
     signal?: AbortSignal,
@@ -1386,77 +2154,21 @@ export class OpenStreetMapProvider implements PlacesProvider, RoutingProvider {
       destResolved.coordinates,
     );
 
-    // Apply realistic road-network winding factor (1.23x for intercity/urban corridors; 233 km for Delhi -> Agra Yamuna Expressway)
-    const isDelhiAgraCorridor =
-      (originResolved.name.toLowerCase().includes('delhi') &&
-        destResolved.name.toLowerCase().includes('agra')) ||
-      (originResolved.name.toLowerCase().includes('agra') &&
-        destResolved.name.toLowerCase().includes('delhi'));
-
-    const distanceKm = isDelhiAgraCorridor
-      ? 233
-      : Number(Math.max(0.2, straightLineKm * 1.24).toFixed(1));
-
-    const speedKmPerHour: Record<TravelMode, number> = {
-      driving: isDelhiAgraCorridor ? 66 : 45,
-      transit: isDelhiAgraCorridor ? 75 : 32,
-      bicycling: 16,
-      walking: 4.8,
-    };
-
-    const durationMinutes = Math.max(
-      2,
-      Math.round((distanceKm / (speedKmPerHour[travelMode] || 45)) * 60),
-    );
-
-    const routeSummary = isDelhiAgraCorridor
-      ? 'Via Yamuna Expressway (NH-19 / Taj Express Highway Corridor)'
-      : `Estimated ${travelMode} corridor (${formatDistanceKm(straightLineKm)} straight-line geodesic distance)`;
-
-    const steps: RouteStepSummary[] = isDelhiAgraCorridor
-      ? [
-          {
-            instruction: `Depart ${originResolved.name} via Ring Road / DND Flyway toward Noida-Greater Noida Expressway`,
-            distanceText: '28 km',
-            durationText: '35 min',
-          },
-          {
-            instruction: 'Continue south-east on Yamuna Expressway (165 km access-controlled 6-lane highway)',
-            distanceText: '185 km',
-            durationText: '2 hr 20 min',
-          },
-          {
-            instruction: `Take the Agra exit onto NH-19 / Fatehabad Road into ${destResolved.name}`,
-            distanceText: '20 km',
-            durationText: '30 min',
-          },
-        ]
-      : [
-          {
-            instruction: `Start at ${originResolved.name}`,
-            distanceText: '0 km',
-            durationText: 'Depart',
-          },
-          {
-            instruction: `Travel along primary ${travelMode} route toward ${destResolved.name}`,
-            distanceText: formatDistanceKm(distanceKm),
-            durationText: formatDurationMinutes(durationMinutes),
-          },
-        ];
-
     return {
       originName: originResolved.name,
       originCoordinates: originResolved.coordinates,
       destinationName: destResolved.name,
       destinationCoordinates: destResolved.coordinates,
       travelMode,
-      distanceKm,
-      distanceText: formatDistanceKm(distanceKm),
-      durationMinutes,
-      durationText: formatDurationMinutes(durationMinutes),
-      routeSummary,
+      provenance: 'estimated_geodesic',
+      travelModeSupported: false,
+      distanceKm: straightLineKm,
+      distanceText: `${formatDistanceKm(straightLineKm)} (straight-line geodesic)`,
+      durationMinutes: null,
+      durationText: 'Road duration requires routing provider',
+      routeSummary: `Straight-line geodesic distance between ${originResolved.name} and ${destResolved.name} (no road network route computed)`,
       isEstimatedGeodesic: true,
-      steps,
+      steps: [],
       googleMapsDirectionsUrl: buildGoogleMapsDirectionsUrl({
         origin: typeof req.origin === 'string' ? req.origin : originResolved.coordinates,
         destination:
@@ -1467,29 +2179,43 @@ export class OpenStreetMapProvider implements PlacesProvider, RoutingProvider {
       }),
       sourceProvider: 'openstreetmap',
       attribution: this.attribution,
-      notice:
-        'Distance and travel duration are estimated using open geospatial corridor modeling (no live traffic telemetry). Open in Google Maps for real-time turn-by-turn traffic navigation.',
+      notice: `Showing mathematical straight-line (Haversine) geodesic distance (${formatDistanceKm(straightLineKm)}). No road-network routing provider is configured for ${travelMode} directions; use "Open directions in Google Maps" for actual road routing and travel times.`,
     };
   }
 }
 
-// --- Unified Maps Orchestration & Conversational Intent Resolver ---
+// ============================================================================
+// UNIFIED MAPS ORCHESTRATION & CONVERSATIONAL INTENT RESOLVER
+// ============================================================================
 
 const googleMapsProvider = new GoogleMapsProvider();
+const openSourceRoutingProvider = new OpenSourceRoutingProvider();
 const openStreetMapProvider = new OpenStreetMapProvider();
 
 export function getActiveMapsProviderConfig(): MapProviderConfig {
   const gmpReady = googleMapsProvider.isConfigured();
+  const osrmReady = openSourceRoutingProvider.isConfigured();
+  const nominatimStatus = getNominatimConfigStatus();
+
   return {
-    activeProvider: gmpReady ? 'google_maps' : 'openstreetmap',
+    activeProvider: gmpReady
+      ? 'google_maps'
+      : osrmReady
+        ? 'open_source_routing'
+        : 'openstreetmap',
     googleMapsConfigured: gmpReady,
+    openSourceRoutingConfigured: osrmReady,
+    nominatimStatus,
     fallbackProvider: 'openstreetmap',
     attribution: gmpReady
       ? `Google Maps · Fallback: ${OSM_ATTRIBUTION_TEXT}`
-      : OSM_ATTRIBUTION_TEXT,
+      : osrmReady
+        ? openSourceRoutingProvider.attribution
+        : OSM_ATTRIBUTION_TEXT,
     tileUrlTemplate: OSM_TILE_URL_TEMPLATE,
     tileAttributionHtml: OSM_ATTRIBUTION_TEXT,
     supportsLiveTrafficRouting: gmpReady,
+    supportsVerifiedRoadGeometry: gmpReady || osrmReady,
     supportsVerifiedRatings: gmpReady,
   };
 }
@@ -1539,15 +2265,45 @@ export async function executePlacesSearchWithFallback(
 export async function executeRouteCalculationWithFallback(
   req: RoutingRequest,
   signal?: AbortSignal,
+  customProviders?: {
+    googleProvider?: GoogleMapsProvider;
+    openRoutingProvider?: OpenSourceRoutingProvider;
+    osmFallbackProvider?: OpenStreetMapProvider;
+  },
 ): Promise<RouteSummaryResult> {
-  if (googleMapsProvider.isConfigured()) {
+  const gmp = customProviders?.googleProvider ?? googleMapsProvider;
+  const osrm = customProviders?.openRoutingProvider ?? openSourceRoutingProvider;
+  const osm = customProviders?.osmFallbackProvider ?? openStreetMapProvider;
+
+  let unsupportedModeNotice: string | undefined;
+
+  if (gmp.isConfigured()) {
     try {
-      return await googleMapsProvider.computeRoute(req, signal);
+      return await gmp.computeRoute(req, signal);
     } catch {
-      // Fall back to OpenStreetMapProvider
+      // Fall through to open-source routing engine or geodesic fallback
     }
   }
-  return openStreetMapProvider.computeRoute(req, signal);
+
+  if (osrm.isConfigured()) {
+    try {
+      return await osrm.computeRoute(req, signal);
+    } catch (err) {
+      if (err instanceof Error && err.message.includes('UNSUPPORTED_TRAVEL_MODE')) {
+        unsupportedModeNotice = err.message.replace(/^UNSUPPORTED_TRAVEL_MODE:\s*/, '');
+      }
+      // Fall through to honest geodesic fallback
+    }
+  }
+
+  const geodesic = await osm.computeRoute(req, signal);
+  if (unsupportedModeNotice) {
+    return {
+      ...geodesic,
+      notice: `${unsupportedModeNotice} Falling back to straight-line geodesic distance (${formatDistanceKm(geodesic.distanceKm)}).`,
+    };
+  }
+  return geodesic;
 }
 
 export interface DetectedLocationIntent {
@@ -1573,7 +2329,6 @@ export function detectLocationIntent(prompt: string): DetectedLocationIntent {
 
   const lower = text.toLowerCase();
 
-  // Avoid false positives on purely programming/technical prompts
   if (
     /\b(typescript|javascript|python|sql|react|component|dockerfile|regex|compiler|prisma|firestore|hashmap|array\.map)\b/i.test(
       lower,
@@ -1582,7 +2337,6 @@ export function detectLocationIntent(prompt: string): DetectedLocationIntent {
     return { isLocationQuery: false, intentKind: 'none', searchQuery: '' };
   }
 
-  // 1. Check route / trip planning ("Plan a trip from Delhi to Agra", "route from X to Y", "how far is X from Y")
   const howFarFromMatch =
     /\bhow\s+far\s+is\s+([a-zA-Z\s]{2,40}?)\s+from\s+([a-zA-Z\s]{2,40}?)(?:[?.!,]|$|\s+(?:and|by|via|with|in))/i.exec(
       text,
@@ -1614,7 +2368,6 @@ export function detectLocationIntent(prompt: string): DetectedLocationIntent {
     };
   }
 
-  // 2. Check "near me" / "nearby" without an explicit city
   const isNearMe = /\b(near\s+me|nearby|around\s+me|closest\s+to\s+me|in\s+my\s+area)\b/i.test(
     lower,
   );
@@ -1634,7 +2387,6 @@ export function detectLocationIntent(prompt: string): DetectedLocationIntent {
     };
   }
 
-  // 3. Check city/place discovery ("Find the best hospitals in Delhi", "restaurants near Connaught Place", "Plan a one-day itinerary in Jaipur with map locations")
   const hasPlaceKeyword =
     /\b(hospitals?|clinics?|pharmacies|pharmacy|restaurants?|cafes?|coffee|hotels?|places?\s+to\s+visit|things\s+to\s+do|attractions?|landmarks?|monuments?|museums?|temples?|shrines?|forts?|palaces?|itinerary|map\s+locations?|tour|visit|explore|where\s+is|show\s+on\s+map|map\s+of|directions?\s+to)\b/i.test(
       lower,
@@ -1670,7 +2422,6 @@ export async function resolveConversationalMapPayload(
 
   const config = getActiveMapsProviderConfig();
 
-  // Case 1: "Near me" without coordinates yet -> return permission-requesting MapPayload with manual fallback
   if (intent.intentKind === 'near_me' && (!userLocation || !isValidCoordinates(userLocation))) {
     const defaultCenter = VERIFIED_CITY_CENTERS['connaught place']!.coordinates;
     const sampleResult = await executePlacesSearchWithFallback(
@@ -1703,7 +2454,6 @@ export async function resolveConversationalMapPayload(
     };
   }
 
-  // Case 2: Route & Trip Planning ("Plan a trip from Delhi to Agra")
   if (intent.intentKind === 'route_trip' && intent.originCity && intent.destinationCity) {
     const route = await executeRouteCalculationWithFallback(
       {
@@ -1722,11 +2472,16 @@ export async function resolveConversationalMapPayload(
       },
       signal,
     );
+    const subtitle =
+      route.provenance === 'verified_provider_route'
+        ? `${route.distanceText} · ${route.durationText} (${route.travelMode})`
+        : `${route.distanceText} · Straight-line geodesic estimate`;
+
     return {
       kind: destPlaces.places.length > 0 ? 'places_and_route' : 'route',
       query: prompt,
       title: `Trip Route: ${route.originName} → ${route.destinationName}`,
-      subtitle: `${route.distanceText} · Est. ${route.durationText} (${route.travelMode})`,
+      subtitle,
       center: route.destinationCoordinates,
       zoom: 11,
       places: destPlaces.places,
@@ -1738,7 +2493,6 @@ export async function resolveConversationalMapPayload(
     };
   }
 
-  // Case 3: Place discovery in a city or around user coordinates
   const searchOutcome = await executePlacesSearchWithFallback(
     {
       query: intent.searchQuery,
@@ -1774,7 +2528,7 @@ export async function resolveConversationalMapPayload(
     googleMapsExploreUrl: buildGoogleMapsSearchUrl(prompt, center),
     limitationsNotice:
       searchOutcome.providerUsed === 'openstreetmap'
-        ? `Powered by ${config.attribution}. Coordinates and addresses are verified; live ratings and opening hours are only displayed when Google Places API is active.`
+        ? `Powered by ${config.attribution}. Coordinates and addresses are verified; live commercial ratings and real-time opening hours are only displayed when Google Places API is active.`
         : undefined,
   };
 }

@@ -551,6 +551,14 @@ export function normalizeMapPayload(raw: unknown): MapPayloadUI | undefined {
           : typeof p.distanceText === 'string'
             ? p.distanceText
             : undefined;
+      const resolvedSource: PlaceResultCardUI['source'] =
+        p.source === 'google_maps' || p.sourceProvider === 'google_maps'
+          ? 'google_maps'
+          : p.source === 'verified_geodata'
+            ? 'verified_geodata'
+            : 'openstreetmap';
+      const allowCommercialRatings = resolvedSource === 'google_maps';
+
       return {
         id: typeof p.id === 'string' ? p.id : `place-${idx + 1}`,
         markerNumber: typeof p.markerNumber === 'number' ? p.markerNumber : idx + 1,
@@ -558,10 +566,16 @@ export function normalizeMapPayload(raw: unknown): MapPayloadUI | undefined {
         category: typeof p.category === 'string' ? p.category : 'Place',
         formattedAddress: addressStr,
         coordinates: { latitude: pLat, longitude: pLng },
-        ...(typeof p.rating === 'number' ? { rating: p.rating } : {}),
-        ...(typeof p.userRatingCount === 'number' ? { userRatingCount: p.userRatingCount } : {}),
-        ...(typeof p.openNow === 'boolean' ? { openNow: p.openNow } : {}),
-        ...(typeof p.priceLevel === 'string' ? { priceLevel: p.priceLevel } : {}),
+        ...(allowCommercialRatings && typeof p.rating === 'number' ? { rating: p.rating } : {}),
+        ...(allowCommercialRatings && typeof p.userRatingCount === 'number'
+          ? { userRatingCount: p.userRatingCount }
+          : {}),
+        ...(allowCommercialRatings && typeof p.openNow === 'boolean'
+          ? { openNow: p.openNow }
+          : {}),
+        ...(allowCommercialRatings && typeof p.priceLevel === 'string'
+          ? { priceLevel: p.priceLevel }
+          : {}),
         ...(typeof p.phoneNumber === 'string'
           ? { phoneNumber: p.phoneNumber }
           : typeof p.phone === 'string'
@@ -584,13 +598,7 @@ export function normalizeMapPayload(raw: unknown): MapPayloadUI | undefined {
           typeof p.directionsUrl === 'string'
             ? p.directionsUrl
             : `https://www.google.com/maps/dir/?api=1&destination=${pLat},${pLng}`,
-        source:
-          p.source === 'google_maps' ||
-          p.sourceProvider === 'google_maps'
-            ? 'google_maps'
-            : p.source === 'verified_geodata'
-              ? 'verified_geodata'
-              : 'openstreetmap',
+        source: resolvedSource,
         ...(typeof p.summary === 'string' ? { summary: p.summary } : {}),
       };
     });
@@ -636,6 +644,59 @@ export function normalizeMapPayload(raw: unknown): MapPayloadUI | undefined {
       Number.isFinite(dLat) &&
       Number.isFinite(dLng)
     ) {
+      const rawProv = r.provenance;
+      const isEst =
+        typeof r.isEstimate === 'boolean'
+          ? r.isEstimate
+          : typeof r.isEstimatedGeodesic === 'boolean'
+            ? r.isEstimatedGeodesic
+            : rawProv !== 'verified_provider_route';
+
+      const provenance: RouteSummaryResultUI['provenance'] =
+        rawProv === 'verified_provider_route' ||
+        rawProv === 'estimated_geodesic' ||
+        rawProv === 'external_navigation_handoff'
+          ? rawProv
+          : isEst
+            ? 'estimated_geodesic'
+            : 'verified_provider_route';
+
+      const rawGeom = Array.isArray(r.geometryCoordinates) ? r.geometryCoordinates : [];
+      const geometryCoordinates =
+        provenance === 'verified_provider_route'
+          ? rawGeom
+              .map((pt) => {
+                if (!pt || typeof pt !== 'object') return null;
+                const rec = pt as Record<string, unknown>;
+                const gLat =
+                  typeof rec.latitude === 'number'
+                    ? rec.latitude
+                    : typeof rec.lat === 'number'
+                      ? rec.lat
+                      : NaN;
+                const gLng =
+                  typeof rec.longitude === 'number'
+                    ? rec.longitude
+                    : typeof rec.lng === 'number'
+                      ? rec.lng
+                      : NaN;
+                return Number.isFinite(gLat) && Number.isFinite(gLng)
+                  ? { latitude: gLat, longitude: gLng }
+                  : null;
+              })
+              .filter(
+                (pt): pt is { latitude: number; longitude: number } => pt !== null,
+              )
+          : undefined;
+
+      const resolvedRouteSource: RouteSummaryResultUI['source'] =
+        r.source === 'google_maps' || r.sourceProvider === 'google_maps'
+          ? 'google_maps'
+          : r.source === 'openstreetmap_osrm' ||
+              r.sourceProvider === 'open_source_routing'
+            ? 'openstreetmap_osrm'
+            : 'geodesic_estimate';
+
       route = {
         originLabel:
           typeof r.originLabel === 'string'
@@ -658,7 +719,10 @@ export function normalizeMapPayload(raw: unknown): MapPayloadUI | undefined {
             : typeof r.distanceText === 'string'
               ? r.distanceText
               : '',
-        durationMinutes: typeof r.durationMinutes === 'number' ? r.durationMinutes : 0,
+        durationMinutes:
+          typeof r.durationMinutes === 'number' && Number.isFinite(r.durationMinutes)
+            ? r.durationMinutes
+            : null,
         durationLabel:
           typeof r.durationLabel === 'string'
             ? r.durationLabel
@@ -673,20 +737,26 @@ export function normalizeMapPayload(raw: unknown): MapPayloadUI | undefined {
           typeof r.googleMapsDirectionsUrl === 'string'
             ? r.googleMapsDirectionsUrl
             : `https://www.google.com/maps/dir/?api=1&origin=${oLat},${oLng}&destination=${dLat},${dLng}`,
-        source:
-          r.source === 'google_maps' || r.sourceProvider === 'google_maps'
-            ? 'google_maps'
-            : r.source === 'openstreetmap_osrm'
-              ? 'openstreetmap_osrm'
-              : 'geodesic_estimate',
-        ...(typeof r.isEstimate === 'boolean'
-          ? { isEstimate: r.isEstimate }
-          : typeof r.isEstimatedGeodesic === 'boolean'
-            ? { isEstimate: r.isEstimatedGeodesic }
-            : {}),
+        source: resolvedRouteSource,
+        provenance,
+        travelModeSupported:
+          typeof r.travelModeSupported === 'boolean'
+            ? r.travelModeSupported
+            : provenance === 'verified_provider_route',
+        isEstimate: isEst,
+        ...(geometryCoordinates && geometryCoordinates.length >= 2
+          ? { geometryCoordinates }
+          : {}),
         ...(Array.isArray(r.stepsSummary)
           ? { stepsSummary: r.stepsSummary.filter((s): s is string => typeof s === 'string') }
-          : {}),
+          : Array.isArray(r.steps)
+            ? {
+                stepsSummary: (r.steps as Array<Record<string, unknown>>)
+                  .map((s) => (typeof s?.instruction === 'string' ? s.instruction : ''))
+                  .filter(Boolean),
+              }
+            : {}),
+        ...(typeof r.notice === 'string' ? { notice: r.notice } : {}),
       };
     }
   }
@@ -708,7 +778,12 @@ export function normalizeMapPayload(raw: unknown): MapPayloadUI | undefined {
         : {}),
     center: { latitude: lat, longitude: lng },
     zoom: typeof obj.zoom === 'number' ? obj.zoom : 13,
-    provider: obj.provider === 'google_maps' ? 'google_maps' : 'openstreetmap',
+    provider:
+      obj.provider === 'google_maps'
+        ? 'google_maps'
+        : obj.provider === 'open_source_routing'
+          ? 'open_source_routing'
+          : 'openstreetmap',
     attribution:
       typeof obj.attribution === 'string' ? obj.attribution : '© OpenStreetMap contributors',
     places,

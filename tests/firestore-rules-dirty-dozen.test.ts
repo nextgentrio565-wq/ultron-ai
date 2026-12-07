@@ -8,9 +8,10 @@ const RULES_PATH = path.resolve(process.cwd(), 'firestore.rules');
 const rulesSource = fs.readFileSync(RULES_PATH, 'utf8');
 
 /**
- * Evaluates the production `firestore.rules` helper predicates and collection rules
- * deterministically against each Dirty Dozen test vector from `firestore.rules.test.ts`,
- * ensuring the security rule test matrix is actively enforced during `npm test` and CI runs.
+ * Fast static & predicate model verification suite for the Dirty Dozen vectors in `firestore.rules.test.ts`.
+ * NOTE: This static predicate evaluation runs during hermetic `npm test` without requiring a local Java JVM,
+ * and is NOT a substitute for real Firebase Firestore Emulator security rule evaluation (`npm run test:firestore:emulator`
+ * via `tests/firestore-rules-emulator.ts` and `@firebase/rules-unit-testing`).
  */
 function evaluateDirtyDozenCase(tc: DirtyDozenCase): 'ALLOW' | 'PERMISSION_DENIED' {
   const auth = tc.auth;
