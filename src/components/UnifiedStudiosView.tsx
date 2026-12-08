@@ -397,14 +397,14 @@ export function UnifiedStudiosView({
 
   // --- 3. DEVELOPMENT & REVERSE ENGINEERING STUDIO STATE ---
   const [devSubMode, setDevSubMode] = useState<
-    | 'e2e_demo'
     | 'reverse_engineering'
+    | 'e2e_demo'
     | 'product_intelligence'
     | 'capability_selection'
     | 'continuous_improvement'
     | 'capability_honesty'
     | 'app_sandbox'
-  >('e2e_demo');
+  >('reverse_engineering');
   const [devTitleInput, setDevTitleInput] = useState('Latency & SLA Monitor Console');
   const [devPromptInput, setDevPromptInput] = useState(
     'Build a responsive dark-slate operations dashboard with interactive state transitions, tabular telemetry counters, and accessible status alerts.',
@@ -420,16 +420,59 @@ export function UnifiedStudiosView({
   // Reverse Engineering & Autonomous Engineering State
   const [engLoading, setEngLoading] = useState(false);
   const [reMaterialType, setReMaterialType] = useState<string>('source_repository');
-  const [reTargetName, setReTargetName] = useState<string>(
-    'Open Ledger Order & Webhook Microservice (TypeScript)',
-  );
-  const [reAuthConfirmed, setReAuthConfirmed] = useState<boolean>(true);
+  const [reSourceInputMode, setReSourceInputMode] = useState<
+    'github_url' | 'zip_upload' | 'pasted_code' | 'permitted_sample'
+  >('github_url');
+  const [reTargetName, setReTargetName] = useState<string>('');
+  const [reAuthConfirmed, setReAuthConfirmed] = useState<boolean>(false);
+  const [reGithubUrlInput, setReGithubUrlInput] = useState<string>('');
+  const [reGithubRefInput, setReGithubRefInput] = useState<string>('');
+  const [reZipBase64Input, setReZipBase64Input] = useState<string>('');
+  const [reZipFileNameInput, setReZipFileNameInput] = useState<string>('');
   const [reRawSpecInput, setReRawSpecInput] = useState<string>('');
   const [rePublicUrlInput, setRePublicUrlInput] = useState<string>('');
   const [reReport, setReReport] = useState<{
     analysisId: string;
     targetName: string;
     materialType: string;
+    sourceManifest?: {
+      manifestHash: string;
+      sourceKind: string;
+      ingestionCompleteness: 'complete' | 'partial';
+      githubProvenance?: {
+        repositoryUrl: string;
+        owner: string;
+        repo: string;
+        branch: string;
+        resolvedCommitSha: string;
+      };
+      archiveProvenance?: {
+        archiveName: string;
+        compressedSizeBytes: number;
+        extractedSizeBytes: number;
+        totalEntriesInspected: number;
+      };
+      omittedOrExcludedFiles: Array<{ path: string; category: string; reason: string }>;
+    };
+    staticVerification?: {
+      syntaxParsing: { status: string; filesParsed: number; syntaxErrorCount: number };
+      astStructuralAnalysis: {
+        functionsCount: number;
+        classesCount: number;
+        interfacesCount: number;
+      };
+      localImportExportResolution: { status: string; checkedEdges: number };
+      externalDependencyResolution: {
+        status: string;
+        unresolvedExternalPackages: string[];
+        limitationNote?: string;
+      };
+      typeScriptTypeChecking: {
+        status: string;
+        hasTsConfigInSnapshot: boolean;
+        honestyDisclosure: string;
+      };
+    };
     fileStructure: Array<{ path: string; sizeBytes: number; lineCount: number; language: string }>;
     technologyStack: Array<{ name: string; category: string; confidence: string }>;
     componentStructures: Array<{
@@ -501,6 +544,9 @@ export function UnifiedStudiosView({
     }>;
     isolatedWorkspace: {
       workspaceId: string;
+      sourceManifestHash?: string;
+      baseSnapshotHash?: string;
+      currentSnapshotHash?: string;
       isolationBoundary: {
         virtualRoot: string;
         productionAccessAllowed: boolean;
@@ -511,6 +557,7 @@ export function UnifiedStudiosView({
         targetFilePath: string;
         summary: string;
         unifiedDiff: string;
+        diffHash?: string;
         humanApprovalStatus: string;
       }>;
       generatedTests: Array<{
@@ -585,7 +632,7 @@ export function UnifiedStudiosView({
   } | null>(null);
 
   const [capabilityObjectiveInput, setCapabilityObjectiveInput] = useState<string>(
-    'Audit a TypeScript microservice repository for HMAC timing vulnerabilities, generate an isolated patch, and run regression tests.',
+    'Audit a TypeScript microservice repository for HMAC timing vulnerabilities, generate an isolated patch, and run static verification checks.',
   );
   const [capabilitySelectionResult, setCapabilitySelectionResult] = useState<{
     selectionId: string;
@@ -618,6 +665,7 @@ export function UnifiedStudiosView({
   >('isolated_patch_verification');
   const [ciProposal, setCiProposal] = useState<{
     proposalId: string;
+    workspaceId?: string;
     title: string;
     targetComponent: string;
     currentStage: string;
@@ -625,6 +673,9 @@ export function UnifiedStudiosView({
     identifiedLimitations: string[];
     improvementDesign: string;
     isolatedImplementationDiff: string;
+    diffHash?: string;
+    baseSnapshotHash?: string;
+    targetSnapshotHash?: string;
     testResultsSummary: { command: string; passed: boolean; details: string };
     securityReviewReport: {
       passed: boolean;
@@ -633,11 +684,21 @@ export function UnifiedStudiosView({
     };
     humanApprovalRecord: {
       status: string;
-      approvalToken: string;
+      approvalToken?: string;
+      binding?: {
+        workspaceId: string;
+        proposalId: string;
+        baseSnapshotHash: string;
+        diffHash: string;
+        targetSnapshotHash: string;
+        expiresAt: number;
+      };
     };
     rollbackInformation: {
       canRollback: boolean;
       previousSnapshotHash: string;
+      postIntegrationSnapshotHash?: string;
+      restoredSnapshotHash?: string;
       rollbackInstructions: string;
     };
     knownLimitations: string[];
@@ -647,6 +708,36 @@ export function UnifiedStudiosView({
     engineeringModel: string;
     classificationsSupported: string[];
     v1ApprovedModels: Array<{ providerId: string; modelId: string; role: string }>;
+    storageHealth?: {
+      status: string;
+      survivesProcessRestart: boolean;
+      survivesRedeployment: boolean;
+      warning?: string;
+    };
+    executionProvider?: {
+      providerId: string;
+      operationalStatus: string;
+      sandboxEnvironment: string;
+      explanation: string;
+    };
+    quotaUsage?: {
+      activeWorkspacesCount: number;
+      totalFilesCount: number;
+      totalStorageBytes: number;
+      limits: {
+        maxWorkspacesPerCaller: number;
+        maxFilesPerWorkspace: number;
+        maxStorageBytesPerCaller: number;
+      };
+    };
+    auditTrail?: Array<{
+      auditId: string;
+      timestamp: number;
+      eventType: string;
+      resourceId: string;
+      outcome: string;
+      details: string;
+    }>;
     capabilities: Array<{
       id: string;
       name: string;
@@ -962,24 +1053,22 @@ export function UnifiedStudiosView({
         },
       );
       setE2eDemoReport(data.workflowReport);
+      void loadDevProjects();
       setStudioNotice(
-        `Completed 10-step End-to-End Reverse Engineering & Isolated Patch Verification workflow (${data.workflowReport.reimplementationPackage.deliverables.verificationReport.postPatchTestRun.passedTests}/${data.workflowReport.reimplementationPackage.deliverables.verificationReport.postPatchTestRun.totalTests} post-patch tests passed).`,
+        `Completed 10-step Sample Repository Demonstration (${data.workflowReport.reimplementationPackage.deliverables.verificationReport.postPatchTestRun.passedTests}/${data.workflowReport.reimplementationPackage.deliverables.verificationReport.postPatchTestRun.totalTests} post-patch static AST & contract checks passed).`,
       );
     } catch (err) {
       setStudioError(err instanceof Error ? err.message : 'E2E engineering workflow failed.');
     } finally {
       setEngLoading(false);
     }
-  }, [studioFetchJson]);
+  }, [loadDevProjects, studioFetchJson]);
 
   useEffect(() => {
     if (activeSection === 'development') {
       void loadDevProjects();
-      if (!e2eDemoReport) {
-        void handleRunE2eSampleDemo();
-      }
     }
-  }, [activeSection, e2eDemoReport, handleRunE2eSampleDemo, loadDevProjects]);
+  }, [activeSection, loadDevProjects]);
 
   // Load Learning Studio snapshot
   const loadLearningSnapshot = useCallback(async () => {
@@ -1223,30 +1312,61 @@ export function UnifiedStudiosView({
     }
   };
 
+  const handleZipFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setReZipFileNameInput(file.name);
+    const reader = new FileReader();
+    reader.onload = () => {
+      const resultStr = typeof reader.result === 'string' ? reader.result : '';
+      const base64Part = resultStr.includes(',') ? resultStr.split(',')[1] : resultStr;
+      setReZipBase64Input(base64Part || '');
+    };
+    reader.readAsDataURL(file);
+  };
+
   // Handlers: Reverse Engineering & Autonomous Engineering Intelligence
   const handleRunReverseEngineering = async () => {
     setEngLoading(true);
     setStudioError('');
     try {
+      const payload: Record<string, unknown> = {
+        targetName: reTargetName.trim() || undefined,
+        materialType: reMaterialType,
+        authorizationConfirmed: reAuthConfirmed,
+      };
+
+      if (reMaterialType === 'public_website') {
+        payload.publicWebsiteUrl = rePublicUrlInput.trim() || undefined;
+      } else if (reMaterialType === 'source_repository') {
+        if (reSourceInputMode === 'github_url') {
+          payload.githubRepoUrl = reGithubUrlInput.trim() || undefined;
+          payload.branchOrCommitRef = reGithubRefInput.trim() || undefined;
+        } else if (reSourceInputMode === 'zip_upload') {
+          payload.materialType = 'project_archive';
+          payload.zipArchiveBase64 = reZipBase64Input || undefined;
+          payload.zipArchiveName = reZipFileNameInput || undefined;
+        } else if (reSourceInputMode === 'permitted_sample') {
+          payload.sampleRepoId = 'sample-order-ledger-service';
+        } else {
+          payload.rawSpecificationText = reRawSpecInput.trim() || undefined;
+        }
+      } else {
+        payload.rawSpecificationText = reRawSpecInput.trim() || undefined;
+      }
+
       const data = await studioFetchJson<{ report: NonNullable<typeof reReport> }>(
         '/api/studios/engineering/reverse-engineer',
         {
           method: 'POST',
-          body: JSON.stringify({
-            targetName: reTargetName,
-            materialType: reMaterialType,
-            authorizationConfirmed: reAuthConfirmed,
-            sampleRepoId:
-              reMaterialType === 'source_repository' && !reRawSpecInput.trim()
-                ? 'sample-order-ledger-service'
-                : undefined,
-            publicWebsiteUrl: reMaterialType === 'public_website' ? rePublicUrlInput : undefined,
-            rawSpecificationText: reRawSpecInput.trim() || undefined,
-          }),
+          body: JSON.stringify(payload),
         },
       );
       setReReport(data.report);
-      setStudioNotice(`Completed Reverse Engineering analysis "${data.report.targetName}".`);
+      void loadDevProjects();
+      setStudioNotice(
+        `Completed Reverse Engineering analysis "${data.report.targetName}" (Manifest ${data.report.sourceManifest?.manifestHash.slice(0, 12) || 'verified'}, Completeness: ${data.report.sourceManifest?.ingestionCompleteness || 'complete'}).`,
+      );
     } catch (err) {
       setStudioError(err instanceof Error ? err.message : 'Reverse engineering analysis failed.');
     } finally {
@@ -2728,51 +2848,88 @@ export function UnifiedStudiosView({
         <div className="space-y-5">
           {/* Sub-Navigation Bar for Engineering Intelligence Capabilities */}
           <div
-            className="rounded-xl border p-3 flex flex-wrap items-center justify-between gap-2"
+            className="rounded-xl border p-3 space-y-2.5"
             style={{
               backgroundColor: 'var(--bg-elevated)',
               borderColor: 'var(--border-subtle)',
             }}
           >
-            <div className="flex flex-wrap items-center gap-1.5">
-              {(
-                [
-                  { id: 'e2e_demo', label: '1. End-to-End Sample Repo Workflow' },
-                  { id: 'reverse_engineering', label: '2. Reverse Engineering Analyzer' },
-                  { id: 'product_intelligence', label: '3. Product & Competitor Matrix' },
-                  { id: 'capability_selection', label: '4. Controlled Tool & Capability Selector' },
-                  { id: 'continuous_improvement', label: '5. Continuous Improvement Engine' },
-                  { id: 'capability_honesty', label: '6. Capability Honesty Matrix' },
-                  { id: 'app_sandbox', label: '7. Sandboxed App Builder' },
-                ] as const
-              ).map((tab) => {
-                const active = devSubMode === tab.id;
-                return (
-                  <button
-                    key={tab.id}
-                    type="button"
-                    onClick={() => setDevSubMode(tab.id)}
-                    className="px-3 py-1.5 rounded-lg border text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                    style={{
-                      backgroundColor: active ? 'var(--cta-bg)' : 'var(--bg-input)',
-                      borderColor: active ? 'transparent' : 'var(--border-subtle)',
-                      color: active ? 'var(--cta-text)' : 'var(--text-secondary)',
-                    }}
-                  >
-                    {tab.label}
-                  </button>
-                );
-              })}
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {(
+                  [
+                    { id: 'reverse_engineering', label: '1. Reverse Engineering & Ingestion' },
+                    { id: 'e2e_demo', label: '2. Sample Repo Workflow (Manual)' },
+                    { id: 'product_intelligence', label: '3. Product & Competitor Matrix' },
+                    { id: 'capability_selection', label: '4. Controlled Tool & Capability Selector' },
+                    { id: 'continuous_improvement', label: '5. Continuous Improvement Engine' },
+                    { id: 'capability_honesty', label: '6. Capability Honesty & Audit Trail' },
+                    { id: 'app_sandbox', label: '7. Sandboxed App Builder' },
+                  ] as const
+                ).map((tab) => {
+                  const active = devSubMode === tab.id;
+                  return (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={() => setDevSubMode(tab.id)}
+                      className="px-3 py-1.5 rounded-lg border text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                      style={{
+                        backgroundColor: active ? 'var(--cta-bg)' : 'var(--bg-input)',
+                        borderColor: active ? 'transparent' : 'var(--border-subtle)',
+                        color: active ? 'var(--cta-text)' : 'var(--text-secondary)',
+                      }}
+                    >
+                      {tab.label}
+                    </button>
+                  );
+                })}
+              </div>
+              <span
+                className="font-mono text-[11px] whitespace-nowrap"
+                style={{ color: 'var(--accent-primary)' }}
+              >
+                Engineering Model: Gemini 4 Argon · V1 4-Model Allowlist Enforced
+              </span>
             </div>
-            <span
-              className="font-mono text-[11px] whitespace-nowrap"
-              style={{ color: 'var(--accent-primary)' }}
-            >
-              Engineering Model: Gemini 4 Argon · V1 4-Model Allowlist Enforced
-            </span>
+
+            {capabilityHonestyData && (
+              <div
+                className="pt-2 border-t flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] tabular-nums"
+                style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
+              >
+                <div className="flex flex-wrap items-center gap-3">
+                  <span>
+                    Storage:{' '}
+                    <strong style={{ color: 'var(--text-primary)' }}>
+                      {capabilityHonestyData.storageHealth?.status || 'degraded_ephemeral_local_disk'}
+                    </strong>
+                  </span>
+                  <span>
+                    Untrusted Runtime Exec:{' '}
+                    <strong style={{ color: 'var(--accent-primary)' }}>
+                      {capabilityHonestyData.executionProvider?.operationalStatus || 'Unavailable'} (
+                      {capabilityHonestyData.executionProvider?.sandboxEnvironment || 'none_in_process_blocked'})
+                    </strong>
+                  </span>
+                </div>
+                {capabilityHonestyData.quotaUsage && (
+                  <div className="flex flex-wrap items-center gap-3">
+                    <span>
+                      Workspaces: {capabilityHonestyData.quotaUsage.activeWorkspacesCount}/
+                      {capabilityHonestyData.quotaUsage.limits.maxWorkspacesPerCaller}
+                    </span>
+                    <span>
+                      Storage Used: {(capabilityHonestyData.quotaUsage.totalStorageBytes / 1024).toFixed(1)} KB /{' '}
+                      {(capabilityHonestyData.quotaUsage.limits.maxStorageBytesPerCaller / (1024 * 1024)).toFixed(0)} MB
+                    </span>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
-          {/* 3.1 END-TO-END SAMPLE REPOSITORY DEMONSTRATION (SECTION 10 ACCEPTANCE CRITERIA) */}
+          {/* 3.1 END-TO-END SAMPLE REPOSITORY DEMONSTRATION (MANUAL SAMPLE WORKFLOW) */}
           {devSubMode === 'e2e_demo' && (
             <div className="space-y-4 text-xs">
               <section
@@ -2785,10 +2942,10 @@ export function UnifiedStudiosView({
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div>
                     <h3 className="text-sm font-bold" style={{ color: 'var(--text-primary)' }}>
-                      End-to-End Autonomous Engineering & Reverse Engineering Verification (10-Step Workflow)
+                      End-to-End Sample Repository Verification (10-Step Isolated Workflow)
                     </h3>
                     <p style={{ color: 'var(--text-muted)' }}>
-                      Ingests the permitted MIT sample repository, maps architecture & dependencies, identifies a floating-point cent drift bug and HMAC timing vulnerability, generates isolated patches and unit tests, runs pre/post-patch test verification, and produces an evidence-based engineering report.
+                      Manually runs the 10-step autonomous engineering pipeline on the permitted MIT sample repository (`open-ledger-mini`), creating an isolated workspace clone, identifying floating-point cent drift and HMAC timing defects, generating unified diffs, and performing non-executing 5-stage static AST & contract verification.
                     </p>
                   </div>
                   <div className="flex items-center gap-2">
@@ -2802,7 +2959,7 @@ export function UnifiedStudiosView({
                         color: 'var(--cta-text)',
                       }}
                     >
-                      {engLoading ? 'Running 10-Step Pipeline…' : 'Re-Run 10-Step E2E Verification'}
+                      {engLoading ? 'Running 10-Step Pipeline…' : 'Run 10-Step Sample Verification'}
                     </button>
                     {e2eDemoReport && (
                       <button
@@ -2829,7 +2986,7 @@ export function UnifiedStudiosView({
                                 (p) => `### ${p.targetFilePath}\n\`\`\`diff\n${p.unifiedDiff}\n\`\`\``,
                               ),
                               ``,
-                              `## Post-Patch Test Output`,
+                              `## Post-Patch Static & Contract Verification Output`,
                               `\`\`\`\n${e2eDemoReport.reimplementationPackage.deliverables.verificationReport.postPatchTestRun.stdoutLog}\n\`\`\``,
                             ].join('\n'),
                             updatedAt: Date.now(),
@@ -2847,7 +3004,18 @@ export function UnifiedStudiosView({
                   </div>
                 </div>
 
-                {e2eDemoReport && (
+                {!e2eDemoReport ? (
+                  <div
+                    className="p-4 rounded-lg border font-mono text-[11px]"
+                    style={{
+                      backgroundColor: 'var(--bg-input)',
+                      borderColor: 'var(--border-subtle)',
+                      color: 'var(--text-secondary)',
+                    }}
+                  >
+                    No sample workflow has been auto-triggered. Click &ldquo;Run 10-Step Sample Verification&rdquo; above to inspect the permitted sample repository in an isolated workspace, or use Tab 1 (&ldquo;Reverse Engineering & Ingestion&rdquo;) to ingest a real public GitHub repository, ZIP archive, or pasted codebase.
+                  </div>
+                ) : (
                   <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 pt-2">
                     {/* Left: 10 Steps Checklist & Command Audit Log */}
                     <div className="lg:col-span-6 space-y-3">
@@ -2882,7 +3050,7 @@ export function UnifiedStudiosView({
                       </div>
                     </div>
 
-                    {/* Right: Isolated Patches, Generated Tests & TAP Test Runner Output */}
+                    {/* Right: Isolated Patches & Non-Executing Static AST Verification Output */}
                     <div className="lg:col-span-6 space-y-3">
                       <div className="flex items-center justify-between">
                         <span className="font-bold">
@@ -2959,7 +3127,7 @@ export function UnifiedStudiosView({
                         ))}
                       </div>
 
-                      {/* Test Execution Comparison */}
+                      {/* Non-Executing Static AST & Contract Invariant Comparison */}
                       <div
                         className="p-3 rounded-lg border space-y-2"
                         style={{
@@ -2969,7 +3137,7 @@ export function UnifiedStudiosView({
                       >
                         <div className="flex items-center justify-between font-mono tabular-nums">
                           <span>
-                            Pre-Patch Baseline:{' '}
+                            Pre-Patch Static Invariants:{' '}
                             <strong>
                               {
                                 e2eDemoReport.reimplementationPackage.deliverables.verificationReport
@@ -2980,12 +3148,11 @@ export function UnifiedStudiosView({
                                 e2eDemoReport.reimplementationPackage.deliverables.verificationReport
                                   .prePatchTestRun.totalTests
                               }{' '}
-                              passed
-                            </strong>{' '}
-                            (4 bug reproductions)
+                              satisfied
+                            </strong>
                           </span>
                           <span className="text-emerald-500 font-bold">
-                            Post-Patch:{' '}
+                            Post-Patch Static Invariants:{' '}
                             {
                               e2eDemoReport.reimplementationPackage.deliverables.verificationReport
                                 .postPatchTestRun.passedTests
@@ -2995,7 +3162,7 @@ export function UnifiedStudiosView({
                               e2eDemoReport.reimplementationPackage.deliverables.verificationReport
                                 .postPatchTestRun.totalTests
                             }{' '}
-                            PASSED
+                            SATISFIED (Non-Executing AST)
                           </span>
                         </div>
                         <pre
@@ -3018,7 +3185,7 @@ export function UnifiedStudiosView({
             </div>
           )}
 
-          {/* 3.2 REVERSE ENGINEERING ANALYZER (EPISTEMIC SEPARATION & ARCHITECTURE MAP) */}
+          {/* 3.2 REVERSE ENGINEERING ANALYZER (BOUNDED INGESTION, 5-STAGE STATIC VERIFICATION & EPISTEMIC SEPARATION) */}
           {devSubMode === 'reverse_engineering' && (
             <div className="space-y-4 text-xs">
               <section
@@ -3028,9 +3195,17 @@ export function UnifiedStudiosView({
                   borderColor: 'var(--border-subtle)',
                 }}
               >
-                <h3 className="text-sm font-bold">
-                  Authorized Technical Material & Reverse Engineering Analyzer
-                </h3>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-sm font-bold">
+                      Authorized Technical Material & Bounded Project Ingestion Analyzer
+                    </h3>
+                    <p style={{ color: 'var(--text-muted)' }}>
+                      Ingests public GitHub repositories (pinned to immutable 40-char commit SHA), hardened ZIP archives (metadata-first central-directory validation), pasted source/specs, or authorized public website surfaces. Never silently falls back to the sample repository.
+                    </p>
+                  </div>
+                </div>
+
                 <div className="grid grid-cols-1 md:grid-cols-12 gap-3">
                   <div className="md:col-span-4">
                     <label className="block font-medium mb-1">Material Type</label>
@@ -3044,7 +3219,7 @@ export function UnifiedStudiosView({
                         color: 'var(--text-primary)',
                       }}
                     >
-                      <option value="source_repository">Permitted / User Source-Code Repository</option>
+                      <option value="source_repository">Source-Code Repository (GitHub / ZIP / Paste / Sample)</option>
                       <option value="database_schema">Database Schema (SQL DDL)</option>
                       <option value="api_documentation">API Documentation (OpenAPI / REST)</option>
                       <option value="system_specification">System Specification / Architecture Doc</option>
@@ -3057,6 +3232,7 @@ export function UnifiedStudiosView({
                       type="text"
                       value={reTargetName}
                       onChange={(e) => setReTargetName(e.target.value)}
+                      placeholder="e.g. open-ledger-service"
                       className="w-full px-2.5 py-1.5 rounded-md border"
                       style={{
                         backgroundColor: 'var(--bg-input)',
@@ -3076,14 +3252,148 @@ export function UnifiedStudiosView({
                         color: 'var(--cta-text)',
                       }}
                     >
-                      {engLoading ? 'Analyzing…' : 'Run Reverse Engineering'}
+                      {engLoading ? 'Ingesting & Analyzing…' : 'Ingest & Run Reverse Engineering'}
                     </button>
                   </div>
                 </div>
 
-                {reMaterialType === 'public_website' ? (
+                {reMaterialType === 'source_repository' && (
+                  <div className="space-y-3 pt-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-semibold mr-1">Ingestion Source:</span>
+                      {(
+                        [
+                          { id: 'github_url', label: 'Public GitHub Repository URL' },
+                          { id: 'zip_upload', label: 'Project ZIP Archive (Metadata-Hardened)' },
+                          { id: 'pasted_code', label: 'Pasted Multi-File Source Code' },
+                          { id: 'permitted_sample', label: 'Permitted MIT Sample Repo (Explicit)' },
+                        ] as const
+                      ).map((mode) => (
+                        <button
+                          key={mode.id}
+                          type="button"
+                          onClick={() => setReSourceInputMode(mode.id)}
+                          className="px-2.5 py-1 rounded border text-[11px] font-semibold cursor-pointer"
+                          style={{
+                            backgroundColor:
+                              reSourceInputMode === mode.id ? 'var(--cta-bg)' : 'var(--bg-input)',
+                            borderColor:
+                              reSourceInputMode === mode.id ? 'transparent' : 'var(--border-subtle)',
+                            color:
+                              reSourceInputMode === mode.id
+                                ? 'var(--cta-text)'
+                                : 'var(--text-secondary)',
+                          }}
+                        >
+                          {mode.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    {reSourceInputMode === 'github_url' && (
+                      <div className="grid grid-cols-1 md:grid-cols-12 gap-3">
+                        <div className="md:col-span-8">
+                          <label className="block font-medium mb-1">
+                            Public GitHub Repository URL (Max 400 files, 15 MB total, 512 KB/file)
+                          </label>
+                          <input
+                            type="url"
+                            value={reGithubUrlInput}
+                            onChange={(e) => setReGithubUrlInput(e.target.value)}
+                            placeholder="https://github.com/owner/repository"
+                            className="w-full px-3 py-1.5 rounded-md border font-mono text-[11px]"
+                            style={{
+                              backgroundColor: 'var(--bg-input)',
+                              borderColor: 'var(--border-subtle)',
+                              color: 'var(--text-primary)',
+                            }}
+                          />
+                        </div>
+                        <div className="md:col-span-4">
+                          <label className="block font-medium mb-1">
+                            Optional Branch or Commit SHA Ref
+                          </label>
+                          <input
+                            type="text"
+                            value={reGithubRefInput}
+                            onChange={(e) => setReGithubRefInput(e.target.value)}
+                            placeholder="main or 40-char commit SHA"
+                            className="w-full px-3 py-1.5 rounded-md border font-mono text-[11px]"
+                            style={{
+                              backgroundColor: 'var(--bg-input)',
+                              borderColor: 'var(--border-subtle)',
+                              color: 'var(--text-primary)',
+                            }}
+                          />
+                        </div>
+                      </div>
+                    )}
+
+                    {reSourceInputMode === 'zip_upload' && (
+                      <div
+                        className="p-3 rounded-lg border space-y-2"
+                        style={{
+                          backgroundColor: 'var(--bg-input)',
+                          borderColor: 'var(--border-subtle)',
+                        }}
+                      >
+                        <label className="block font-medium">
+                          Select Project ZIP Archive (Max 10 MB compressed, 25 MB uncompressed, 400 entries, ≤20x expansion ratio)
+                        </label>
+                        <input
+                          type="file"
+                          accept=".zip,application/zip"
+                          onChange={(e) => void handleZipFileSelect(e)}
+                          className="block w-full text-xs cursor-pointer"
+                        />
+                        {reZipFileNameInput && (
+                          <div className="font-mono text-[11px]" style={{ color: 'var(--accent-primary)' }}>
+                            Staged Archive: {reZipFileNameInput} ({Math.round((reZipBase64Input.length * 3) / 4 / 1024)} KB)
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {reSourceInputMode === 'pasted_code' && (
+                      <div>
+                        <label className="block font-medium mb-1">
+                          Pasted Source Code (Supports multi-file `// === FILE: path/to/file.ts ===` markers)
+                        </label>
+                        <textarea
+                          rows={4}
+                          value={reRawSpecInput}
+                          onChange={(e) => setReRawSpecInput(e.target.value)}
+                          placeholder="// === FILE: src/index.ts ===&#10;export function computeTotal(items: number[]) { return items.reduce((a, b) => a + b, 0); }"
+                          className="w-full px-3 py-1.5 rounded-md border font-mono text-[11px]"
+                          style={{
+                            backgroundColor: 'var(--bg-input)',
+                            borderColor: 'var(--border-subtle)',
+                            color: 'var(--text-primary)',
+                          }}
+                        />
+                      </div>
+                    )}
+
+                    {reSourceInputMode === 'permitted_sample' && (
+                      <div
+                        className="p-2.5 rounded-md border font-mono text-[11px]"
+                        style={{
+                          backgroundColor: 'var(--bg-input)',
+                          borderColor: 'var(--border-subtle)',
+                          color: 'var(--text-secondary)',
+                        }}
+                      >
+                        Explicitly selected Permitted MIT Sample Repository (`open-ledger-mini`, 4 files).
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {reMaterialType === 'public_website' && (
                   <div>
-                    <label className="block font-medium mb-1">Authorized Public Website URL</label>
+                    <label className="block font-medium mb-1">
+                      Authorized Public Website URL (SSRF-hardened; loopback & RFC1918 private IPs blocked)
+                    </label>
                     <input
                       type="url"
                       value={rePublicUrlInput}
@@ -3097,16 +3407,18 @@ export function UnifiedStudiosView({
                       }}
                     />
                   </div>
-                ) : (
+                )}
+
+                {reMaterialType !== 'source_repository' && reMaterialType !== 'public_website' && (
                   <div>
                     <label className="block font-medium mb-1">
-                      Optional Source / Schema / OpenAPI Snippet (Leave blank to inspect Permitted Sample Repository)
+                      Authorized SQL Schema / OpenAPI Specification / Architecture Document Content (Required)
                     </label>
                     <textarea
-                      rows={2}
+                      rows={4}
                       value={reRawSpecInput}
                       onChange={(e) => setReRawSpecInput(e.target.value)}
-                      placeholder="Paste authorized source code, SQL CREATE TABLE statements, or OpenAPI YAML…"
+                      placeholder="Paste authorized SQL CREATE TABLE statements, OpenAPI YAML/JSON, or system specification…"
                       className="w-full px-3 py-1.5 rounded-md border font-mono text-[11px]"
                       style={{
                         backgroundColor: 'var(--bg-input)',
@@ -3129,48 +3441,9 @@ export function UnifiedStudiosView({
                 </label>
 
                 {reReport && (
-                  <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 pt-3 border-t" style={{ borderColor: 'var(--border-subtle)' }}>
-                    <div className="lg:col-span-6 space-y-3">
-                      <div className="font-bold">Architecture Diagram & Component Mapping</div>
-                      <pre
-                        className="p-3 rounded-lg border font-mono text-[11px] overflow-x-auto"
-                        style={{
-                          backgroundColor: 'var(--bg-input)',
-                          borderColor: 'var(--border-subtle)',
-                        }}
-                      >
-                        {reReport.dependencyGraph.asciiArchitectureDiagram}
-                      </pre>
-                      <div className="space-y-1.5">
-                        <div className="font-bold">Security Weaknesses & Improvement Findings</div>
-                        {[...reReport.securityWeaknesses, ...reReport.bugsAndImprovementOpportunities].map(
-                          (f) => (
-                            <div
-                              key={f.findingId}
-                              className="p-2.5 rounded-lg border space-y-1"
-                              style={{
-                                backgroundColor: 'var(--bg-input)',
-                                borderColor: 'var(--border-subtle)',
-                              }}
-                            >
-                              <div className="flex items-center justify-between">
-                                <span className="font-semibold">{f.title}</span>
-                                <span className="font-mono text-[10.5px] uppercase text-amber-500">
-                                  {f.severity} · {f.filePath}
-                                </span>
-                              </div>
-                              <p style={{ color: 'var(--text-secondary)' }}>{f.verifiedObservation}</p>
-                              <p className="font-mono text-[11px]" style={{ color: 'var(--accent-primary)' }}>
-                                Fix: {f.recommendedFix}
-                              </p>
-                            </div>
-                          ),
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="lg:col-span-6 space-y-3">
-                      <div className="font-bold">Epistemic Separation (Verified vs. Inferred vs. Unknown)</div>
+                  <div className="space-y-4 pt-3 border-t" style={{ borderColor: 'var(--border-subtle)' }}>
+                    {/* Source Manifest & Ingestion Completeness Ledger */}
+                    {reReport.sourceManifest && (
                       <div
                         className="p-3 rounded-lg border space-y-2"
                         style={{
@@ -3178,26 +3451,189 @@ export function UnifiedStudiosView({
                           borderColor: 'var(--border-subtle)',
                         }}
                       >
-                        <div className="font-semibold text-emerald-500">1. Verified Observations</div>
-                        <ul className="list-disc list-inside space-y-1" style={{ color: 'var(--text-secondary)' }}>
-                          {reReport.epistemicSeparation.verifiedObservations.map((v, i) => (
-                            <li key={i}>{v}</li>
-                          ))}
-                        </ul>
-                        <div className="font-semibold text-amber-500 pt-1">2. Inferred Architectural Hypotheses</div>
-                        <ul className="list-disc list-inside space-y-1" style={{ color: 'var(--text-secondary)' }}>
-                          {reReport.epistemicSeparation.inferredHypotheses.map((h, i) => (
-                            <li key={i}>{h}</li>
-                          ))}
-                        </ul>
-                        <div className="font-semibold text-sky-400 pt-1">
-                          3. Unknown / Inaccessible Implementation Details (Never Fabricated)
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="font-bold">
+                            Ingested Source Manifest (SHA-256:{' '}
+                            <span className="font-mono text-[11px]" style={{ color: 'var(--accent-primary)' }}>
+                              {reReport.sourceManifest.manifestHash.slice(0, 16)}…
+                            </span>
+                            )
+                          </div>
+                          <div className="flex flex-wrap items-center gap-3 font-mono text-[11px] tabular-nums">
+                            <span>
+                              Kind: <strong>{reReport.sourceManifest.sourceKind}</strong>
+                            </span>
+                            {reReport.sourceManifest.githubProvenance?.resolvedCommitSha && (
+                              <span>
+                                Commit SHA:{' '}
+                                <strong>
+                                  {reReport.sourceManifest.githubProvenance.resolvedCommitSha.slice(0, 12)}
+                                </strong>
+                              </span>
+                            )}
+                            <span>
+                              Files: <strong>{reReport.fileStructure.length}</strong>
+                            </span>
+                            <span
+                              className={
+                                reReport.sourceManifest.ingestionCompleteness === 'complete'
+                                  ? 'text-emerald-500 font-bold'
+                                  : 'text-amber-500 font-bold'
+                              }
+                            >
+                              Completeness: {reReport.sourceManifest.ingestionCompleteness.toUpperCase()}
+                            </span>
+                          </div>
                         </div>
-                        <ul className="list-disc list-inside space-y-1" style={{ color: 'var(--text-secondary)' }}>
-                          {reReport.epistemicSeparation.unknownImplementationDetails.map((u, i) => (
-                            <li key={i}>{u}</li>
-                          ))}
-                        </ul>
+
+                        {reReport.sourceManifest.omittedOrExcludedFiles &&
+                          reReport.sourceManifest.omittedOrExcludedFiles.length > 0 && (
+                            <div className="space-y-1 pt-1">
+                              <div className="font-semibold text-amber-500">
+                                Omitted / Unsupported / Excluded Files ({reReport.sourceManifest.omittedOrExcludedFiles.length}):
+                              </div>
+                              <div className="max-h-[110px] overflow-y-auto font-mono text-[10.5px] space-y-0.5">
+                                {reReport.sourceManifest.omittedOrExcludedFiles.map((om, idx) => (
+                                  <div key={idx} style={{ color: 'var(--text-muted)' }}>
+                                    • {om.path} — [{om.category}] {om.reason}
+                                  </div>
+                                ))}
+                              </div>
+                            </div>
+                          )}
+                      </div>
+                    )}
+
+                    {/* Granular 5-Stage Static Verification Breakdown */}
+                    {reReport.staticVerification && (
+                      <div
+                        className="p-3 rounded-lg border space-y-2"
+                        style={{
+                          backgroundColor: 'var(--bg-input)',
+                          borderColor: 'var(--border-subtle)',
+                        }}
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-bold">Granular 5-Stage Static Verification (TypeScript Compiler AST)</span>
+                          <span className="font-mono text-[11px]" style={{ color: 'var(--accent-primary)' }}>
+                            Runtime Execution: {capabilityHonestyData?.executionProvider?.operationalStatus || 'Unavailable'}
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-1 md:grid-cols-5 gap-2 font-mono text-[11px]">
+                          <div className="p-2 rounded border" style={{ borderColor: 'var(--border-subtle)' }}>
+                            <div className="font-bold">1. Syntax Parsing</div>
+                            <div>Status: {reReport.staticVerification.syntaxParsing.status}</div>
+                            <div style={{ color: 'var(--text-muted)' }}>
+                              Parsed: {reReport.staticVerification.syntaxParsing.filesParsed} files (
+                              {reReport.staticVerification.syntaxParsing.syntaxErrorCount} errors)
+                            </div>
+                          </div>
+                          <div className="p-2 rounded border" style={{ borderColor: 'var(--border-subtle)' }}>
+                            <div className="font-bold">2. AST Structure</div>
+                            <div>Status: completed</div>
+                            <div style={{ color: 'var(--text-muted)' }}>
+                              Funcs: {reReport.staticVerification.astStructuralAnalysis.functionsCount} ·
+                              Classes: {reReport.staticVerification.astStructuralAnalysis.classesCount}
+                            </div>
+                          </div>
+                          <div className="p-2 rounded border" style={{ borderColor: 'var(--border-subtle)' }}>
+                            <div className="font-bold">3. Local Graph</div>
+                            <div>Status: {reReport.staticVerification.localImportExportResolution.status}</div>
+                            <div style={{ color: 'var(--text-muted)' }}>
+                              Checked Edges: {reReport.staticVerification.localImportExportResolution.checkedEdges}
+                            </div>
+                          </div>
+                          <div className="p-2 rounded border" style={{ borderColor: 'var(--border-subtle)' }}>
+                            <div className="font-bold">4. External Deps</div>
+                            <div>Status: {reReport.staticVerification.externalDependencyResolution.status}</div>
+                            <div style={{ color: 'var(--text-muted)' }}>
+                              Unbundled: {reReport.staticVerification.externalDependencyResolution.unresolvedExternalPackages.length}
+                            </div>
+                          </div>
+                          <div className="p-2 rounded border" style={{ borderColor: 'var(--border-subtle)' }}>
+                            <div className="font-bold">5. Type Checking</div>
+                            <div>Status: {reReport.staticVerification.typeScriptTypeChecking.status}</div>
+                            <div style={{ color: 'var(--text-muted)' }}>
+                              tsconfig: {reReport.staticVerification.typeScriptTypeChecking.hasTsConfigInSnapshot ? 'present' : 'absent'}
+                            </div>
+                          </div>
+                        </div>
+                        <div className="font-mono text-[10.5px]" style={{ color: 'var(--text-muted)' }}>
+                          Honesty Disclosure: {reReport.staticVerification.typeScriptTypeChecking.honestyDisclosure}
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+                      <div className="lg:col-span-6 space-y-3">
+                        <div className="font-bold">Architecture Diagram & Component Mapping</div>
+                        <pre
+                          className="p-3 rounded-lg border font-mono text-[11px] overflow-x-auto"
+                          style={{
+                            backgroundColor: 'var(--bg-input)',
+                            borderColor: 'var(--border-subtle)',
+                          }}
+                        >
+                          {reReport.dependencyGraph.asciiArchitectureDiagram}
+                        </pre>
+                        <div className="space-y-1.5">
+                          <div className="font-bold">Security Weaknesses & Improvement Findings</div>
+                          {[...reReport.securityWeaknesses, ...reReport.bugsAndImprovementOpportunities].map(
+                            (f) => (
+                              <div
+                                key={f.findingId}
+                                className="p-2.5 rounded-lg border space-y-1"
+                                style={{
+                                  backgroundColor: 'var(--bg-input)',
+                                  borderColor: 'var(--border-subtle)',
+                                }}
+                              >
+                                <div className="flex items-center justify-between">
+                                  <span className="font-semibold">{f.title}</span>
+                                  <span className="font-mono text-[10.5px] uppercase text-amber-500">
+                                    {f.severity} · {f.filePath}
+                                  </span>
+                                </div>
+                                <p style={{ color: 'var(--text-secondary)' }}>{f.verifiedObservation}</p>
+                                <p className="font-mono text-[11px]" style={{ color: 'var(--accent-primary)' }}>
+                                  Fix: {f.recommendedFix}
+                                </p>
+                              </div>
+                            ),
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="lg:col-span-6 space-y-3">
+                        <div className="font-bold">Epistemic Separation (Verified vs. Inferred vs. Unknown)</div>
+                        <div
+                          className="p-3 rounded-lg border space-y-2"
+                          style={{
+                            backgroundColor: 'var(--bg-input)',
+                            borderColor: 'var(--border-subtle)',
+                          }}
+                        >
+                          <div className="font-semibold text-emerald-500">1. Verified Observations</div>
+                          <ul className="list-disc list-inside space-y-1" style={{ color: 'var(--text-secondary)' }}>
+                            {reReport.epistemicSeparation.verifiedObservations.map((v, i) => (
+                              <li key={i}>{v}</li>
+                            ))}
+                          </ul>
+                          <div className="font-semibold text-amber-500 pt-1">2. Inferred Architectural Hypotheses</div>
+                          <ul className="list-disc list-inside space-y-1" style={{ color: 'var(--text-secondary)' }}>
+                            {reReport.epistemicSeparation.inferredHypotheses.map((h, i) => (
+                              <li key={i}>{h}</li>
+                            ))}
+                          </ul>
+                          <div className="font-semibold text-sky-400 pt-1">
+                            3. Unknown / Inaccessible Implementation Details (Never Fabricated)
+                          </div>
+                          <ul className="list-disc list-inside space-y-1" style={{ color: 'var(--text-secondary)' }}>
+                            {reReport.epistemicSeparation.unknownImplementationDetails.map((u, i) => (
+                              <li key={i}>{u}</li>
+                            ))}
+                          </ul>
+                        </div>
                       </div>
                     </div>
                   </div>
@@ -3380,7 +3816,7 @@ export function UnifiedStudiosView({
             </section>
           )}
 
-          {/* 3.5 CONTINUOUS IMPROVEMENT ENGINE (9-STAGE WORKFLOW WITH HUMAN APPROVAL GATE) */}
+          {/* 3.5 CONTINUOUS IMPROVEMENT ENGINE (9-STAGE WORKFLOW WITH 7-TUPLE HUMAN APPROVAL GATE) */}
           {devSubMode === 'continuous_improvement' && (
             <section
               className="rounded-xl border p-4 space-y-3 text-xs"
@@ -3392,10 +3828,10 @@ export function UnifiedStudiosView({
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h3 className="text-sm font-bold">
-                    Continuous Improvement Engine (OBSERVE → … → HUMAN APPROVAL → INTEGRATE)
+                    Continuous Improvement Engine (OBSERVE → … → 7-TUPLE HUMAN APPROVAL → ISOLATED INTEGRATE)
                   </h3>
                   <p style={{ color: 'var(--text-muted)' }}>
-                    Audits ULTRON implementation in isolation, generates diffs and tests, runs security review, and pauses at mandatory HUMAN_APPROVAL with rollback snapshots.
+                    Audits the isolated engineering workspace, generates diffs and tests, binds a single-use cryptographic approval token to the 7-tuple (caller, workspace, proposal, baseSnapshotHash, diffHash, targetSnapshotHash, expiry), and integrates/rolls back exclusively inside the isolated workspace.
                   </p>
                 </div>
                 <div className="flex items-center gap-2">
@@ -3460,9 +3896,9 @@ export function UnifiedStudiosView({
                     </div>
                   </div>
                   <div className="lg:col-span-6 space-y-2.5">
-                    <div className="font-bold">Isolated Diff, Rollback Snapshot & Human Approval Gate</div>
+                    <div className="font-bold">Isolated Diff, 7-Tuple Cryptographic Binding & Rollback</div>
                     <pre
-                      className="p-2.5 rounded border font-mono text-[10.5px] overflow-x-auto"
+                      className="p-2.5 rounded border font-mono text-[10.5px] overflow-x-auto max-h-[180px]"
                       style={{
                         backgroundColor: 'var(--bg-input)',
                         borderColor: 'var(--border-subtle)',
@@ -3470,9 +3906,62 @@ export function UnifiedStudiosView({
                     >
                       {ciProposal.isolatedImplementationDiff}
                     </pre>
-                    <div className="font-mono text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                      Rollback Snapshot Hash: {ciProposal.rollbackInformation.previousSnapshotHash} · Approval Status:{' '}
-                      {ciProposal.humanApprovalRecord.status}
+                    <div
+                      className="p-2.5 rounded border font-mono text-[10.5px] space-y-1"
+                      style={{
+                        backgroundColor: 'var(--bg-input)',
+                        borderColor: 'var(--border-subtle)',
+                        color: 'var(--text-secondary)',
+                      }}
+                    >
+                      <div>
+                        Isolated Workspace ID: <strong>{ciProposal.workspaceId || 'isolated_ws'}</strong> (Production Source Write: Blocked)
+                      </div>
+                      <div>
+                        Base Snapshot SHA-256:{' '}
+                        <strong>
+                          {(
+                            ciProposal.humanApprovalRecord.binding?.baseSnapshotHash ||
+                            ciProposal.baseSnapshotHash ||
+                            ciProposal.rollbackInformation.previousSnapshotHash
+                          ).slice(0, 20)}
+                          …
+                        </strong>
+                      </div>
+                      {(ciProposal.humanApprovalRecord.binding?.diffHash || ciProposal.diffHash) && (
+                        <div>
+                          Exact Diff SHA-256:{' '}
+                          <strong>
+                            {(ciProposal.humanApprovalRecord.binding?.diffHash || ciProposal.diffHash || '').slice(
+                              0,
+                              20,
+                            )}
+                            …
+                          </strong>
+                        </div>
+                      )}
+                      {(ciProposal.humanApprovalRecord.binding?.targetSnapshotHash ||
+                        ciProposal.targetSnapshotHash) && (
+                        <div>
+                          Target Snapshot SHA-256:{' '}
+                          <strong>
+                            {(
+                              ciProposal.humanApprovalRecord.binding?.targetSnapshotHash ||
+                              ciProposal.targetSnapshotHash ||
+                              ''
+                            ).slice(0, 20)}
+                            …
+                          </strong>
+                        </div>
+                      )}
+                      <div>
+                        Approval Status: <strong style={{ color: 'var(--accent-primary)' }}>{ciProposal.humanApprovalRecord.status}</strong>
+                        {ciProposal.rollbackInformation.restoredSnapshotHash && (
+                          <span className="text-emerald-500 ml-2">
+                            · Rollback Verified (Restored SHA-256: {ciProposal.rollbackInformation.restoredSnapshotHash.slice(0, 12)}…)
+                          </span>
+                        )}
+                      </div>
                     </div>
                     <div className="flex flex-wrap gap-2">
                       <button
@@ -3485,7 +3974,7 @@ export function UnifiedStudiosView({
                           color: 'var(--cta-text)',
                         }}
                       >
-                        Human Approve & Integrate
+                        Human Approve & Integrate (Isolated Workspace)
                       </button>
                       <button
                         type="button"
@@ -3509,7 +3998,7 @@ export function UnifiedStudiosView({
                           color: 'var(--accent-primary)',
                         }}
                       >
-                        Rollback to Snapshot
+                        Rollback Files to Base Snapshot
                       </button>
                     </div>
                   </div>
@@ -3518,10 +4007,10 @@ export function UnifiedStudiosView({
             </section>
           )}
 
-          {/* 3.6 CAPABILITY HONESTY MATRIX (SECTION 7 CLASSIFICATIONS) */}
+          {/* 3.6 CAPABILITY HONESTY MATRIX & SECRET-FREE AUDIT TRAIL (SECTION 7 CLASSIFICATIONS) */}
           {devSubMode === 'capability_honesty' && capabilityHonestyData && (
             <section
-              className="rounded-xl border p-4 space-y-3 text-xs"
+              className="rounded-xl border p-4 space-y-4 text-xs"
               style={{
                 backgroundColor: 'var(--bg-elevated)',
                 borderColor: 'var(--border-subtle)',
@@ -3529,12 +4018,31 @@ export function UnifiedStudiosView({
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h3 className="text-sm font-bold">
-                  ULTRON Capability Honesty Registry (Actual Operational Status)
+                  ULTRON Capability Honesty Registry & Secret-Free Engineering Audit Trail
                 </h3>
                 <span className="font-mono text-[11px]" style={{ color: 'var(--accent-primary)' }}>
                   Classifications: {capabilityHonestyData.classificationsSupported.join(' · ')}
                 </span>
               </div>
+
+              {capabilityHonestyData.storageHealth && (
+                <div
+                  className="p-3 rounded-lg border space-y-1 font-mono text-[11px]"
+                  style={{
+                    backgroundColor: 'var(--bg-input)',
+                    borderColor: 'var(--border-subtle)',
+                  }}
+                >
+                  <div className="font-bold">
+                    Storage Adapter Classification: {capabilityHonestyData.storageHealth.status}
+                  </div>
+                  <div style={{ color: 'var(--text-secondary)' }}>
+                    {capabilityHonestyData.storageHealth.warning ||
+                      'Verified persistent volume attached; engineering state survives container restarts and redeployments.'}
+                  </div>
+                </div>
+              )}
+
               <div className="overflow-x-auto">
                 <table className="w-full text-left border-collapse">
                   <thead>
@@ -3567,6 +4075,36 @@ export function UnifiedStudiosView({
                   </tbody>
                 </table>
               </div>
+
+              {capabilityHonestyData.auditTrail && capabilityHonestyData.auditTrail.length > 0 && (
+                <div className="space-y-2 pt-2 border-t" style={{ borderColor: 'var(--border-subtle)' }}>
+                  <div className="font-bold">
+                    Append-Only Engineering Audit Trail (Secrets & Approval Tokens Scrubbed)
+                  </div>
+                  <div className="max-h-[200px] overflow-y-auto space-y-1 font-mono text-[10.5px]">
+                    {capabilityHonestyData.auditTrail.slice(0, 25).map((entry) => (
+                      <div
+                        key={entry.auditId}
+                        className="p-2 rounded border flex flex-wrap items-center justify-between gap-2"
+                        style={{
+                          backgroundColor: 'var(--bg-input)',
+                          borderColor: 'var(--border-subtle)',
+                        }}
+                      >
+                        <div>
+                          <span className="font-bold" style={{ color: 'var(--accent-primary)' }}>
+                            [{entry.eventType}]
+                          </span>{' '}
+                          <span>{entry.details}</span>
+                        </div>
+                        <div style={{ color: 'var(--text-muted)' }}>
+                          {entry.outcome.toUpperCase()} · {new Date(entry.timestamp).toISOString()}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
             </section>
           )}
 

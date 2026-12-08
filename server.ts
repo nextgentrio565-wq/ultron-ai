@@ -114,8 +114,10 @@ import {
   createIsolatedEngineeringWorkspaceFromAnalysis,
   EngineeringValidationError,
   generateProductIntelligenceComparison,
+  getCallerQuotaUsage,
   getCapabilityHonestyMatrix,
   listContinuousImprovementProposals,
+  listEngineeringAuditTrail,
   listIsolatedWorkspaces,
   listReverseEngineeringAnalyses,
   PERMITTED_SAMPLE_REPOSITORIES,
@@ -3402,6 +3404,8 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
     res.json({
       ok: true,
       ...matrix,
+      quotaUsage: getCallerQuotaUsage(gate.caller.key),
+      auditTrail: listEngineeringAuditTrail(gate.caller.key),
       sampleRepositories: PERMITTED_SAMPLE_REPOSITORIES.map((r) => ({
         repoId: r.repoId,
         name: r.name,
@@ -3456,6 +3460,20 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
         authorizationConfirmed: req.body?.authorizationConfirmed === true,
         sampleRepoId:
           typeof req.body?.sampleRepoId === 'string' ? req.body.sampleRepoId.trim() : undefined,
+        githubRepoUrl:
+          typeof req.body?.githubRepoUrl === 'string' ? req.body.githubRepoUrl.trim() : undefined,
+        branchOrCommitRef:
+          typeof req.body?.branchOrCommitRef === 'string'
+            ? req.body.branchOrCommitRef.trim()
+            : undefined,
+        zipArchiveBase64:
+          typeof req.body?.zipArchiveBase64 === 'string'
+            ? req.body.zipArchiveBase64.trim()
+            : undefined,
+        zipArchiveName:
+          typeof req.body?.zipArchiveName === 'string'
+            ? req.body.zipArchiveName.trim()
+            : undefined,
         files: Array.isArray(req.body?.files) ? req.body.files : undefined,
         publicWebsiteUrl:
           typeof req.body?.publicWebsiteUrl === 'string' ? req.body.publicWebsiteUrl : undefined,
@@ -3501,7 +3519,6 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
       const outcome = createIsolatedEngineeringWorkspaceFromAnalysis({
         callerKey: gate.caller.key,
         analysisId,
-        sourceFiles: Array.isArray(req.body?.sourceFiles) ? req.body.sourceFiles : undefined,
       });
       res.json({ ok: true, ...outcome });
     } catch (err) {
@@ -3610,8 +3627,13 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
         rawFocus === 'isolated_patch_verification'
           ? rawFocus
           : undefined;
+      const workspaceId =
+        typeof req.body?.workspaceId === 'string' && req.body.workspaceId.trim()
+          ? req.body.workspaceId.trim()
+          : undefined;
       const proposal = runContinuousImprovementAudit({
         callerKey: gate.caller.key,
+        workspaceId,
         focusArea,
       });
       res.json({ ok: true, proposal });
@@ -3636,7 +3658,7 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
       try {
         const decision: 'approve' | 'reject' =
           req.body?.decision === 'reject' ? 'reject' : 'approve';
-        const proposal = approveOrRejectContinuousImprovement({
+        const proposal = await approveOrRejectContinuousImprovement({
           callerKey: gate.caller.key,
           proposalId: req.params.proposalId,
           decision,
