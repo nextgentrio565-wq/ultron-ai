@@ -109,6 +109,24 @@ import {
   VERIFIED_HISTORICAL_DATASETS,
 } from './server/studiosService.ts';
 import {
+  analyzeAuthorizedTechnicalMaterial,
+  approveOrRejectContinuousImprovement,
+  createIsolatedEngineeringWorkspaceFromAnalysis,
+  EngineeringValidationError,
+  generateProductIntelligenceComparison,
+  getCapabilityHonestyMatrix,
+  listContinuousImprovementProposals,
+  listIsolatedWorkspaces,
+  listReverseEngineeringAnalyses,
+  PERMITTED_SAMPLE_REPOSITORIES,
+  type ReverseEngineeringMaterialType,
+  reviewIsolatedWorkspacePatch,
+  rollbackContinuousImprovementProposal,
+  runContinuousImprovementAudit,
+  runDynamicCapabilitySelection,
+  runEndToEndSampleRepositoryDemonstration,
+} from './server/engineeringIntelligence.ts';
+import {
   analyzeSkillInjectionRisk,
   safeFetchText,
   sanitizeMarkdownSkill,
@@ -2754,6 +2772,13 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
       });
       return;
     }
+    if (err instanceof EngineeringValidationError) {
+      res.status(err.httpStatus).json({
+        error: err.message,
+        code: err.code,
+      });
+      return;
+    }
     res.status(400).json({
       error: sanitizeFriendlyError(err),
       code: 'STUDIO_REQUEST_ERROR',
@@ -3357,6 +3382,321 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
 
     const account = resetPaperTradingAccount(gate.caller.key);
     res.json({ ok: true, account });
+  }));
+
+  // ==========================================================================
+  // 6. REVERSE ENGINEERING, AUTONOMOUS ENGINEERING & CONTINUOUS IMPROVEMENT
+  // ==========================================================================
+
+  app.get('/api/studios/engineering/capabilities', asyncHandler(async (req, res) => {
+    const gate = await enforceEndpointGate(
+      req,
+      res,
+      'studios-engineering',
+      60,
+      'Engineering Studio rate limit reached. Please wait a moment.',
+    );
+    if (!gate) return;
+
+    const matrix = getCapabilityHonestyMatrix();
+    res.json({
+      ok: true,
+      ...matrix,
+      sampleRepositories: PERMITTED_SAMPLE_REPOSITORIES.map((r) => ({
+        repoId: r.repoId,
+        name: r.name,
+        license: r.license,
+        authorizationScope: r.authorizationScope,
+        description: r.description,
+        fileCount: r.files.length,
+      })),
+      recentAnalyses: listReverseEngineeringAnalyses(gate.caller.key),
+      isolatedWorkspaces: listIsolatedWorkspaces(gate.caller.key),
+      improvementProposals: listContinuousImprovementProposals(gate.caller.key),
+    });
+  }));
+
+  app.post('/api/studios/engineering/reverse-engineer', jsonChat, asyncHandler(async (req, res) => {
+    const gate = await enforceEndpointGate(
+      req,
+      res,
+      'studios-engineering',
+      25,
+      'Reverse engineering rate limit reached. Please wait a moment.',
+    );
+    if (!gate) return;
+
+    const guard = createRequestAbortGuard(res, timeouts.fetchUrlMs);
+    try {
+      const rawType =
+        typeof req.body?.materialType === 'string' ? req.body.materialType.trim() : 'source_repository';
+      const allowedMaterialTypes = new Set<ReverseEngineeringMaterialType>([
+        'public_website',
+        'source_repository',
+        'project_archive',
+        'source_files',
+        'api_documentation',
+        'product_interface',
+        'screenshot',
+        'system_specification',
+        'database_schema',
+        'architecture_diagram',
+        'technical_document',
+      ]);
+      const materialType: ReverseEngineeringMaterialType = allowedMaterialTypes.has(
+        rawType as ReverseEngineeringMaterialType,
+      )
+        ? (rawType as ReverseEngineeringMaterialType)
+        : 'source_repository';
+
+      const report = await analyzeAuthorizedTechnicalMaterial({
+        callerKey: gate.caller.key,
+        targetName: typeof req.body?.targetName === 'string' ? req.body.targetName : undefined,
+        materialType,
+        authorizationConfirmed: req.body?.authorizationConfirmed === true,
+        sampleRepoId:
+          typeof req.body?.sampleRepoId === 'string' ? req.body.sampleRepoId.trim() : undefined,
+        files: Array.isArray(req.body?.files) ? req.body.files : undefined,
+        publicWebsiteUrl:
+          typeof req.body?.publicWebsiteUrl === 'string' ? req.body.publicWebsiteUrl : undefined,
+        rawSpecificationText:
+          typeof req.body?.rawSpecificationText === 'string'
+            ? req.body.rawSpecificationText
+            : undefined,
+        fetchTextFn: deps.safeFetchText,
+        signal: guard.signal,
+      });
+
+      if (!guard.clientAborted() && !res.headersSent) {
+        res.json({ ok: true, report });
+      }
+    } catch (err) {
+      if (guard.clientAborted()) return;
+      handleStudioApiError(res, err);
+    } finally {
+      guard.cleanup();
+    }
+  }));
+
+  app.post('/api/studios/engineering/reimplement', jsonChat, asyncHandler(async (req, res) => {
+    const gate = await enforceEndpointGate(
+      req,
+      res,
+      'studios-engineering',
+      25,
+      'Engineering reimplementation rate limit reached. Please wait a moment.',
+    );
+    if (!gate) return;
+
+    try {
+      const analysisId =
+        typeof req.body?.analysisId === 'string' ? req.body.analysisId.trim() : '';
+      if (!analysisId) {
+        res.status(400).json({
+          error: 'analysisId is required to create an isolated reimplementation workspace.',
+          code: 'ANALYSIS_ID_REQUIRED',
+        });
+        return;
+      }
+      const outcome = createIsolatedEngineeringWorkspaceFromAnalysis({
+        callerKey: gate.caller.key,
+        analysisId,
+        sourceFiles: Array.isArray(req.body?.sourceFiles) ? req.body.sourceFiles : undefined,
+      });
+      res.json({ ok: true, ...outcome });
+    } catch (err) {
+      handleStudioApiError(res, err);
+    }
+  }));
+
+  app.post(
+    '/api/studios/engineering/workspaces/:workspaceId/patches/:patchId/review',
+    jsonSmall,
+    asyncHandler(async (req, res) => {
+      const gate = await enforceEndpointGate(
+        req,
+        res,
+        'studios-engineering',
+        30,
+        'Patch review rate limit reached. Please wait a moment.',
+      );
+      if (!gate) return;
+
+      try {
+        const decision: 'approved' | 'rejected' =
+          req.body?.decision === 'rejected' ? 'rejected' : 'approved';
+        const workspace = reviewIsolatedWorkspacePatch({
+          callerKey: gate.caller.key,
+          workspaceId: req.params.workspaceId,
+          patchId: req.params.patchId,
+          decision,
+        });
+        res.json({ ok: true, workspace });
+      } catch (err) {
+        handleStudioApiError(res, err);
+      }
+    }),
+  );
+
+  app.post('/api/studios/engineering/product-intelligence', jsonSmall, asyncHandler(async (req, res) => {
+    const gate = await enforceEndpointGate(
+      req,
+      res,
+      'studios-engineering',
+      30,
+      'Product intelligence rate limit reached. Please wait a moment.',
+    );
+    if (!gate) return;
+
+    try {
+      const matrix = generateProductIntelligenceComparison({
+        productIds: Array.isArray(req.body?.productIds) ? req.body.productIds : undefined,
+        observationDateIso:
+          typeof req.body?.observationDateIso === 'string'
+            ? req.body.observationDateIso
+            : undefined,
+      });
+      res.json({ ok: true, matrix });
+    } catch (err) {
+      handleStudioApiError(res, err);
+    }
+  }));
+
+  app.post('/api/studios/engineering/capability-selection', jsonSmall, asyncHandler(async (req, res) => {
+    const gate = await enforceEndpointGate(
+      req,
+      res,
+      'studios-engineering',
+      25,
+      'Dynamic capability selection rate limit reached. Please wait a moment.',
+    );
+    if (!gate) return;
+
+    const guard = createRequestAbortGuard(res, timeouts.chatNormalMs);
+    try {
+      const selection = await runDynamicCapabilitySelection({
+        callerKey: gate.caller.key,
+        threadId: typeof req.body?.threadId === 'string' ? req.body.threadId : undefined,
+        objective: typeof req.body?.objective === 'string' ? req.body.objective : '',
+        executePermittedSafeSteps: req.body?.executePermittedSafeSteps !== false,
+        signal: guard.signal,
+      });
+      if (!guard.clientAborted() && !res.headersSent) {
+        res.json({ ok: true, selection });
+      }
+    } catch (err) {
+      if (guard.clientAborted()) return;
+      handleStudioApiError(res, err);
+    } finally {
+      guard.cleanup();
+    }
+  }));
+
+  app.post('/api/studios/engineering/improvement/audit', jsonSmall, asyncHandler(async (req, res) => {
+    const gate = await enforceEndpointGate(
+      req,
+      res,
+      'studios-engineering',
+      25,
+      'Continuous improvement audit rate limit reached. Please wait a moment.',
+    );
+    if (!gate) return;
+
+    try {
+      const rawFocus = typeof req.body?.focusArea === 'string' ? req.body.focusArea : undefined;
+      const focusArea =
+        rawFocus === 'context_budget_and_routing' ||
+        rawFocus === 'security_and_validation' ||
+        rawFocus === 'isolated_patch_verification'
+          ? rawFocus
+          : undefined;
+      const proposal = runContinuousImprovementAudit({
+        callerKey: gate.caller.key,
+        focusArea,
+      });
+      res.json({ ok: true, proposal });
+    } catch (err) {
+      handleStudioApiError(res, err);
+    }
+  }));
+
+  app.post(
+    '/api/studios/engineering/improvement/:proposalId/approve',
+    jsonSmall,
+    asyncHandler(async (req, res) => {
+      const gate = await enforceEndpointGate(
+        req,
+        res,
+        'studios-engineering',
+        25,
+        'Continuous improvement approval rate limit reached. Please wait a moment.',
+      );
+      if (!gate) return;
+
+      try {
+        const decision: 'approve' | 'reject' =
+          req.body?.decision === 'reject' ? 'reject' : 'approve';
+        const proposal = approveOrRejectContinuousImprovement({
+          callerKey: gate.caller.key,
+          proposalId: req.params.proposalId,
+          decision,
+          approvalToken:
+            typeof req.body?.approvalToken === 'string' ? req.body.approvalToken : undefined,
+          reviewerNotes:
+            typeof req.body?.reviewerNotes === 'string' ? req.body.reviewerNotes : undefined,
+        });
+        res.json({ ok: true, proposal });
+      } catch (err) {
+        handleStudioApiError(res, err);
+      }
+    }),
+  );
+
+  app.post(
+    '/api/studios/engineering/improvement/:proposalId/rollback',
+    jsonSmall,
+    asyncHandler(async (req, res) => {
+      const gate = await enforceEndpointGate(
+        req,
+        res,
+        'studios-engineering',
+        25,
+        'Continuous improvement rollback rate limit reached. Please wait a moment.',
+      );
+      if (!gate) return;
+
+      try {
+        const proposal = rollbackContinuousImprovementProposal({
+          callerKey: gate.caller.key,
+          proposalId: req.params.proposalId,
+        });
+        res.json({ ok: true, proposal });
+      } catch (err) {
+        handleStudioApiError(res, err);
+      }
+    }),
+  );
+
+  app.post('/api/studios/engineering/e2e-demo', jsonSmall, asyncHandler(async (req, res) => {
+    const gate = await enforceEndpointGate(
+      req,
+      res,
+      'studios-engineering',
+      20,
+      'End-to-end engineering demonstration rate limit reached. Please wait a moment.',
+    );
+    if (!gate) return;
+
+    try {
+      const workflowReport = await runEndToEndSampleRepositoryDemonstration({
+        callerKey: gate.caller.key,
+        sampleRepoId:
+          typeof req.body?.sampleRepoId === 'string' ? req.body.sampleRepoId : undefined,
+      });
+      res.json({ ok: true, workflowReport });
+    } catch (err) {
+      handleStudioApiError(res, err);
+    }
   }));
 
   // Ensure unmatched /api/* routes return JSON 404 and never fall through to the SPA catch-all

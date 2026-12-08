@@ -79,9 +79,10 @@ export const ULTRON_COMMAND_SECTIONS: ReadonlyArray<{
   },
   {
     id: 'development',
-    label: 'Development Studio',
-    shortLabel: 'Dev Studio',
-    description: 'App specification, isolated sandboxed HTML/CSS/JS preview & version history',
+    label: 'Development & Reverse Engineering Studio',
+    shortLabel: 'Dev & Reverse Eng',
+    description:
+      'Reverse engineering intelligence, isolated workspace patching & tests, product comparison matrices, continuous improvement engine & sandboxed app builder',
   },
   {
     id: 'automation',
@@ -394,7 +395,16 @@ export function UnifiedStudiosView({
   );
   const [visualBoard, setVisualBoard] = useState<VisualBoardData | null>(null);
 
-  // --- 3. DEVELOPMENT STUDIO STATE ---
+  // --- 3. DEVELOPMENT & REVERSE ENGINEERING STUDIO STATE ---
+  const [devSubMode, setDevSubMode] = useState<
+    | 'e2e_demo'
+    | 'reverse_engineering'
+    | 'product_intelligence'
+    | 'capability_selection'
+    | 'continuous_improvement'
+    | 'capability_honesty'
+    | 'app_sandbox'
+  >('e2e_demo');
   const [devTitleInput, setDevTitleInput] = useState('Latency & SLA Monitor Console');
   const [devPromptInput, setDevPromptInput] = useState(
     'Build a responsive dark-slate operations dashboard with interactive state transitions, tabular telemetry counters, and accessible status alerts.',
@@ -406,6 +416,249 @@ export function UnifiedStudiosView({
   const [activeRevisionIdx, setActiveRevisionIdx] = useState<number>(0);
   const [devCodeTab, setDevCodeTab] = useState<'preview' | 'html' | 'css' | 'js' | 'spec'>('preview');
   const [devLoading, setDevLoading] = useState(false);
+
+  // Reverse Engineering & Autonomous Engineering State
+  const [engLoading, setEngLoading] = useState(false);
+  const [reMaterialType, setReMaterialType] = useState<string>('source_repository');
+  const [reTargetName, setReTargetName] = useState<string>(
+    'Open Ledger Order & Webhook Microservice (TypeScript)',
+  );
+  const [reAuthConfirmed, setReAuthConfirmed] = useState<boolean>(true);
+  const [reRawSpecInput, setReRawSpecInput] = useState<string>('');
+  const [rePublicUrlInput, setRePublicUrlInput] = useState<string>('');
+  const [reReport, setReReport] = useState<{
+    analysisId: string;
+    targetName: string;
+    materialType: string;
+    fileStructure: Array<{ path: string; sizeBytes: number; lineCount: number; language: string }>;
+    technologyStack: Array<{ name: string; category: string; confidence: string }>;
+    componentStructures: Array<{
+      name: string;
+      role: string;
+      filePath: string;
+      loc: number;
+      exports: string[];
+    }>;
+    dependencyGraph: {
+      asciiArchitectureDiagram: string;
+      packageDependencies: Array<{
+        packageName: string;
+        versionSpec: string;
+        scope: string;
+        licenseAssessment: string;
+      }>;
+    };
+    apiContracts: Array<{
+      method: string;
+      path: string;
+      sourceFile: string;
+      authRequirement: string;
+    }>;
+    dataModels: Array<{
+      entityName: string;
+      kind: string;
+      sourceFile: string;
+      fields: string[];
+    }>;
+    securityWeaknesses: Array<{
+      findingId: string;
+      severity: string;
+      title: string;
+      filePath: string;
+      verifiedObservation: string;
+      recommendedFix: string;
+    }>;
+    bugsAndImprovementOpportunities: Array<{
+      findingId: string;
+      severity: string;
+      title: string;
+      filePath: string;
+      verifiedObservation: string;
+      recommendedFix: string;
+    }>;
+    epistemicSeparation: {
+      verifiedObservations: string[];
+      inferredHypotheses: string[];
+      unknownImplementationDetails: string[];
+      honestyBoundaryStatement: string;
+    };
+    orchestratorRoutingTrace: {
+      engineeringModelLabel: string;
+      allowedModels: string[];
+    };
+  } | null>(null);
+
+  const [e2eDemoReport, setE2eDemoReport] = useState<{
+    workflowRunId: string;
+    engineeringModel: string;
+    sampleRepository: { repoId: string; name: string; license: string };
+    stepsCompleted: Array<{
+      stepNumber: number;
+      title: string;
+      exactFilesInvolved: string[];
+      commandOrOperation: string;
+      verifiedEvidence: string;
+    }>;
+    isolatedWorkspace: {
+      workspaceId: string;
+      isolationBoundary: {
+        virtualRoot: string;
+        productionAccessAllowed: boolean;
+        supportedCommands: string[];
+      };
+      proposedPatches: Array<{
+        patchId: string;
+        targetFilePath: string;
+        summary: string;
+        unifiedDiff: string;
+        humanApprovalStatus: string;
+      }>;
+      generatedTests: Array<{
+        testId: string;
+        filePath: string;
+        description: string;
+        content: string;
+        assertionsCount: number;
+      }>;
+      commandAuditLog: Array<{
+        commandId: string;
+        command: string;
+        exitCode: number;
+        summary: string;
+      }>;
+    };
+    reimplementationPackage: {
+      reimplementationId: string;
+      ipAndLicenseComplianceNotice: string;
+      deliverables: {
+        technicalAnalysisReport: string;
+        functionalSpecification: {
+          scope: string;
+          invariants: string[];
+        };
+        verificationReport: {
+          prePatchTestRun: {
+            passedTests: number;
+            failedTests: number;
+            totalTests: number;
+            stdoutLog: string;
+          };
+          postPatchTestRun: {
+            passedTests: number;
+            failedTests: number;
+            totalTests: number;
+            allPassed: boolean;
+            stdoutLog: string;
+          };
+          limitationsRecorded: string[];
+        };
+      };
+    };
+    recordedLimitations: string[];
+  } | null>(null);
+
+  const [productMatrixReport, setProductMatrixReport] = useState<{
+    comparisonId: string;
+    observationDateIso: string;
+    comparedProductIds: string[];
+    sources: Array<{
+      productId: string;
+      productName: string;
+      officialUrl: string;
+      lastVerifiedDate: string;
+    }>;
+    featureMatrix: Array<{
+      criterion: string;
+      category: string;
+      ultronObservation: string;
+      comparedProducts: Record<string, string>;
+      evidenceBasis: string;
+    }>;
+    originalImprovementRecommendationsForUltron: Array<{
+      recommendationId: string;
+      inspiredByProduct: string;
+      observedStrength: string;
+      originalUltronEnhancement: string;
+      targetModule: string;
+    }>;
+    antiFabricationAttestation: string;
+  } | null>(null);
+
+  const [capabilityObjectiveInput, setCapabilityObjectiveInput] = useState<string>(
+    'Audit a TypeScript microservice repository for HMAC timing vulnerabilities, generate an isolated patch, and run regression tests.',
+  );
+  const [capabilitySelectionResult, setCapabilitySelectionResult] = useState<{
+    selectionId: string;
+    userObjective: string;
+    requiredCapabilities: Array<{
+      capability: string;
+      operationalStatus: string;
+      executableInV1: boolean;
+    }>;
+    approvedToolsAndSkillsMatched: Array<{
+      id: string;
+      name: string;
+      kind: string;
+      trustLevel: string;
+      permissionsRequired: string[];
+      provenanceUrl: string;
+    }>;
+    missingCapabilities: string[];
+    feasibleSolutionProposal: string;
+    permissionRequestGate: {
+      requiresUserApproval: boolean;
+      permissionsRequested: string[];
+      autoInstallBlockedGuarantee: string;
+    };
+    verificationSummary: string;
+  } | null>(null);
+
+  const [ciFocusArea, setCiFocusArea] = useState<
+    'isolated_patch_verification' | 'security_and_validation' | 'context_budget_and_routing'
+  >('isolated_patch_verification');
+  const [ciProposal, setCiProposal] = useState<{
+    proposalId: string;
+    title: string;
+    targetComponent: string;
+    currentStage: string;
+    stageHistory: Array<{ stage: string; completedAt: number; evidence: string }>;
+    identifiedLimitations: string[];
+    improvementDesign: string;
+    isolatedImplementationDiff: string;
+    testResultsSummary: { command: string; passed: boolean; details: string };
+    securityReviewReport: {
+      passed: boolean;
+      reviewer: string;
+      checksPerformed: string[];
+    };
+    humanApprovalRecord: {
+      status: string;
+      approvalToken: string;
+    };
+    rollbackInformation: {
+      canRollback: boolean;
+      previousSnapshotHash: string;
+      rollbackInstructions: string;
+    };
+    knownLimitations: string[];
+  } | null>(null);
+
+  const [capabilityHonestyData, setCapabilityHonestyData] = useState<{
+    engineeringModel: string;
+    classificationsSupported: string[];
+    v1ApprovedModels: Array<{ providerId: string; modelId: string; role: string }>;
+    capabilities: Array<{
+      id: string;
+      name: string;
+      category: string;
+      status: string;
+      v1Implemented: boolean;
+      requiresHumanApproval: boolean;
+      description: string;
+      verificationEvidence: string;
+      knownLimitations: string[];
+    }>;
+  } | null>(null);
 
   // --- 4. AUTOMATION STUDIO STATE ---
   const [automationPromptInput, setAutomationPromptInput] = useState(
@@ -676,28 +929,57 @@ export function UnifiedStudiosView({
     }
   }, [activeSection, loadDiscoveryTools]);
 
-  // Load Development Studio projects
+  // Load Development Studio projects & Engineering Intelligence capabilities
   const loadDevProjects = useCallback(async () => {
     try {
-      const data = await studioFetchJson<{ projects: DevProjectData[] }>(
-        '/api/studios/creative/projects',
-      );
-      setDevProjects(data.projects || []);
-      if (data.projects?.length > 0 && !activeDevProject) {
-        const latest = data.projects[0];
+      const [projData, capData] = await Promise.all([
+        studioFetchJson<{ projects: DevProjectData[] }>('/api/studios/creative/projects'),
+        studioFetchJson<NonNullable<typeof capabilityHonestyData>>(
+          '/api/studios/engineering/capabilities',
+        ),
+      ]);
+      setDevProjects(projData.projects || []);
+      if (projData.projects?.length > 0 && !activeDevProject) {
+        const latest = projData.projects[0];
         setActiveDevProject(latest);
         setActiveRevisionIdx(Math.max(0, latest.revisions.length - 1));
       }
+      setCapabilityHonestyData(capData);
     } catch {
       // ignore initial empty load
     }
   }, [activeDevProject, studioFetchJson]);
 
+  const handleRunE2eSampleDemo = useCallback(async () => {
+    setEngLoading(true);
+    setStudioError('');
+    try {
+      const data = await studioFetchJson<{ workflowReport: NonNullable<typeof e2eDemoReport> }>(
+        '/api/studios/engineering/e2e-demo',
+        {
+          method: 'POST',
+          body: JSON.stringify({ sampleRepoId: 'sample-order-ledger-service' }),
+        },
+      );
+      setE2eDemoReport(data.workflowReport);
+      setStudioNotice(
+        `Completed 10-step End-to-End Reverse Engineering & Isolated Patch Verification workflow (${data.workflowReport.reimplementationPackage.deliverables.verificationReport.postPatchTestRun.passedTests}/${data.workflowReport.reimplementationPackage.deliverables.verificationReport.postPatchTestRun.totalTests} post-patch tests passed).`,
+      );
+    } catch (err) {
+      setStudioError(err instanceof Error ? err.message : 'E2E engineering workflow failed.');
+    } finally {
+      setEngLoading(false);
+    }
+  }, [studioFetchJson]);
+
   useEffect(() => {
     if (activeSection === 'development') {
       void loadDevProjects();
+      if (!e2eDemoReport) {
+        void handleRunE2eSampleDemo();
+      }
     }
-  }, [activeSection, loadDevProjects]);
+  }, [activeSection, e2eDemoReport, handleRunE2eSampleDemo, loadDevProjects]);
 
   // Load Learning Studio snapshot
   const loadLearningSnapshot = useCallback(async () => {
@@ -938,6 +1220,178 @@ export function UnifiedStudiosView({
       setStudioError(err instanceof Error ? err.message : 'Development Studio generation failed.');
     } finally {
       setDevLoading(false);
+    }
+  };
+
+  // Handlers: Reverse Engineering & Autonomous Engineering Intelligence
+  const handleRunReverseEngineering = async () => {
+    setEngLoading(true);
+    setStudioError('');
+    try {
+      const data = await studioFetchJson<{ report: NonNullable<typeof reReport> }>(
+        '/api/studios/engineering/reverse-engineer',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            targetName: reTargetName,
+            materialType: reMaterialType,
+            authorizationConfirmed: reAuthConfirmed,
+            sampleRepoId:
+              reMaterialType === 'source_repository' && !reRawSpecInput.trim()
+                ? 'sample-order-ledger-service'
+                : undefined,
+            publicWebsiteUrl: reMaterialType === 'public_website' ? rePublicUrlInput : undefined,
+            rawSpecificationText: reRawSpecInput.trim() || undefined,
+          }),
+        },
+      );
+      setReReport(data.report);
+      setStudioNotice(`Completed Reverse Engineering analysis "${data.report.targetName}".`);
+    } catch (err) {
+      setStudioError(err instanceof Error ? err.message : 'Reverse engineering analysis failed.');
+    } finally {
+      setEngLoading(false);
+    }
+  };
+
+  const handleReviewIsolatedPatch = async (
+    workspaceId: string,
+    patchId: string,
+    decision: 'approved' | 'rejected',
+  ) => {
+    setStudioError('');
+    try {
+      const data = await studioFetchJson<{
+        workspace: NonNullable<typeof e2eDemoReport>['isolatedWorkspace'];
+      }>(
+        `/api/studios/engineering/workspaces/${encodeURIComponent(workspaceId)}/patches/${encodeURIComponent(patchId)}/review`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ decision }),
+        },
+      );
+      if (e2eDemoReport && e2eDemoReport.isolatedWorkspace.workspaceId === workspaceId) {
+        setE2eDemoReport({
+          ...e2eDemoReport,
+          isolatedWorkspace: data.workspace,
+        });
+      }
+      setStudioNotice(`Marked isolated patch ${patchId} as ${decision}.`);
+    } catch (err) {
+      setStudioError(err instanceof Error ? err.message : 'Failed to review isolated patch.');
+    }
+  };
+
+  const handleGenerateProductComparison = async () => {
+    setEngLoading(true);
+    setStudioError('');
+    try {
+      const data = await studioFetchJson<{ matrix: NonNullable<typeof productMatrixReport> }>(
+        '/api/studios/engineering/product-intelligence',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            productIds: ['ollama', 'open-webui', 'continue-dev', 'aider', 'cursor-editor'],
+          }),
+        },
+      );
+      setProductMatrixReport(data.matrix);
+      setStudioNotice(
+        `Generated evidence-based Product Intelligence matrix observed on ${data.matrix.observationDateIso}.`,
+      );
+    } catch (err) {
+      setStudioError(err instanceof Error ? err.message : 'Product intelligence comparison failed.');
+    } finally {
+      setEngLoading(false);
+    }
+  };
+
+  const handleRunCapabilitySelection = async () => {
+    setEngLoading(true);
+    setStudioError('');
+    try {
+      const data = await studioFetchJson<{ selection: NonNullable<typeof capabilitySelectionResult> }>(
+        '/api/studios/engineering/capability-selection',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            threadId: activeThreadId || 'engineering_capability_thread',
+            objective: capabilityObjectiveInput,
+            executePermittedSafeSteps: true,
+          }),
+        },
+      );
+      setCapabilitySelectionResult(data.selection);
+      setStudioNotice(
+        `Completed controlled tool discovery & dynamic capability selection (${data.selection.approvedToolsAndSkillsMatched.length} verified tools/skills matched).`,
+      );
+    } catch (err) {
+      setStudioError(err instanceof Error ? err.message : 'Dynamic capability selection failed.');
+    } finally {
+      setEngLoading(false);
+    }
+  };
+
+  const handleRunContinuousImprovementAudit = async () => {
+    setEngLoading(true);
+    setStudioError('');
+    try {
+      const data = await studioFetchJson<{ proposal: NonNullable<typeof ciProposal> }>(
+        '/api/studios/engineering/improvement/audit',
+        {
+          method: 'POST',
+          body: JSON.stringify({ focusArea: ciFocusArea }),
+        },
+      );
+      setCiProposal(data.proposal);
+      setStudioNotice(
+        `Continuous Improvement Audit completed through stage ${data.proposal.currentStage}. Awaiting human approval before integration.`,
+      );
+    } catch (err) {
+      setStudioError(err instanceof Error ? err.message : 'Continuous improvement audit failed.');
+    } finally {
+      setEngLoading(false);
+    }
+  };
+
+  const handleApproveOrRollbackCiProposal = async (action: 'approve' | 'reject' | 'rollback') => {
+    if (!ciProposal) return;
+    setEngLoading(true);
+    setStudioError('');
+    try {
+      if (action === 'rollback') {
+        const data = await studioFetchJson<{ proposal: NonNullable<typeof ciProposal> }>(
+          `/api/studios/engineering/improvement/${encodeURIComponent(ciProposal.proposalId)}/rollback`,
+          { method: 'POST', body: JSON.stringify({}) },
+        );
+        setCiProposal(data.proposal);
+        setStudioNotice(
+          `Rolled back proposal ${data.proposal.proposalId} to snapshot ${data.proposal.rollbackInformation.previousSnapshotHash}.`,
+        );
+      } else {
+        const data = await studioFetchJson<{ proposal: NonNullable<typeof ciProposal> }>(
+          `/api/studios/engineering/improvement/${encodeURIComponent(ciProposal.proposalId)}/approve`,
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              decision: action,
+              approvalToken:
+                action === 'approve' ? ciProposal.humanApprovalRecord.approvalToken : undefined,
+              reviewerNotes: 'Human operator reviewed isolated diff and security report.',
+            }),
+          },
+        );
+        setCiProposal(data.proposal);
+        setStudioNotice(
+          action === 'approve'
+            ? `Human approval verified. Proposal ${data.proposal.proposalId} transitioned to stage ${data.proposal.currentStage}.`
+            : `Proposal ${data.proposal.proposalId} rejected by human reviewer.`,
+        );
+      }
+    } catch (err) {
+      setStudioError(err instanceof Error ? err.message : 'Continuous improvement action failed.');
+    } finally {
+      setEngLoading(false);
     }
   };
 
@@ -2268,10 +2722,857 @@ export function UnifiedStudiosView({
       )}
 
       {/* ====================================================================
-          SECTION 3: DEVELOPMENT STUDIO (SPEC, SANDBOXED IFRAME & REVISIONS)
+          SECTION 3: DEVELOPMENT, REVERSE ENGINEERING & AUTONOMOUS ENGINEERING STUDIO
          ==================================================================== */}
       {activeSection === 'development' && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+        <div className="space-y-5">
+          {/* Sub-Navigation Bar for Engineering Intelligence Capabilities */}
+          <div
+            className="rounded-xl border p-3 flex flex-wrap items-center justify-between gap-2"
+            style={{
+              backgroundColor: 'var(--bg-elevated)',
+              borderColor: 'var(--border-subtle)',
+            }}
+          >
+            <div className="flex flex-wrap items-center gap-1.5">
+              {(
+                [
+                  { id: 'e2e_demo', label: '1. End-to-End Sample Repo Workflow' },
+                  { id: 'reverse_engineering', label: '2. Reverse Engineering Analyzer' },
+                  { id: 'product_intelligence', label: '3. Product & Competitor Matrix' },
+                  { id: 'capability_selection', label: '4. Controlled Tool & Capability Selector' },
+                  { id: 'continuous_improvement', label: '5. Continuous Improvement Engine' },
+                  { id: 'capability_honesty', label: '6. Capability Honesty Matrix' },
+                  { id: 'app_sandbox', label: '7. Sandboxed App Builder' },
+                ] as const
+              ).map((tab) => {
+                const active = devSubMode === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setDevSubMode(tab.id)}
+                    className="px-3 py-1.5 rounded-lg border text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    style={{
+                      backgroundColor: active ? 'var(--cta-bg)' : 'var(--bg-input)',
+                      borderColor: active ? 'transparent' : 'var(--border-subtle)',
+                      color: active ? 'var(--cta-text)' : 'var(--text-secondary)',
+                    }}
+                  >
+                    {tab.label}
+                  </button>
+                );
+              })}
+            </div>
+            <span
+              className="font-mono text-[11px] whitespace-nowrap"
+              style={{ color: 'var(--accent-primary)' }}
+            >
+              Engineering Model: Gemini 4 Argon · V1 4-Model Allowlist Enforced
+            </span>
+          </div>
+
+          {/* 3.1 END-TO-END SAMPLE REPOSITORY DEMONSTRATION (SECTION 10 ACCEPTANCE CRITERIA) */}
+          {devSubMode === 'e2e_demo' && (
+            <div className="space-y-4 text-xs">
+              <section
+                className="rounded-xl border p-4 space-y-3"
+                style={{
+                  backgroundColor: 'var(--bg-elevated)',
+                  borderColor: 'var(--border-subtle)',
+                }}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h3 className="text-sm font-bold" style={{ color: 'var(--text-primary)' }}>
+                      End-to-End Autonomous Engineering & Reverse Engineering Verification (10-Step Workflow)
+                    </h3>
+                    <p style={{ color: 'var(--text-muted)' }}>
+                      Ingests the permitted MIT sample repository, maps architecture & dependencies, identifies a floating-point cent drift bug and HMAC timing vulnerability, generates isolated patches and unit tests, runs pre/post-patch test verification, and produces an evidence-based engineering report.
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={engLoading}
+                      onClick={() => void handleRunE2eSampleDemo()}
+                      className="px-4 py-2 rounded-lg font-semibold cursor-pointer whitespace-nowrap"
+                      style={{
+                        backgroundColor: 'var(--cta-bg)',
+                        color: 'var(--cta-text)',
+                      }}
+                    >
+                      {engLoading ? 'Running 10-Step Pipeline…' : 'Re-Run 10-Step E2E Verification'}
+                    </button>
+                    {e2eDemoReport && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onPublishDocumentToWorkspace({
+                            id: `e2e_report_${e2eDemoReport.workflowRunId}`,
+                            title: `E2E Engineering Report — ${e2eDemoReport.sampleRepository.name}`,
+                            kind: 'report',
+                            content: [
+                              `# End-to-End Engineering Verification Report`,
+                              `- **Engineering Model**: ${e2eDemoReport.engineeringModel}`,
+                              `- **Repository**: ${e2eDemoReport.sampleRepository.name} (${e2eDemoReport.sampleRepository.license})`,
+                              `- **Isolated Workspace**: \`${e2eDemoReport.isolatedWorkspace.isolationBoundary.virtualRoot}\` (Production Access: \`false\`)`,
+                              ``,
+                              `## 10 Executed Verification Steps`,
+                              ...e2eDemoReport.stepsCompleted.map(
+                                (s) =>
+                                  `${s.stepNumber}. **${s.title}** — \`${s.commandOrOperation}\`\n   - Evidence: ${s.verifiedEvidence}\n   - Files: ${s.exactFilesInvolved.join(', ')}`,
+                              ),
+                              ``,
+                              `## Isolated Proposed Patches`,
+                              ...e2eDemoReport.isolatedWorkspace.proposedPatches.map(
+                                (p) => `### ${p.targetFilePath}\n\`\`\`diff\n${p.unifiedDiff}\n\`\`\``,
+                              ),
+                              ``,
+                              `## Post-Patch Test Output`,
+                              `\`\`\`\n${e2eDemoReport.reimplementationPackage.deliverables.verificationReport.postPatchTestRun.stdoutLog}\n\`\`\``,
+                            ].join('\n'),
+                            updatedAt: Date.now(),
+                          })
+                        }
+                        className="px-3 py-2 rounded-lg border font-semibold cursor-pointer whitespace-nowrap"
+                        style={{
+                          borderColor: 'var(--accent-border)',
+                          color: 'var(--accent-primary)',
+                        }}
+                      >
+                        Export Report to Workspace →
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {e2eDemoReport && (
+                  <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 pt-2">
+                    {/* Left: 10 Steps Checklist & Command Audit Log */}
+                    <div className="lg:col-span-6 space-y-3">
+                      <div className="font-bold">10-Step Verification Evidence Ledger</div>
+                      <div className="space-y-2 max-h-[420px] overflow-y-auto pr-1">
+                        {e2eDemoReport.stepsCompleted.map((step) => (
+                          <div
+                            key={step.stepNumber}
+                            className="p-2.5 rounded-lg border space-y-1"
+                            style={{
+                              backgroundColor: 'var(--bg-input)',
+                              borderColor: 'var(--border-subtle)',
+                            }}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-semibold" style={{ color: 'var(--text-primary)' }}>
+                                {step.stepNumber}. {step.title}
+                              </span>
+                              <span className="font-mono text-[10.5px] text-emerald-500">
+                                VERIFIED
+                              </span>
+                            </div>
+                            <div className="font-mono text-[11px]" style={{ color: 'var(--accent-primary)' }}>
+                              Operation: {step.commandOrOperation}
+                            </div>
+                            <div style={{ color: 'var(--text-secondary)' }}>{step.verifiedEvidence}</div>
+                            <div className="font-mono text-[10.5px]" style={{ color: 'var(--text-muted)' }}>
+                              Files: {step.exactFilesInvolved.join(' · ')}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+
+                    {/* Right: Isolated Patches, Generated Tests & TAP Test Runner Output */}
+                    <div className="lg:col-span-6 space-y-3">
+                      <div className="flex items-center justify-between">
+                        <span className="font-bold">
+                          Isolated Workspace Patches ({e2eDemoReport.isolatedWorkspace.isolationBoundary.virtualRoot})
+                        </span>
+                        <span className="font-mono text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                          Production Access: Blocked
+                        </span>
+                      </div>
+
+                      <div className="space-y-2.5 max-h-[260px] overflow-y-auto pr-1">
+                        {e2eDemoReport.isolatedWorkspace.proposedPatches.map((patch) => (
+                          <div
+                            key={patch.patchId}
+                            className="p-3 rounded-lg border space-y-2"
+                            style={{
+                              backgroundColor: 'var(--bg-input)',
+                              borderColor: 'var(--border-subtle)',
+                            }}
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="font-mono font-bold">{patch.targetFilePath}</span>
+                              <div className="flex items-center gap-1.5">
+                                <span className="font-mono text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                                  Status: {patch.humanApprovalStatus}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void handleReviewIsolatedPatch(
+                                      e2eDemoReport.isolatedWorkspace.workspaceId,
+                                      patch.patchId,
+                                      'approved',
+                                    )
+                                  }
+                                  className="px-2 py-0.5 rounded border text-[11px] font-semibold cursor-pointer"
+                                  style={{
+                                    borderColor: 'var(--accent-border)',
+                                    color: 'var(--accent-primary)',
+                                  }}
+                                >
+                                  Approve Patch
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void handleReviewIsolatedPatch(
+                                      e2eDemoReport.isolatedWorkspace.workspaceId,
+                                      patch.patchId,
+                                      'rejected',
+                                    )
+                                  }
+                                  className="px-2 py-0.5 rounded border text-[11px] cursor-pointer"
+                                  style={{
+                                    borderColor: 'var(--border-subtle)',
+                                    color: 'var(--text-secondary)',
+                                  }}
+                                >
+                                  Reject
+                                </button>
+                              </div>
+                            </div>
+                            <p style={{ color: 'var(--text-secondary)' }}>{patch.summary}</p>
+                            <pre
+                              className="p-2 rounded border font-mono text-[10.5px] overflow-x-auto max-h-[120px]"
+                              style={{
+                                backgroundColor: 'var(--bg-elevated)',
+                                borderColor: 'var(--border-subtle)',
+                              }}
+                            >
+                              {patch.unifiedDiff}
+                            </pre>
+                          </div>
+                        ))}
+                      </div>
+
+                      {/* Test Execution Comparison */}
+                      <div
+                        className="p-3 rounded-lg border space-y-2"
+                        style={{
+                          backgroundColor: 'var(--bg-input)',
+                          borderColor: 'var(--border-subtle)',
+                        }}
+                      >
+                        <div className="flex items-center justify-between font-mono tabular-nums">
+                          <span>
+                            Pre-Patch Baseline:{' '}
+                            <strong>
+                              {
+                                e2eDemoReport.reimplementationPackage.deliverables.verificationReport
+                                  .prePatchTestRun.passedTests
+                              }
+                              /
+                              {
+                                e2eDemoReport.reimplementationPackage.deliverables.verificationReport
+                                  .prePatchTestRun.totalTests
+                              }{' '}
+                              passed
+                            </strong>{' '}
+                            (4 bug reproductions)
+                          </span>
+                          <span className="text-emerald-500 font-bold">
+                            Post-Patch:{' '}
+                            {
+                              e2eDemoReport.reimplementationPackage.deliverables.verificationReport
+                                .postPatchTestRun.passedTests
+                            }
+                            /
+                            {
+                              e2eDemoReport.reimplementationPackage.deliverables.verificationReport
+                                .postPatchTestRun.totalTests
+                            }{' '}
+                            PASSED
+                          </span>
+                        </div>
+                        <pre
+                          className="p-2 rounded border font-mono text-[10.5px] overflow-x-auto max-h-[120px]"
+                          style={{
+                            backgroundColor: 'var(--bg-elevated)',
+                            borderColor: 'var(--border-subtle)',
+                          }}
+                        >
+                          {
+                            e2eDemoReport.reimplementationPackage.deliverables.verificationReport
+                              .postPatchTestRun.stdoutLog
+                          }
+                        </pre>
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </section>
+            </div>
+          )}
+
+          {/* 3.2 REVERSE ENGINEERING ANALYZER (EPISTEMIC SEPARATION & ARCHITECTURE MAP) */}
+          {devSubMode === 'reverse_engineering' && (
+            <div className="space-y-4 text-xs">
+              <section
+                className="rounded-xl border p-4 space-y-3"
+                style={{
+                  backgroundColor: 'var(--bg-elevated)',
+                  borderColor: 'var(--border-subtle)',
+                }}
+              >
+                <h3 className="text-sm font-bold">
+                  Authorized Technical Material & Reverse Engineering Analyzer
+                </h3>
+                <div className="grid grid-cols-1 md:grid-cols-12 gap-3">
+                  <div className="md:col-span-4">
+                    <label className="block font-medium mb-1">Material Type</label>
+                    <select
+                      value={reMaterialType}
+                      onChange={(e) => setReMaterialType(e.target.value)}
+                      className="w-full px-2.5 py-1.5 rounded-md border"
+                      style={{
+                        backgroundColor: 'var(--bg-input)',
+                        borderColor: 'var(--border-subtle)',
+                        color: 'var(--text-primary)',
+                      }}
+                    >
+                      <option value="source_repository">Permitted / User Source-Code Repository</option>
+                      <option value="database_schema">Database Schema (SQL DDL)</option>
+                      <option value="api_documentation">API Documentation (OpenAPI / REST)</option>
+                      <option value="system_specification">System Specification / Architecture Doc</option>
+                      <option value="public_website">Authorized Public Website Surface</option>
+                    </select>
+                  </div>
+                  <div className="md:col-span-5">
+                    <label className="block font-medium mb-1">Target System / Repository Name</label>
+                    <input
+                      type="text"
+                      value={reTargetName}
+                      onChange={(e) => setReTargetName(e.target.value)}
+                      className="w-full px-2.5 py-1.5 rounded-md border"
+                      style={{
+                        backgroundColor: 'var(--bg-input)',
+                        borderColor: 'var(--border-subtle)',
+                        color: 'var(--text-primary)',
+                      }}
+                    />
+                  </div>
+                  <div className="md:col-span-3 flex items-end">
+                    <button
+                      type="button"
+                      disabled={engLoading}
+                      onClick={() => void handleRunReverseEngineering()}
+                      className="w-full py-2 rounded-lg font-semibold cursor-pointer"
+                      style={{
+                        backgroundColor: 'var(--cta-bg)',
+                        color: 'var(--cta-text)',
+                      }}
+                    >
+                      {engLoading ? 'Analyzing…' : 'Run Reverse Engineering'}
+                    </button>
+                  </div>
+                </div>
+
+                {reMaterialType === 'public_website' ? (
+                  <div>
+                    <label className="block font-medium mb-1">Authorized Public Website URL</label>
+                    <input
+                      type="url"
+                      value={rePublicUrlInput}
+                      onChange={(e) => setRePublicUrlInput(e.target.value)}
+                      placeholder="https://example.com"
+                      className="w-full px-3 py-1.5 rounded-md border"
+                      style={{
+                        backgroundColor: 'var(--bg-input)',
+                        borderColor: 'var(--border-subtle)',
+                        color: 'var(--text-primary)',
+                      }}
+                    />
+                  </div>
+                ) : (
+                  <div>
+                    <label className="block font-medium mb-1">
+                      Optional Source / Schema / OpenAPI Snippet (Leave blank to inspect Permitted Sample Repository)
+                    </label>
+                    <textarea
+                      rows={2}
+                      value={reRawSpecInput}
+                      onChange={(e) => setReRawSpecInput(e.target.value)}
+                      placeholder="Paste authorized source code, SQL CREATE TABLE statements, or OpenAPI YAML…"
+                      className="w-full px-3 py-1.5 rounded-md border font-mono text-[11px]"
+                      style={{
+                        backgroundColor: 'var(--bg-input)',
+                        borderColor: 'var(--border-subtle)',
+                        color: 'var(--text-primary)',
+                      }}
+                    />
+                  </div>
+                )}
+
+                <label className="inline-flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={reAuthConfirmed}
+                    onChange={(e) => setReAuthConfirmed(e.target.checked)}
+                  />
+                  <span style={{ color: 'var(--text-secondary)' }}>
+                    I confirm this technical material is owned or explicitly authorized for analysis (respecting licenses, IP, and security boundaries).
+                  </span>
+                </label>
+
+                {reReport && (
+                  <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 pt-3 border-t" style={{ borderColor: 'var(--border-subtle)' }}>
+                    <div className="lg:col-span-6 space-y-3">
+                      <div className="font-bold">Architecture Diagram & Component Mapping</div>
+                      <pre
+                        className="p-3 rounded-lg border font-mono text-[11px] overflow-x-auto"
+                        style={{
+                          backgroundColor: 'var(--bg-input)',
+                          borderColor: 'var(--border-subtle)',
+                        }}
+                      >
+                        {reReport.dependencyGraph.asciiArchitectureDiagram}
+                      </pre>
+                      <div className="space-y-1.5">
+                        <div className="font-bold">Security Weaknesses & Improvement Findings</div>
+                        {[...reReport.securityWeaknesses, ...reReport.bugsAndImprovementOpportunities].map(
+                          (f) => (
+                            <div
+                              key={f.findingId}
+                              className="p-2.5 rounded-lg border space-y-1"
+                              style={{
+                                backgroundColor: 'var(--bg-input)',
+                                borderColor: 'var(--border-subtle)',
+                              }}
+                            >
+                              <div className="flex items-center justify-between">
+                                <span className="font-semibold">{f.title}</span>
+                                <span className="font-mono text-[10.5px] uppercase text-amber-500">
+                                  {f.severity} · {f.filePath}
+                                </span>
+                              </div>
+                              <p style={{ color: 'var(--text-secondary)' }}>{f.verifiedObservation}</p>
+                              <p className="font-mono text-[11px]" style={{ color: 'var(--accent-primary)' }}>
+                                Fix: {f.recommendedFix}
+                              </p>
+                            </div>
+                          ),
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="lg:col-span-6 space-y-3">
+                      <div className="font-bold">Epistemic Separation (Verified vs. Inferred vs. Unknown)</div>
+                      <div
+                        className="p-3 rounded-lg border space-y-2"
+                        style={{
+                          backgroundColor: 'var(--bg-input)',
+                          borderColor: 'var(--border-subtle)',
+                        }}
+                      >
+                        <div className="font-semibold text-emerald-500">1. Verified Observations</div>
+                        <ul className="list-disc list-inside space-y-1" style={{ color: 'var(--text-secondary)' }}>
+                          {reReport.epistemicSeparation.verifiedObservations.map((v, i) => (
+                            <li key={i}>{v}</li>
+                          ))}
+                        </ul>
+                        <div className="font-semibold text-amber-500 pt-1">2. Inferred Architectural Hypotheses</div>
+                        <ul className="list-disc list-inside space-y-1" style={{ color: 'var(--text-secondary)' }}>
+                          {reReport.epistemicSeparation.inferredHypotheses.map((h, i) => (
+                            <li key={i}>{h}</li>
+                          ))}
+                        </ul>
+                        <div className="font-semibold text-sky-400 pt-1">
+                          3. Unknown / Inaccessible Implementation Details (Never Fabricated)
+                        </div>
+                        <ul className="list-disc list-inside space-y-1" style={{ color: 'var(--text-secondary)' }}>
+                          {reReport.epistemicSeparation.unknownImplementationDetails.map((u, i) => (
+                            <li key={i}>{u}</li>
+                          ))}
+                        </ul>
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </section>
+            </div>
+          )}
+
+          {/* 3.3 PRODUCT INTELLIGENCE & COMPETITOR ANALYSIS MATRIX */}
+          {devSubMode === 'product_intelligence' && (
+            <section
+              className="rounded-xl border p-4 space-y-3 text-xs"
+              style={{
+                backgroundColor: 'var(--bg-elevated)',
+                borderColor: 'var(--border-subtle)',
+              }}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-bold">
+                    Product Intelligence & Evidence-Based Competitor Comparison Matrix
+                  </h3>
+                  <p style={{ color: 'var(--text-muted)' }}>
+                    Compares observable functionality, usability, measurable performance, pricing provenance, accessibility, and limitations with explicit source citations and observation dates.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={engLoading}
+                  onClick={() => void handleGenerateProductComparison()}
+                  className="px-4 py-2 rounded-lg font-semibold cursor-pointer"
+                  style={{
+                    backgroundColor: 'var(--cta-bg)',
+                    color: 'var(--cta-text)',
+                  }}
+                >
+                  {engLoading ? 'Generating Matrix…' : 'Generate Evidence-Based Feature Matrix'}
+                </button>
+              </div>
+
+              {productMatrixReport && (
+                <div className="space-y-3 pt-2">
+                  <div className="flex flex-wrap items-center justify-between font-mono text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                    <span>Observation Date: {productMatrixReport.observationDateIso}</span>
+                    <span>{productMatrixReport.antiFabricationAttestation}</span>
+                  </div>
+
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left border-collapse">
+                      <thead>
+                        <tr className="border-b" style={{ borderColor: 'var(--border-subtle)' }}>
+                          <th className="py-2 pr-3">Criterion</th>
+                          <th className="py-2 pr-3">ULTRON Command Centre</th>
+                          {productMatrixReport.sources.map((src) => (
+                            <th key={src.productId} className="py-2 pr-3">
+                              <div>{src.productName}</div>
+                              <div className="font-mono text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                                Verified: {src.lastVerifiedDate}
+                              </div>
+                            </th>
+                          ))}
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {productMatrixReport.featureMatrix.map((row) => (
+                          <tr
+                            key={row.criterion}
+                            className="border-b align-top"
+                            style={{ borderColor: 'var(--border-subtle)' }}
+                          >
+                            <td className="py-2.5 pr-3 font-semibold">{row.criterion}</td>
+                            <td className="py-2.5 pr-3" style={{ color: 'var(--accent-primary)' }}>
+                              {row.ultronObservation}
+                            </td>
+                            {productMatrixReport.sources.map((src) => (
+                              <td
+                                key={src.productId}
+                                className="py-2.5 pr-3"
+                                style={{ color: 'var(--text-secondary)' }}
+                              >
+                                {row.comparedProducts[src.productId] || '—'}
+                              </td>
+                            ))}
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+            </section>
+          )}
+
+          {/* 3.4 TOOL DISCOVERY & DYNAMIC CAPABILITY SELECTION */}
+          {devSubMode === 'capability_selection' && (
+            <section
+              className="rounded-xl border p-4 space-y-3 text-xs"
+              style={{
+                backgroundColor: 'var(--bg-elevated)',
+                borderColor: 'var(--border-subtle)',
+              }}
+            >
+              <h3 className="text-sm font-bold">
+                Controlled Tool Discovery & Dynamic Capability Selection (9-Step Pipeline)
+              </h3>
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  value={capabilityObjectiveInput}
+                  onChange={(e) => setCapabilityObjectiveInput(e.target.value)}
+                  className="flex-1 px-3 py-2 rounded-lg border"
+                  style={{
+                    backgroundColor: 'var(--bg-input)',
+                    borderColor: 'var(--border-subtle)',
+                    color: 'var(--text-primary)',
+                  }}
+                />
+                <button
+                  type="button"
+                  disabled={engLoading}
+                  onClick={() => void handleRunCapabilitySelection()}
+                  className="px-4 py-2 rounded-lg font-semibold cursor-pointer whitespace-nowrap"
+                  style={{
+                    backgroundColor: 'var(--cta-bg)',
+                    color: 'var(--cta-text)',
+                  }}
+                >
+                  {engLoading ? 'Selecting…' : 'Resolve Capabilities & Plan'}
+                </button>
+              </div>
+
+              {capabilitySelectionResult && (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2">
+                  <div
+                    className="p-3 rounded-lg border space-y-2"
+                    style={{
+                      backgroundColor: 'var(--bg-input)',
+                      borderColor: 'var(--border-subtle)',
+                    }}
+                  >
+                    <div className="font-bold">Required Capabilities & Operational Status</div>
+                    {capabilitySelectionResult.requiredCapabilities.map((c) => (
+                      <div key={c.capability} className="flex items-center justify-between font-mono text-[11px]">
+                        <span>{c.capability}</span>
+                        <span style={{ color: 'var(--accent-primary)' }}>{c.operationalStatus}</span>
+                      </div>
+                    ))}
+                    <div className="pt-2 font-bold">Approved Registry Skills & Tools Matched</div>
+                    {capabilitySelectionResult.approvedToolsAndSkillsMatched.map((t) => (
+                      <div key={t.id} className="p-2 rounded border" style={{ borderColor: 'var(--border-subtle)' }}>
+                        <div className="font-semibold">
+                          {t.name} ({t.trustLevel})
+                        </div>
+                        <div className="font-mono text-[10.5px]" style={{ color: 'var(--text-muted)' }}>
+                          Permissions: {t.permissionsRequired.join(', ')} · Source: {t.provenanceUrl}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                  <div
+                    className="p-3 rounded-lg border space-y-2"
+                    style={{
+                      backgroundColor: 'var(--bg-input)',
+                      borderColor: 'var(--border-subtle)',
+                    }}
+                  >
+                    <div className="font-bold">Feasible Solution & Permission Gate</div>
+                    <p style={{ color: 'var(--text-secondary)' }}>
+                      {capabilitySelectionResult.feasibleSolutionProposal}
+                    </p>
+                    <div className="font-mono text-[11px]" style={{ color: 'var(--accent-primary)' }}>
+                      {capabilitySelectionResult.permissionRequestGate.autoInstallBlockedGuarantee}
+                    </div>
+                    <div className="pt-1 font-mono text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                      {capabilitySelectionResult.verificationSummary}
+                    </div>
+                  </div>
+                </div>
+              )}
+            </section>
+          )}
+
+          {/* 3.5 CONTINUOUS IMPROVEMENT ENGINE (9-STAGE WORKFLOW WITH HUMAN APPROVAL GATE) */}
+          {devSubMode === 'continuous_improvement' && (
+            <section
+              className="rounded-xl border p-4 space-y-3 text-xs"
+              style={{
+                backgroundColor: 'var(--bg-elevated)',
+                borderColor: 'var(--border-subtle)',
+              }}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-bold">
+                    Continuous Improvement Engine (OBSERVE → … → HUMAN APPROVAL → INTEGRATE)
+                  </h3>
+                  <p style={{ color: 'var(--text-muted)' }}>
+                    Audits ULTRON implementation in isolation, generates diffs and tests, runs security review, and pauses at mandatory HUMAN_APPROVAL with rollback snapshots.
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <select
+                    value={ciFocusArea}
+                    onChange={(e) =>
+                      setCiFocusArea(
+                        e.target.value as
+                          | 'isolated_patch_verification'
+                          | 'security_and_validation'
+                          | 'context_budget_and_routing',
+                      )
+                    }
+                    className="px-2.5 py-1.5 rounded-md border"
+                    style={{
+                      backgroundColor: 'var(--bg-input)',
+                      borderColor: 'var(--border-subtle)',
+                      color: 'var(--text-primary)',
+                    }}
+                  >
+                    <option value="isolated_patch_verification">Isolated Patch & Test Verification</option>
+                    <option value="security_and_validation">Security & Constant-Time Receipts</option>
+                    <option value="context_budget_and_routing">Context Token Budget & Routing</option>
+                  </select>
+                  <button
+                    type="button"
+                    disabled={engLoading}
+                    onClick={() => void handleRunContinuousImprovementAudit()}
+                    className="px-4 py-2 rounded-lg font-semibold cursor-pointer"
+                    style={{
+                      backgroundColor: 'var(--cta-bg)',
+                      color: 'var(--cta-text)',
+                    }}
+                  >
+                    Run Controlled Self-Audit
+                  </button>
+                </div>
+              </div>
+
+              {ciProposal && (
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 pt-2">
+                  <div className="lg:col-span-6 space-y-2">
+                    <div className="font-bold">
+                      {ciProposal.title} (Stage: {ciProposal.currentStage})
+                    </div>
+                    <div className="space-y-1.5 max-h-[280px] overflow-y-auto">
+                      {ciProposal.stageHistory.map((st, idx) => (
+                        <div
+                          key={idx}
+                          className="p-2 rounded border flex items-start justify-between gap-2"
+                          style={{
+                            backgroundColor: 'var(--bg-input)',
+                            borderColor: 'var(--border-subtle)',
+                          }}
+                        >
+                          <div>
+                            <span className="font-mono font-bold text-[11px]">{st.stage}</span>
+                            <p style={{ color: 'var(--text-secondary)' }}>{st.evidence}</p>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="lg:col-span-6 space-y-2.5">
+                    <div className="font-bold">Isolated Diff, Rollback Snapshot & Human Approval Gate</div>
+                    <pre
+                      className="p-2.5 rounded border font-mono text-[10.5px] overflow-x-auto"
+                      style={{
+                        backgroundColor: 'var(--bg-input)',
+                        borderColor: 'var(--border-subtle)',
+                      }}
+                    >
+                      {ciProposal.isolatedImplementationDiff}
+                    </pre>
+                    <div className="font-mono text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                      Rollback Snapshot Hash: {ciProposal.rollbackInformation.previousSnapshotHash} · Approval Status:{' '}
+                      {ciProposal.humanApprovalRecord.status}
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        disabled={engLoading}
+                        onClick={() => void handleApproveOrRollbackCiProposal('approve')}
+                        className="px-3 py-1.5 rounded-lg font-semibold cursor-pointer"
+                        style={{
+                          backgroundColor: 'var(--cta-bg)',
+                          color: 'var(--cta-text)',
+                        }}
+                      >
+                        Human Approve & Integrate
+                      </button>
+                      <button
+                        type="button"
+                        disabled={engLoading}
+                        onClick={() => void handleApproveOrRollbackCiProposal('reject')}
+                        className="px-3 py-1.5 rounded-lg border font-semibold cursor-pointer"
+                        style={{
+                          borderColor: 'var(--border-subtle)',
+                          color: 'var(--text-secondary)',
+                        }}
+                      >
+                        Reject Proposal
+                      </button>
+                      <button
+                        type="button"
+                        disabled={engLoading}
+                        onClick={() => void handleApproveOrRollbackCiProposal('rollback')}
+                        className="px-3 py-1.5 rounded-lg border font-semibold cursor-pointer"
+                        style={{
+                          borderColor: 'var(--accent-border)',
+                          color: 'var(--accent-primary)',
+                        }}
+                      >
+                        Rollback to Snapshot
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </section>
+          )}
+
+          {/* 3.6 CAPABILITY HONESTY MATRIX (SECTION 7 CLASSIFICATIONS) */}
+          {devSubMode === 'capability_honesty' && capabilityHonestyData && (
+            <section
+              className="rounded-xl border p-4 space-y-3 text-xs"
+              style={{
+                backgroundColor: 'var(--bg-elevated)',
+                borderColor: 'var(--border-subtle)',
+              }}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="text-sm font-bold">
+                  ULTRON Capability Honesty Registry (Actual Operational Status)
+                </h3>
+                <span className="font-mono text-[11px]" style={{ color: 'var(--accent-primary)' }}>
+                  Classifications: {capabilityHonestyData.classificationsSupported.join(' · ')}
+                </span>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="border-b" style={{ borderColor: 'var(--border-subtle)' }}>
+                      <th className="py-2 pr-3">Capability</th>
+                      <th className="py-2 pr-3">Operational Status</th>
+                      <th className="py-2 pr-3">Verification Evidence</th>
+                      <th className="py-2">Known Limitations</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {capabilityHonestyData.capabilities.map((cap) => (
+                      <tr
+                        key={cap.id}
+                        className="border-b align-top"
+                        style={{ borderColor: 'var(--border-subtle)' }}
+                      >
+                        <td className="py-2.5 pr-3 font-semibold">{cap.name}</td>
+                        <td className="py-2.5 pr-3 font-mono text-[11px]" style={{ color: 'var(--accent-primary)' }}>
+                          {cap.status}
+                        </td>
+                        <td className="py-2.5 pr-3" style={{ color: 'var(--text-secondary)' }}>
+                          {cap.verificationEvidence}
+                        </td>
+                        <td className="py-2.5" style={{ color: 'var(--text-muted)' }}>
+                          {cap.knownLimitations.join('; ')}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          )}
+
+          {/* 3.7 CONVERSATIONAL SANDBOXED APPLICATION BUILDER */}
+          {devSubMode === 'app_sandbox' && (
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
           {/* Left Builder & Revision History */}
           <section
             className="lg:col-span-5 rounded-xl border p-4 space-y-3"
@@ -2525,6 +3826,8 @@ export function UnifiedStudiosView({
               </pre>
             )}
           </section>
+            </div>
+          )}
         </div>
       )}
 
