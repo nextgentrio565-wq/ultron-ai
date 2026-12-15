@@ -50,14 +50,31 @@ export class ErrorBoundary extends React.Component<
             <p className="text-sm text-[#9AA3B5] leading-relaxed break-words">
               {friendlyText}
             </p>
-            <button
-              type="button"
-              onClick={() => window.location.reload()}
-              className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#E6E9EF] text-[#0B0D10] text-sm font-medium hover:bg-white transition-colors"
-            >
-              <RotateCcw className="w-4 h-4" />
-              Reload Workspace
-            </button>
+            <div className="flex flex-wrap items-center gap-2.5 pt-1">
+              <button
+                type="button"
+                onClick={() => window.location.reload()}
+                className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#E6E9EF] text-[#0B0D10] text-sm font-medium hover:bg-white transition-colors cursor-pointer"
+              >
+                <RotateCcw className="w-4 h-4" />
+                Reload Workspace
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  try {
+                    window.localStorage.removeItem('ultron_guest_workspace_v1');
+                    window.localStorage.removeItem('ultron_guest_shares_v1');
+                  } catch {
+                    // Ignore storage restrictions
+                  }
+                  window.location.reload();
+                }}
+                className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg border border-[#2D3545] text-[#C8D0DF] text-sm font-medium hover:bg-white/5 transition-colors cursor-pointer"
+              >
+                Reset Local Cache
+              </button>
+            </div>
           </div>
         </div>
       );

@@ -62,6 +62,8 @@ export interface DebateSseSideEffects {
   doneFullText?: string;
   firstTokenStage?: string;
   errorMessage?: string;
+  errorCode?: string;
+  canRetryWithoutWebSearch?: boolean;
 }
 
 function parseCouncilMemberId(rawId: unknown, role: string): CouncilMemberId | undefined {
@@ -1491,6 +1493,12 @@ export function applyDebateSseEvent(
       typeof parsed.message === 'string' && parsed.message.trim()
         ? parsed.message
         : 'The AI council hit temporary congestion across providers. Click retry to run again.';
+    if (typeof parsed.code === 'string' && parsed.code.trim()) {
+      effects.errorCode = parsed.code.trim();
+    }
+    if (parsed.canRetryWithoutWebSearch === true) {
+      effects.canRetryWithoutWebSearch = true;
+    }
     return { nextState: prev, effects };
   }
 

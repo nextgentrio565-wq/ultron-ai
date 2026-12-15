@@ -712,6 +712,18 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
         sseWriteFailed || res.writableEnded || res.destroyed || guard.signal.aborted,
     };
 
+    const V1_CHAT_MODEL_IDS = new Set([
+      'gemini-4-hydrogen',
+      'gemini-3.1-flash-lite',
+      'openai/gpt-oss-120b',
+      'openai/gpt-oss-20b',
+    ]);
+    const rawPreferredModel =
+      typeof body.preferredModel === 'string' ? body.preferredModel.trim() : '';
+    const preferredModel = V1_CHAT_MODEL_IDS.has(rawPreferredModel)
+      ? rawPreferredModel
+      : undefined;
+
     const payload: ChatRequestPayload = {
       prompt,
       history,
@@ -722,6 +734,7 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
       attachments,
       personalIntelligence,
       useWebSearch: typeof body.useWebSearch === 'boolean' ? body.useWebSearch : undefined,
+      preferredModel,
       threadId: typeof body.threadId === 'string' && body.threadId.trim() ? body.threadId.trim().slice(0, 128) : undefined,
       callerKey: gate.caller.key,
       enableTaskPlanning: body.enableTaskPlanning === true,

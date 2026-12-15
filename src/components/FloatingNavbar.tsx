@@ -4,6 +4,7 @@ import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import {
   BookOpen,
   Check,
+  Command,
   Link2,
   Maximize2,
   Minimize2,
@@ -54,6 +55,7 @@ interface FloatingNavbarProps {
   onToggleSpatialFocus?: () => void;
   activeCommandSection?: UltronCommandSection;
   onSelectCommandSection?: (section: UltronCommandSection) => void;
+  onOpenCommandPalette?: () => void;
 }
 
 export const FloatingNavbar: React.FC<FloatingNavbarProps> = React.memo(
@@ -82,6 +84,7 @@ export const FloatingNavbar: React.FC<FloatingNavbarProps> = React.memo(
     onToggleSpatialFocus,
     activeCommandSection = 'workspace',
     onSelectCommandSection,
+    onOpenCommandPalette,
   }) => {
     const prefersReducedMotion = Boolean(useReducedMotion());
     const isDark = appearance === 'dark';
@@ -274,6 +277,27 @@ export const FloatingNavbar: React.FC<FloatingNavbarProps> = React.memo(
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
+            {onOpenCommandPalette && (
+              <motion.button
+                type="button"
+                onClick={onOpenCommandPalette}
+                whileHover={prefersReducedMotion ? undefined : { y: -0.5 }}
+                whileTap={prefersReducedMotion ? undefined : TACTILE_TAP}
+                transition={TACTILE_TRANSITION}
+                title="Open Command Palette (⌘K)"
+                aria-label="Open Command Palette"
+                className="h-8.5 px-2.5 rounded-xl border inline-flex items-center gap-1.5 text-[11.5px] font-medium transition-colors cursor-pointer touch-manipulation hover:border-[var(--accent-border)]"
+                style={{
+                  backgroundColor: 'var(--bg-elevated)',
+                  borderColor: 'var(--border-subtle)',
+                  color: 'var(--text-secondary)',
+                }}
+              >
+                <Command className="w-3.5 h-3.5" style={{ color: 'var(--accent-primary)' }} />
+                <span className="hidden sm:inline">Command</span>
+                <kbd className="font-mono text-[10px] opacity-75">⌘K</kbd>
+              </motion.button>
+            )}
             {appearanceToggle}
             <motion.button
               type="button"
@@ -447,6 +471,27 @@ export const FloatingNavbar: React.FC<FloatingNavbarProps> = React.memo(
               ) : (
                 <Maximize2 className="w-4 h-4 shrink-0" />
               )}
+            </motion.button>
+          )}
+
+          {onOpenCommandPalette && (
+            <motion.button
+              type="button"
+              onClick={onOpenCommandPalette}
+              whileHover={prefersReducedMotion ? undefined : { y: -0.5 }}
+              whileTap={prefersReducedMotion ? undefined : TACTILE_TAP}
+              transition={TACTILE_TRANSITION}
+              title="Open Command Palette (⌘K)"
+              aria-label="Open Command Palette"
+              className="h-8 px-2 rounded-lg border inline-flex items-center gap-1 text-[11px] font-medium transition-colors cursor-pointer touch-manipulation hover:border-[var(--accent-border)]"
+              style={{
+                backgroundColor: 'var(--bg-elevated)',
+                borderColor: 'var(--border-subtle)',
+                color: 'var(--text-secondary)',
+              }}
+            >
+              <Command className="w-3.5 h-3.5" style={{ color: 'var(--accent-primary)' }} />
+              <kbd className="hidden sm:inline font-mono text-[10px]">⌘K</kbd>
             </motion.button>
           )}
 

@@ -1689,7 +1689,7 @@ export function auditGroundedResponseUrls(
 export function buildFinalFormatCheckDirective(allowTables: boolean): string {
   return allowTables
     ? '\nFINAL FORMAT CHECK FOR THIS TURN:\nThis request compares options or explicitly requests tabular output. Include a crisp, concise Markdown comparison table where side-by-side columns genuinely clarify the differences, paired with clear prose.'
-    : '\nFINAL FORMAT CHECK FOR THIS TURN (MANDATORY):\nThis is a non-comparison, single-topic request. Write ONLY in natural conversational prose, clear headings, and concise bullet or numbered lists (plus fenced code if coding). NEVER output any pipe-delimited Markdown grid (no `| col | col |` rows or `|---|` separators anywhere in your answer).';
+    : '\nFINAL FORMAT CHECK FOR THIS TURN (MANDATORY):\nThis is a non-comparison, single-topic request. Write in natural conversational prose (using headings or concise lists only when the depth genuinely calls for them, plus fenced code if coding; never wrap simple one-line answers in "**Answer**" headers or artificial bullets). NEVER output any pipe-delimited Markdown grid (no `| col | col |` rows or `|---|` separators anywhere in your answer).';
 }
 
 export function stripWebGroundingSection(systemInstruction: string): string {

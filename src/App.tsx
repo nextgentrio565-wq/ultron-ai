@@ -214,9 +214,15 @@ const VisualRegionSearchModal = lazy(() =>
   })),
 );
 import {
+  ULTRON_COMMAND_SECTIONS,
   UnifiedStudiosView,
   type UltronCommandSection,
 } from './components/UnifiedStudiosView';
+import { JarvisCommandPalette } from './components/JarvisCommandPalette';
+import {
+  type JarvisCommandItem,
+  parseJarvisSlashCommand,
+} from './lib/jarvisCommands';
 
 // Module-scoped motion configs & ranges (prevents Motion/React 19 useSpring update-depth loops)
 const STAGE_POINTER_SPRING = { stiffness: 160, damping: 24, mass: 0.7 };
@@ -303,6 +309,7 @@ interface RetryCardState {
   storyboardPrompt?: string;
   canStoryboardFallback?: boolean;
   canDiagramFallback?: boolean;
+  canRetryWithoutWebSearch?: boolean;
 }
 
 function sanitizeUiError(raw: unknown, fallback: string): string {
@@ -549,6 +556,7 @@ export default function App() {
   );
   const [activeCommandSection, setActiveCommandSection] =
     useState<UltronCommandSection>('workspace');
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
 
   const [selectedModelId, setSelectedModelId] = useState<StudioModelId>('gemini-4-hydrogen');
   const [spatialCamera, setSpatialCamera] = useState<{
@@ -1525,7 +1533,7 @@ export default function App() {
     handleChangeAppearance(appearance === 'dark' ? 'light' : 'dark');
   }, [appearance, handleChangeAppearance]);
 
-  // Global keyboard shortcuts: Cmd/Ctrl+K (Thread Search), Cmd/Ctrl+Shift+N (New Chat), Cmd/Ctrl+, (Settings), Escape (Close/Stop)
+  // Global keyboard shortcuts: Cmd/Ctrl+K (J.A.R.V.I.S. Command Palette), Cmd/Ctrl+Shift+N (New Chat), Cmd/Ctrl+, (Settings), Escape (Close/Stop)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const mod = e.metaKey || e.ctrlKey;
@@ -1534,12 +1542,12 @@ export default function App() {
         e.preventDefault();
         setSettingsOpen(false);
         setOpenDrawer(null);
-        setSidebarOpen(true);
-        setFocusSearchSeq((seq) => seq + 1);
+        setCommandPaletteOpen((prev) => !prev);
       } else if (mod && e.shiftKey && lowerKey === 'n') {
         e.preventDefault();
         handleStop();
         handleStopSpeaking();
+        setCommandPaletteOpen(false);
         setActiveThreadId(null);
         setMode('normal');
         setOutputType('chat');
@@ -1549,12 +1557,16 @@ export default function App() {
         setFocusComposerSeq((seq) => seq + 1);
       } else if (mod && e.key === ',') {
         e.preventDefault();
+        setCommandPaletteOpen(false);
         setSettingsOpen((prev) => !prev);
       } else if (e.key === 'Escape') {
-        const hadOverlay = Boolean(settingsOpen || openDrawer || liveOrbOpen || studyPackOpen || shareGuardOpen);
+        const hadOverlay = Boolean(
+          commandPaletteOpen || settingsOpen || openDrawer || liveOrbOpen || studyPackOpen || shareGuardOpen,
+        );
         if (speakingMessageId) {
           handleStopSpeaking();
         }
+        if (commandPaletteOpen) setCommandPaletteOpen(false);
         if (settingsOpen) setSettingsOpen(false);
         if (openDrawer) setOpenDrawer(null);
         if (liveOrbOpen) setLiveOrbOpen(false);
@@ -1571,6 +1583,7 @@ export default function App() {
     handleStop,
     handleStopSpeaking,
     speakingMessageId,
+    commandPaletteOpen,
     settingsOpen,
     openDrawer,
     liveOrbOpen,
@@ -2133,10 +2146,88 @@ export default function App() {
         useWebSearch?: boolean;
       },
     ) => {
-      const trimmed = promptText.trim();
+      let trimmed = promptText.trim();
       if (!trimmed || isGeneratingRef.current || streamingMsg) return;
 
-      const useMode = override?.mode ?? mode;
+      let slashModeOverride: ChatMode | undefined;
+      let slashPlanOverride = false;
+
+      if (!override?.isRetry) {
+        const slashCmd = parseJarvisSlashCommand(trimmed);
+        if (slashCmd.type === 'open_voice') {
+          setInput('');
+          setLiveOrbOpen(true);
+          return;
+        }
+        if (slashCmd.type === 'new_session') {
+          setInput('');
+          handleStop();
+          handleStopSpeaking();
+          setActiveThreadId(null);
+          setMode('normal');
+          setOutputType('chat');
+          setRetryCard(null);
+          setErrorBanner('');
+          setFocusComposerSeq((seq) => seq + 1);
+          return;
+        }
+        if (slashCmd.type === 'open_palette') {
+          setInput('');
+          setCommandPaletteOpen(true);
+          return;
+        }
+        if (slashCmd.type === 'switch_studio') {
+          setInput('');
+          setActiveCommandSection(slashCmd.section);
+          return;
+        }
+        if (slashCmd.type === 'set_web_search') {
+          setInput('');
+          setWebSearchMode(slashCmd.preference);
+          return;
+        }
+        if (slashCmd.type === 'set_theme') {
+          setInput('');
+          if (slashCmd.target === 'toggle') {
+            handleToggleAppearance();
+          } else {
+            handleChangeAppearance(slashCmd.target);
+          }
+          return;
+        }
+        if (slashCmd.type === 'switch_mode') {
+          setMode(slashCmd.mode);
+          setOutputType('chat');
+          if (!slashCmd.prompt) {
+            setInput('');
+            setFocusComposerSeq((seq) => seq + 1);
+            return;
+          }
+          slashModeOverride = slashCmd.mode;
+          trimmed = slashCmd.prompt;
+        }
+        if (slashCmd.type === 'enable_plan') {
+          setMode('normal');
+          setOutputType('chat');
+          setEnableTaskPlanning(true);
+          if (!slashCmd.prompt) {
+            setInput('');
+            setFocusComposerSeq((seq) => seq + 1);
+            return;
+          }
+          slashModeOverride = 'normal';
+          slashPlanOverride = true;
+          trimmed = slashCmd.prompt;
+        }
+        if (slashCmd.type === 'dispatch_prompt') {
+          setMode(slashCmd.mode);
+          setOutputType('chat');
+          slashModeOverride = slashCmd.mode;
+          trimmed = slashCmd.prompt;
+        }
+      }
+
+      const useMode = override?.mode ?? slashModeOverride ?? mode;
       const useOutput = override?.outputType ?? outputType;
       const useRoleId = override?.roleId ?? activeRoleId;
       const useImageStyle = override?.imageStyle ?? imageStyle;
@@ -2154,6 +2245,8 @@ export default function App() {
             : webSearchMode === 'off'
               ? false
               : undefined;
+      const effectiveTaskPlanning =
+        (enableTaskPlanning || slashPlanOverride) && useMode === 'normal';
       const selectedRole = allRoles.find((r) => r.id === useRoleId) || activeRole;
 
       // Pause paid-key raster image & AI video generation cleanly (free SVG Diagrams remain active)
@@ -2710,12 +2803,16 @@ export default function App() {
             setSpeakingMemberId(null);
             setSpeakingMessageId((curr) => (curr === assistantId ? null : curr));
             setSpeakingTurnId(null);
-            setErrorBanner(err instanceof Error ? err.message : String(err));
+            if (override?.fromVoiceOrb) {
+              setErrorBanner(err instanceof Error ? err.message : String(err));
+            }
           },
         });
       };
 
       initStreamingVoiceForTurn();
+
+      let sseCanRetryWithoutWebSearch = false;
 
       try {
         const authHeaders = await buildAuthApiHeaders(user);
@@ -2728,6 +2825,9 @@ export default function App() {
             threadId: targetThreadId,
             history: priorHistory.slice(-10),
             mode: useMode,
+            ...(useMode !== 'debate' && selectedModelId
+              ? { preferredModel: selectedModelId }
+              : {}),
             roleName: selectedRole.name,
             roleRules: selectedRole.systemRules,
             skills: enabledSkills.map((s) => ({ name: s.name, content: s.content })),
@@ -2735,7 +2835,7 @@ export default function App() {
             ...(typeof effectiveUseWebSearch === 'boolean'
               ? { useWebSearch: effectiveUseWebSearch }
               : {}),
-            ...(enableTaskPlanning && useMode === 'normal'
+            ...(effectiveTaskPlanning
               ? { enableTaskPlanning: true }
               : {}),
             personalIntelligence: {
@@ -2794,6 +2894,9 @@ export default function App() {
             streamState = nextState;
 
             if (effects.errorMessage) {
+              if (effects.canRetryWithoutWebSearch) {
+                sseCanRetryWithoutWebSearch = true;
+              }
               throw new Error(
                 sanitizeUiError(
                   effects.errorMessage,
@@ -3091,6 +3194,8 @@ export default function App() {
             roleId: selectedRole.id,
             attachments: currentAttachments.length > 0 ? currentAttachments : undefined,
             useWebSearch: effectiveUseWebSearch,
+            canRetryWithoutWebSearch:
+              sseCanRetryWithoutWebSearch || effectiveUseWebSearch === true,
             message: sanitizeUiError(
               err,
               'All AI providers are momentarily busy. Click retry to run again cleanly.',
@@ -3136,6 +3241,10 @@ export default function App() {
       attachments,
       webSearchMode,
       enableTaskPlanning,
+      selectedModelId,
+      handleStop,
+      handleToggleAppearance,
+      handleChangeAppearance,
       messagesByThread,
       enabledSkills,
       speakMessage,
@@ -5078,6 +5187,7 @@ export default function App() {
               onToggleSpatialFocus={handleToggleSpatialFocus}
               activeCommandSection={activeCommandSection}
               onSelectCommandSection={setActiveCommandSection}
+              onOpenCommandPalette={() => setCommandPaletteOpen(true)}
             />
 
             {/* Subtle Top-of-Chat Horizontal Progress Bar (AI Response Generation Length & Reading Progress) */}
@@ -5794,6 +5904,35 @@ export default function App() {
                           </button>
                         )}
 
+                        {retryCard.canRetryWithoutWebSearch && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const payload = retryCard;
+                              setRetryCard(null);
+                              if (webSearchMode === 'on') {
+                                setWebSearchMode('auto');
+                              }
+                              void executePrompt(payload.prompt, {
+                                mode: payload.mode,
+                                outputType: payload.outputType,
+                                roleId: payload.roleId,
+                                isRetry: true,
+                                retryAttachments: payload.attachments,
+                                useWebSearch: false,
+                              });
+                            }}
+                            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold transition-opacity hover:opacity-90 whitespace-nowrap shrink-0 ultron-press cursor-pointer"
+                            style={{
+                              backgroundColor: 'var(--cta-bg)',
+                              color: 'var(--cta-text)',
+                            }}
+                          >
+                            <Sparkles className="w-3.5 h-3.5" />
+                            Answer without Web Search
+                          </button>
+                        )}
+
                         <button
                           type="button"
                           onClick={() => {
@@ -5812,7 +5951,7 @@ export default function App() {
                           }}
                           className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold border transition-opacity hover:opacity-90 whitespace-nowrap shrink-0 ultron-press cursor-pointer"
                           style={
-                            retryCard.canStoryboardFallback
+                            retryCard.canStoryboardFallback || retryCard.canRetryWithoutWebSearch
                               ? {
                                   backgroundColor: 'var(--bg-elevated)',
                                   borderColor: 'var(--border-subtle)',
@@ -6152,6 +6291,187 @@ export default function App() {
           );
         }}
         onClear={() => setActiveSelection(null)}
+      />
+
+      {/* J.A.R.V.I.S. Global Command Palette (Cmd/Ctrl + K) */}
+      <JarvisCommandPalette
+        isOpen={commandPaletteOpen}
+        onClose={() => setCommandPaletteOpen(false)}
+        commands={[
+          {
+            id: 'cmd-voice-orb',
+            label: 'Launch Live Voice Orb',
+            description: 'Hands-free voice conversation with instant Space barge-in',
+            category: 'Command',
+            shortcut: '/voice',
+            keywords: ['jarvis', 'voice', 'mic', 'speak', 'orb', 'audio'],
+            onSelect: () => setLiveOrbOpen(true),
+          },
+          {
+            id: 'cmd-new-chat',
+            label: 'New Session',
+            description: 'Start a clean conversation thread',
+            category: 'Command',
+            shortcut: '⌘⇧N',
+            keywords: ['clear', 'reset', 'new', 'chat'],
+            onSelect: handleNewChat,
+          },
+          {
+            id: 'cmd-search-history',
+            label: 'Search Thread History',
+            description: 'Open sidebar and jump straight to conversation search',
+            category: 'Command',
+            keywords: ['find', 'threads', 'history', 'sidebar'],
+            onSelect: () => {
+              userToggledSidebarRef.current = true;
+              setSidebarOpen(true);
+              setFocusSearchSeq((seq) => seq + 1);
+            },
+          },
+          {
+            id: 'cmd-mode-normal',
+            label: 'Normal Mode',
+            description: 'Direct, high-precision reasoning & execution',
+            category: 'Mode',
+            shortcut: '/normal',
+            active: outputType === 'chat' && mode === 'normal',
+            keywords: ['chat', 'standard', 'default'],
+            onSelect: () => {
+              setActiveCommandSection('workspace');
+              setOutputType('chat');
+              setMode('normal');
+              setFocusComposerSeq((seq) => seq + 1);
+            },
+          },
+          {
+            id: 'cmd-mode-fast',
+            label: 'Fast Mode',
+            description: 'Ultra-low-latency direct responses',
+            category: 'Mode',
+            shortcut: '/fast',
+            active: outputType === 'chat' && mode === 'fast',
+            keywords: ['speed', 'quick', 'lite'],
+            onSelect: () => {
+              setActiveCommandSection('workspace');
+              setOutputType('chat');
+              setMode('fast');
+              setFocusComposerSeq((seq) => seq + 1);
+            },
+          },
+          {
+            id: 'cmd-mode-debate',
+            label: 'Strong Debate Council',
+            description: 'Multi-model cross-examination with Final Judge verdict',
+            category: 'Mode',
+            shortcut: '/debate',
+            active: outputType === 'chat' && mode === 'debate',
+            keywords: ['council', 'critic', 'verify', 'deep'],
+            onSelect: () => {
+              setActiveCommandSection('workspace');
+              setOutputType('chat');
+              setMode('debate');
+              setFocusComposerSeq((seq) => seq + 1);
+            },
+          },
+          ...STUDIO_MODEL_PILLS.map(
+            (m): JarvisCommandItem => ({
+              id: `cmd-model-${m.id}`,
+              label: `Use ${m.label}`,
+              description: `${m.hint} (${m.id})`,
+              category: 'Model',
+              active: selectedModelId === m.id,
+              keywords: ['model', m.id, m.label, m.shortLabel, m.hint],
+              onSelect: () => {
+                setActiveCommandSection('workspace');
+                handleSelectStudioModel(m.id);
+                setFocusComposerSeq((seq) => seq + 1);
+              },
+            }),
+          ),
+          ...ULTRON_COMMAND_SECTIONS.map(
+            (sec): JarvisCommandItem => ({
+              id: `cmd-studio-${sec.id}`,
+              label: sec.label,
+              description: sec.description,
+              category: 'Studio',
+              active: activeCommandSection === sec.id,
+              keywords: ['studio', sec.id, sec.shortLabel, sec.label],
+              onSelect: () => setActiveCommandSection(sec.id),
+            }),
+          ),
+          {
+            id: 'cmd-brief-exec',
+            label: 'Executive Briefing Prompt',
+            description: 'Prefill /brief for BLUF, risks, decision, and next 3 moves',
+            category: 'Briefing',
+            shortcut: '/brief',
+            keywords: ['summary', 'status', 'executive', 'jarvis'],
+            onSelect: () => {
+              setActiveCommandSection('workspace');
+              setInput('/brief ');
+              setFocusComposerSeq((seq) => seq + 1);
+            },
+          },
+          {
+            id: 'cmd-audit-eng',
+            label: 'Security & Architecture Audit',
+            description: 'Prefill /audit to run a council-grade failure & security review',
+            category: 'Briefing',
+            shortcut: '/audit',
+            keywords: ['security', 'review', 'code', 'architecture'],
+            onSelect: () => {
+              setActiveCommandSection('workspace');
+              setInput('/audit ');
+              setFocusComposerSeq((seq) => seq + 1);
+            },
+          },
+          {
+            id: 'cmd-toggle-planning',
+            label: enableTaskPlanning ? 'Disable Task Planning' : 'Enable Task Planning',
+            description: 'Decompose complex requests into verified executable task steps',
+            category: 'Workspace',
+            shortcut: '/plan',
+            active: enableTaskPlanning,
+            keywords: ['tasks', 'agent', 'steps', 'plan'],
+            onSelect: () => setEnableTaskPlanning((prev) => !prev),
+          },
+          {
+            id: 'cmd-cycle-web-search',
+            label: `Web Search: ${webSearchMode === 'auto' ? 'Auto' : webSearchMode === 'on' ? 'Always On' : 'Off'}`,
+            description: 'Cycle live Google Search grounding preference (Auto → On → Off)',
+            category: 'Workspace',
+            shortcut: '/search',
+            keywords: ['web', 'search', 'grounding', 'google'],
+            onSelect: () =>
+              setWebSearchMode((prev) => (prev === 'auto' ? 'on' : prev === 'on' ? 'off' : 'auto')),
+          },
+          {
+            id: 'cmd-toggle-theme',
+            label: appearance === 'dark' ? 'Switch to Light Mode' : 'Switch to Dark Mode',
+            description: 'Toggle workspace appearance immediately',
+            category: 'Workspace',
+            shortcut: '/theme',
+            keywords: ['dark', 'light', 'theme', 'appearance'],
+            onSelect: handleToggleAppearance,
+          },
+          {
+            id: 'cmd-open-study-pack',
+            label: 'Open Study Pack Studio',
+            description: 'Generate revision notes, formulas, flashcards, and PDFs',
+            category: 'Workspace',
+            keywords: ['study', 'pdf', 'flashcards', 'notes'],
+            onSelect: () => handleOpenStudyPack(),
+          },
+          {
+            id: 'cmd-open-settings',
+            label: 'Open Settings',
+            description: 'Configure voice, personal memory, themes, and links',
+            category: 'Workspace',
+            shortcut: '⌘,',
+            keywords: ['preferences', 'config', 'voice', 'memory'],
+            onSelect: () => handleOpenSettingsTab('themes'),
+          },
+        ]}
       />
 
       {/* Hands-Free Live Voice Orb */}

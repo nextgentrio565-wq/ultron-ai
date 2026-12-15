@@ -66,6 +66,7 @@ export interface SelectCandidatesOptions {
   hasAudioAttachments?: boolean;
   hasDocumentAttachments?: boolean;
   preferProvider?: ProviderId;
+  preferModel?: string;
   excludeProviders?: ProviderId[];
   requireGroundedSearch?: boolean;
   preferGroundedSearch?: boolean;
@@ -81,6 +82,7 @@ export interface ExecuteTaskOptions extends ProviderStreamCallbacks {
   requireImageInput?: boolean;
   lowLatency?: boolean;
   preferProvider?: ProviderId;
+  preferModel?: string;
   excludeProviders?: ProviderId[];
   estimatedInputTokens?: number;
   requiredOutputTokens?: number;
@@ -146,6 +148,7 @@ interface InternalHealthState {
 interface InternalModelHealthState {
   consecutiveFailures: number;
   cooldownUntil: number;
+  webSearchCooldownUntil?: number;
   lastLatencyMs?: number;
   lastErrorCode?: ProviderErrorCode;
   lastErrorAt?: number;
@@ -316,6 +319,12 @@ export class ModelRouter {
     return this.now() < this.getModelCooldownUntil(id, modelId);
   }
 
+  isModelWebSearchCoolingDown(id: ProviderId, modelId: string): boolean {
+    const key = makeModelKey(id, modelId);
+    const mState = this.modelHealth.get(key);
+    return this.now() < (mState?.webSearchCooldownUntil ?? 0);
+  }
+
   isProviderCircuitOpen(id: ProviderId): boolean {
     const state = this.health.get(id);
     if (!state) return false;
@@ -430,9 +439,12 @@ export class ModelRouter {
     state.recentServerErrorModels.delete(requestedModel);
 
     const modelKey = makeModelKey(id, requestedModel);
+    const prevModelState = this.modelHealth.get(modelKey);
     this.setModelHealthEntry(modelKey, {
       consecutiveFailures: 0,
       cooldownUntil: 0,
+      webSearchCooldownUntil:
+        verifiedCap === 'web_search' ? 0 : prevModelState?.webSearchCooldownUntil,
       lastLatencyMs: latencyMs,
       lastVerifiedAt: currentNow,
       actualModel,
@@ -610,27 +622,36 @@ export class ModelRouter {
       // Request-level constraint failure; do not mark provider or model unhealthy
     } else if (code === 'rate_limit') {
       // Phase 2A: Model-isolated 429 cooldown — NEVER poisons healthy sibling models on the same provider!
+      // Capability isolation: when only `web_search` (e.g. free-tier Google Search grounding tool) hits 429,
+      // cool down ONLY the `web_search` capability so normal `output_text` chat and vision turns stay healthy.
       const waitMs = details?.retryAfterMs
         ? Math.max(RATE_LIMIT_COOLDOWN_MS, details.retryAfterMs)
         : RATE_LIMIT_COOLDOWN_MS;
-      mState.consecutiveFailures += 1;
-      mState.lastErrorCode = code;
-      mState.lastErrorAt = currentNow;
-      mState.cooldownUntil = currentNow + waitMs;
-      this.setModelHealthEntry(modelKey, mState);
+      if (details?.attemptedCapability === 'web_search' && id === 'gemini') {
+        mState.webSearchCooldownUntil = currentNow + waitMs;
+        mState.lastErrorCode = code;
+        mState.lastErrorAt = currentNow;
+        this.setModelHealthEntry(modelKey, mState);
+      } else {
+        mState.consecutiveFailures += 1;
+        mState.lastErrorCode = code;
+        mState.lastErrorAt = currentNow;
+        mState.cooldownUntil = currentNow + waitMs;
+        this.setModelHealthEntry(modelKey, mState);
 
-      this.registry.updateModelVerification({
-        modelId: requestedModel,
-        providerId: id,
-        status: 'temporarily_unavailable',
-        errorCode: code,
-        cooldownMs: waitMs,
-        nowMs: currentNow,
-        tested: true,
-        reachable: true,
-        isProbe: details?.isProbe,
-        probeLatencyMs: details?.isProbe ? (details.durationMs ?? null) : undefined,
-      });
+        this.registry.updateModelVerification({
+          modelId: requestedModel,
+          providerId: id,
+          status: 'temporarily_unavailable',
+          errorCode: code,
+          cooldownMs: waitMs,
+          nowMs: currentNow,
+          tested: true,
+          reachable: true,
+          isProbe: details?.isProbe,
+          probeLatencyMs: details?.isProbe ? (details.durationMs ?? null) : undefined,
+        });
+      }
     } else if (code === 'auth_error') {
       // Genuinely provider-wide failure: invalid API credentials affect every model on this provider
       state.consecutiveFailures += 1;
@@ -1054,16 +1075,26 @@ export class ModelRouter {
       }
 
       // Check model-level cooldown (isolated per-model — does NOT affect healthy sibling models)
-      if (this.isModelCoolingDown(item.provider, item.model)) {
+      const needsWebSearchCap = capReqs.requiredCapabilities.includes('web_search');
+      if (
+        this.isModelCoolingDown(item.provider, item.model) ||
+        (needsWebSearchCap && this.isModelWebSearchCoolingDown(item.provider, item.model))
+      ) {
         const mKey = makeModelKey(item.provider, item.model);
+        const isSearchOnlyCooldown =
+          !this.isModelCoolingDown(item.provider, item.model) &&
+          needsWebSearchCap &&
+          this.isModelWebSearchCoolingDown(item.provider, item.model);
         const mErrCode = this.modelHealth.get(mKey)?.lastErrorCode ?? entry.lastErrorCode;
         rejectedCandidates.push({
           provider: item.provider,
           model: item.model,
           reason: 'model_temporarily_unavailable',
-          detail: mErrCode
-            ? `Model '${item.model}' is in isolated cooldown (${mErrCode})`
-            : `Model '${item.model}' is in isolated cooldown`,
+          detail: isSearchOnlyCooldown
+            ? `Model '${item.model}' web_search capability is in isolated cooldown (${mErrCode ?? 'rate_limit'})`
+            : mErrCode
+              ? `Model '${item.model}' is in isolated cooldown (${mErrCode})`
+              : `Model '${item.model}' is in isolated cooldown`,
         });
         cooldownBackups.push({ candidate: item, entry });
         continue;
@@ -1096,6 +1127,11 @@ export class ModelRouter {
         `caps:${capReqs.requiredCapabilities.join('+')}`,
       ];
       let score = 1000 - idx * 25;
+
+      if (options?.preferModel && item.model === options.preferModel) {
+        score += 600;
+        reasons.push(`preferModel:${options.preferModel}`);
+      }
 
       if (options?.preferProvider && item.provider === options.preferProvider) {
         score += 500;
@@ -1203,6 +1239,7 @@ export class ModelRouter {
             signal?: AbortSignal;
           };
           preferProvider?: ProviderId;
+          preferModel?: string;
           excludeProviders?: ProviderId[];
           requireGroundedSearch?: boolean;
           preferGroundedSearch?: boolean;
@@ -1235,6 +1272,7 @@ export class ModelRouter {
       baseReq = taskKindOrParams.request;
       opts = {
         preferProvider: taskKindOrParams.preferProvider,
+        preferModel: taskKindOrParams.preferModel,
         excludeProviders: taskKindOrParams.excludeProviders,
         requireGroundedSearch: taskKindOrParams.requireGroundedSearch,
         preferGroundedSearch: taskKindOrParams.preferGroundedSearch,
@@ -1286,6 +1324,7 @@ export class ModelRouter {
       hasImageAttachments,
       hasDocumentAttachments,
       preferProvider: opts.preferProvider,
+      preferModel: opts.preferModel,
       excludeProviders: opts.excludeProviders,
       requireGroundedSearch: opts.requireGroundedSearch,
       preferGroundedSearch: opts.preferGroundedSearch,
@@ -1349,14 +1388,15 @@ export class ModelRouter {
         const onOuterAbort = () => attemptController.abort();
         parentSignal?.addEventListener('abort', onOuterAbort, { once: true });
 
+        const adapterSupportsGrounding = Boolean(
+          adapter.supportsWebSearch || adapter.supportsWebGrounding,
+        );
+        const requestedWebSearch =
+          opts.enableWebGrounding ?? candidate.useWebSearch ?? baseReq.useWebSearch;
+        const effectiveWebSearch = Boolean(adapterSupportsGrounding && requestedWebSearch);
+
         try {
           const promptText = baseReq.prompt ?? baseReq.userPrompt ?? '';
-          const adapterSupportsGrounding = Boolean(
-            adapter.supportsWebSearch || adapter.supportsWebGrounding,
-          );
-          const requestedWebSearch =
-            opts.enableWebGrounding ?? candidate.useWebSearch ?? baseReq.useWebSearch;
-          const effectiveWebSearch = Boolean(adapterSupportsGrounding && requestedWebSearch);
           const effectiveSystemInstruction = composeUltronSystemInstruction(
             baseReq.systemInstruction,
             {
@@ -1484,12 +1524,19 @@ export class ModelRouter {
                   message: err instanceof Error ? err.message : String(err),
                 });
 
+          const attemptedCap: CapabilityKey = effectiveWebSearch
+            ? 'web_search'
+            : hasImageAttachments
+              ? 'input_image'
+              : 'output_text';
+
           this.recordFailure(candidate.provider, pErr.code, {
             requestedModel: candidate.model,
             task: taskKind,
             durationMs,
             retryAfterMs: pErr.retryAfterMs,
             fallbackUsed: isFallback,
+            attemptedCapability: attemptedCap,
           });
 
           // Stage 6: Never retry non-retryable errors or rate limits or after partial output was emitted

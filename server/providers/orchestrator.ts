@@ -104,6 +104,7 @@ export interface OrchestratorChatPayload {
     memories?: string[];
   };
   useWebSearch?: boolean;
+  preferredModel?: string;
   threadId?: string;
   callerKey?: string;
   enableTaskPlanning?: boolean;
@@ -704,6 +705,7 @@ export class IntelligenceOrchestrator {
             requireGroundedSearch: requireGrounding,
             requireImageInput: hasValidatedImages,
             lowLatency: normalizedPayload.mode === 'fast',
+            preferModel: normalizedPayload.preferredModel,
             estimatedInputTokens: adaptive.budgetReport.estimatedContextTokens,
             timeoutMs: normalPerAttemptTimeoutMs,
             parentSignal: normalGuard.signal,
@@ -1064,14 +1066,29 @@ export class IntelligenceOrchestrator {
       if (isCancelled()) {
         return;
       }
+      const rawErrMsg = err instanceof Error ? err.message : String(err ?? '');
+      const isGroundedSearchRateLimited =
+        explicitWebSearchRequested &&
+        !fastModeBlockedWebSearch &&
+        !normalGuard.didTimeout() &&
+        /429|resource_exhausted|rate[\s_-]?limit|quota/i.test(rawErrMsg);
+
       const message = normalGuard.didTimeout()
         ? 'The request timed out before a complete response could be synthesized. Please retry or narrow your query.'
         : err instanceof TaskValidationError
           ? err.message
-          : this.sanitizeFriendlyError(err);
+          : isGroundedSearchRateLimited
+            ? 'Live web search quota is momentarily reached on the current API tier. Retry shortly or answer immediately without web search.'
+            : this.sanitizeFriendlyError(err);
       safeSend('error', {
         message,
-        ...(err instanceof TaskValidationError ? { code: err.code } : {}),
+        ...(err instanceof TaskValidationError
+          ? { code: err.code }
+          : isGroundedSearchRateLimited
+            ? { code: 'GROUNDED_SEARCH_RATE_LIMITED', canRetryWithoutWebSearch: true }
+            : explicitWebSearchRequested && !fastModeBlockedWebSearch
+              ? { canRetryWithoutWebSearch: true }
+              : {}),
       });
     } finally {
       normalGuard.cleanup();

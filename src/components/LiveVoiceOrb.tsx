@@ -900,18 +900,49 @@ export const LiveVoiceOrb: React.FC<LiveVoiceOrbProps> = ({
     startLiveSpeech('en-IN');
   };
 
+  const handleOrbTapRef = useRef(handleOrbTap);
+  handleOrbTapRef.current = handleOrbTap;
+  const cleanupRef = useRef(cleanup);
+  cleanupRef.current = cleanup;
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const onStopSpeakingRef = useRef(onStopSpeaking);
+  onStopSpeakingRef.current = onStopSpeaking;
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        cleanupRef.current();
+        onStopSpeakingRef.current();
+        stopAllSpeech();
+        onCloseRef.current();
+        return;
+      }
+      if (e.code === 'Space' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        const tag = (e.target as HTMLElement | null)?.tagName;
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'BUTTON') return;
+        e.preventDefault();
+        handleOrbTapRef.current();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isOpen]);
+
   // Clear, prominent live status label
   const liveBadgeLabel = isSpeaking
-    ? 'Speaking...'
+    ? 'Speaking'
     : phase === 'sending' || isGenerating
-      ? 'Sending...'
+      ? 'Processing'
       : phase === 'transcribing'
-        ? 'Transcribing...'
+        ? 'Transcribing'
         : phase === 'recording-fallback'
-          ? 'Recording...'
+          ? 'Recording'
           : phase === 'listening'
-            ? 'Listening...'
-            : 'Ready';
+            ? 'Listening'
+            : 'Standby';
 
   const isRecordingActive = phase === 'listening' || phase === 'recording-fallback';
   const isThinkingActive = phase === 'sending' || phase === 'transcribing' || isGenerating;
@@ -1006,7 +1037,7 @@ export const LiveVoiceOrb: React.FC<LiveVoiceOrbProps> = ({
               {/* Prominent Live Status Label */}
               <div className="flex justify-center">
                 <span
-                  className="inline-flex items-center gap-2 px-3 py-1 rounded-full border text-xs font-medium"
+                  className="inline-flex items-center gap-2 px-3 py-1 rounded-lg border text-xs font-medium tracking-wide"
                   style={{
                     backgroundColor:
                       isSpeaking || phase === 'listening' || phase === 'sending' || isGenerating
@@ -1022,18 +1053,6 @@ export const LiveVoiceOrb: React.FC<LiveVoiceOrbProps> = ({
                         : 'var(--text-muted)',
                   }}
                 >
-                  <span
-                    className={`w-2 h-2 rounded-full ${
-                      isSpeaking ||
-                      phase === 'listening' ||
-                      phase === 'sending' ||
-                      isGenerating ||
-                      phase === 'recording-fallback'
-                        ? 'animate-pulse'
-                        : ''
-                    }`}
-                    style={{ backgroundColor: coreGlowColor }}
-                  />
                   {liveBadgeLabel}
                 </span>
               </div>
@@ -1250,13 +1269,6 @@ export const LiveVoiceOrb: React.FC<LiveVoiceOrbProps> = ({
                     className="inline-flex items-center gap-1.5 font-medium tracking-wide uppercase"
                     style={{ color: isRecordingActive ? 'var(--text-primary)' : 'var(--text-muted)' }}
                   >
-                    <span
-                      className={`w-1.5 h-1.5 rounded-full ${isRecordingActive && meterActive ? 'animate-pulse' : ''}`}
-                      style={{
-                        backgroundColor:
-                          isRecordingActive && meterActive ? coreGlowColor : 'var(--text-muted)',
-                      }}
-                    />
                     Mic Input
                   </span>
                   <span
@@ -1389,6 +1401,10 @@ export const LiveVoiceOrb: React.FC<LiveVoiceOrbProps> = ({
                 {phase === 'recording-fallback' ? 'Finish & Transcribe' : 'Gemini Audio Capture'}
               </button>
             </div>
+
+            <p className="text-[11px] font-mono" style={{ color: 'var(--text-muted)' }}>
+              Space to speak or interrupt · Esc to close
+            </p>
           </motion.div>
         </motion.div>
       )}
