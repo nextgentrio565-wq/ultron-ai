@@ -7,7 +7,7 @@ import path from 'node:path';
 import test from 'node:test';
 import type { DecodedIdToken } from 'firebase-admin/auth';
 
-import vercelHandler from '../api/[...route].ts';
+import vercelHandler from '../api/index.ts';
 import { createApiApp } from '../server.ts';
 import {
   CloudStorageUnavailableError,
@@ -173,7 +173,7 @@ test('Vercel Production Hardening Suite', async (t) => {
     else process.env.FIREBASE_SERVICE_ACCOUNT_JSON = originalServiceAccount;
   });
 
-  await t.test('1. Static deployment files & vercel adapter entrypoint (api/[...route].ts) health/secret safety', async () => {
+  await t.test('1. Static deployment files & vercel adapter entrypoint (api/index.ts) health/secret safety', async () => {
     const vercelConfig = JSON.parse(
       fs.readFileSync(path.resolve(process.cwd(), 'vercel.json'), 'utf8'),
     ) as {
@@ -182,17 +182,17 @@ test('Vercel Production Hardening Suite', async (t) => {
       functions: Record<string, { maxDuration: number }>;
       rewrites: Array<{ source: string; destination: string }>;
     };
-    assert.equal(vercelConfig.buildCommand, 'npm run build:client');
+    assert.equal(vercelConfig.buildCommand, 'npm run build');
     assert.equal(vercelConfig.outputDirectory, 'dist');
-    assert.equal(vercelConfig.functions['api/**/*.ts']?.maxDuration, 60);
+    assert.equal(vercelConfig.functions['api/index.ts']?.maxDuration, 60);
     assert.ok(
       vercelConfig.rewrites.some(
-        (r) => r.source === '/api/(.*)' && r.destination === '/api/[...route]',
+        (r) => r.source === '/api/(.*)' && r.destination === '/api/index',
       ),
     );
     assert.ok(
       vercelConfig.rewrites.some(
-        (r) => r.source === '/((?!api/).*)' && r.destination === '/index.html',
+        (r) => r.source === '/((?!assets/|favicon\\.svg).*)' && r.destination === '/index.html',
       ),
     );
 
@@ -205,7 +205,7 @@ test('Vercel Production Hardening Suite', async (t) => {
     assert.doesNotMatch(envExample, /BEGIN PRIVATE KEY/);
 
     // Invoke real Vercel serverless handler via node:http including rewrite ?route= normalization
-    const server = http.createServer((req, res) => vercelHandler(req, res));
+    const server = http.createServer((req, res) => vercelHandler(req as any, res as any));
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
     const port = (server.address() as AddressInfo).port;
     try {

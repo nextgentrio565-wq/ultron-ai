@@ -14,7 +14,7 @@ import {
   setDoc,
   updateDoc,
   deleteDoc,
-  Timestamp,
+  serverTimestamp,
 } from 'firebase/firestore';
 
 const PROJECT_ID = 'demo-ultron-v1-rules';
@@ -58,14 +58,15 @@ function unauthDb() {
 
 test('Firestore Emulator Rules: Unauthenticated access is denied across all private collections', async () => {
   const db = unauthDb();
-  const now = Timestamp.now();
 
   await assertFails(getDoc(doc(db, 'users', 'userA')));
   await assertFails(
     setDoc(doc(db, 'users', 'userA'), {
       uid: 'userA',
+      displayName: 'User A',
       creditsRemaining: 25,
-      createdAt: now,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
     }),
   );
   await assertFails(getDoc(doc(db, 'userSettings', 'userA')));
@@ -77,16 +78,14 @@ test('Firestore Emulator Rules: Unauthenticated access is denied across all priv
 
 test('Firestore Emulator Rules: Unverified email tokens cannot write user profiles or threads', async () => {
   const dbUnverified = unverifiedUserDb('userA');
-  const now = Timestamp.now();
 
   await assertFails(
     setDoc(doc(dbUnverified, 'users', 'userA'), {
       uid: 'userA',
-      email: 'userA@example.com',
       displayName: 'User A',
       creditsRemaining: 25,
-      createdAt: now,
-      updatedAt: now,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
     }),
   );
 
@@ -94,8 +93,11 @@ test('Firestore Emulator Rules: Unverified email tokens cannot write user profil
     setDoc(doc(dbUnverified, 'threads', 'threadA'), {
       ownerId: 'userA',
       title: 'Thread A',
-      createdAt: now,
-      updatedAt: now,
+      mode: 'normal',
+      outputType: 'chat',
+      roleId: 'human-companion',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
     }),
   );
 });
@@ -103,30 +105,27 @@ test('Firestore Emulator Rules: Unverified email tokens cannot write user profil
 test('Firestore Emulator Rules: users/{userId} enforces creditsRemaining == 25 invariant, owner isolation, and forbids delete', async () => {
   const dbA = verifiedUserDb('userA');
   const dbB = verifiedUserDb('userB');
-  const now = Timestamp.now();
 
-  // Attempt to create profile with creditsRemaining != 25 (Dirty Dozen Attack #1 & #11)
+  // Attempt to create profile with creditsRemaining != 25
   await assertFails(
     setDoc(doc(dbA, 'users', 'userA'), {
       uid: 'userA',
-      email: 'userA@example.com',
       displayName: 'User A',
       creditsRemaining: 999999,
-      createdAt: now,
-      updatedAt: now,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
     }),
   );
 
-  // Attempt to inject undeclared admin field (Dirty Dozen Attack #5)
+  // Attempt to inject undeclared admin field
   await assertFails(
     setDoc(doc(dbA, 'users', 'userA'), {
       uid: 'userA',
-      email: 'userA@example.com',
       displayName: 'User A',
       creditsRemaining: 25,
       isAdmin: true,
-      createdAt: now,
-      updatedAt: now,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
     }),
   );
 
@@ -134,16 +133,15 @@ test('Firestore Emulator Rules: users/{userId} enforces creditsRemaining == 25 i
   await assertSucceeds(
     setDoc(doc(dbA, 'users', 'userA'), {
       uid: 'userA',
-      email: 'userA@example.com',
       displayName: 'User A',
       photoURL: 'https://example.com/a.png',
       creditsRemaining: 25,
-      createdAt: now,
-      updatedAt: now,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
     }),
   );
 
-  // Cross-user read & write denied (Dirty Dozen Attack #2)
+  // Cross-user read & write denied
   await assertFails(getDoc(doc(dbB, 'users', 'userA')));
   await assertFails(
     updateDoc(doc(dbB, 'users', 'userA'), {
@@ -151,7 +149,7 @@ test('Firestore Emulator Rules: users/{userId} enforces creditsRemaining == 25 i
     }),
   );
 
-  // Owner cannot mutate creditsRemaining on update (Dirty Dozen Attack #1)
+  // Owner cannot mutate creditsRemaining on update
   await assertFails(
     updateDoc(doc(dbA, 'users', 'userA'), {
       creditsRemaining: 100,
@@ -162,27 +160,27 @@ test('Firestore Emulator Rules: users/{userId} enforces creditsRemaining == 25 i
   await assertSucceeds(
     updateDoc(doc(dbA, 'users', 'userA'), {
       displayName: 'User A Updated',
-      updatedAt: Timestamp.now(),
+      updatedAt: serverTimestamp(),
     }),
   );
 
-  // Delete is explicitly forbidden (Dirty Dozen Attack #8)
+  // Delete is explicitly forbidden
   await assertFails(deleteDoc(doc(dbA, 'users', 'userA')));
 });
 
 test('Firestore Emulator Rules: userSettings/{userId} enforces owner-only access, size limits, and forbids delete', async () => {
   const dbA = verifiedUserDb('userA');
   const dbB = verifiedUserDb('userB');
-  const now = Timestamp.now();
 
   await assertSucceeds(
     setDoc(doc(dbA, 'userSettings', 'userA'), {
-      ownerId: 'userA',
-      defaultMode: 'Smart Response',
+      uid: 'userA',
       theme: 'dark',
-      memoryEnabled: true,
+      autoVoiceMode: 'off',
+      autoLearnEnabled: true,
       customInstructions: 'Be concise and clear.',
-      updatedAt: now,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
     }),
   );
 
@@ -194,7 +192,7 @@ test('Firestore Emulator Rules: userSettings/{userId} enforces owner-only access
     }),
   );
 
-  // Payload explosion (> 4000 chars) denied (Dirty Dozen Attack #3)
+  // Payload explosion (> 4000 chars) denied
   await assertFails(
     updateDoc(doc(dbA, 'userSettings', 'userA'), {
       customInstructions: 'X'.repeat(4001),
@@ -208,16 +206,17 @@ test('Firestore Emulator Rules: userSettings/{userId} enforces owner-only access
 test('Firestore Emulator Rules: threads and messages enforce parent ownership, immutability, and prevent orphaned messages', async () => {
   const dbA = verifiedUserDb('userA');
   const dbB = verifiedUserDb('userB');
-  const now = Timestamp.now();
 
-  // Orphaned message creation before parent thread exists must fail (Dirty Dozen Attack #7)
+  // Orphaned message creation before parent thread exists must fail
   await assertFails(
     setDoc(doc(dbA, 'threads', 'nonExistentThread', 'messages', 'msg1'), {
       ownerId: 'userA',
       threadId: 'nonExistentThread',
-      role: 'user',
+      sender: 'user',
       content: 'Hello',
-      createdAt: now,
+      mode: 'normal',
+      outputType: 'chat',
+      createdAt: serverTimestamp(),
     }),
   );
 
@@ -226,14 +225,15 @@ test('Firestore Emulator Rules: threads and messages enforce parent ownership, i
     setDoc(doc(dbA, 'threads', 'threadA'), {
       ownerId: 'userA',
       title: 'Architecture Review',
-      mode: 'Smart Response',
-      pinned: false,
-      createdAt: now,
-      updatedAt: now,
+      mode: 'normal',
+      outputType: 'chat',
+      roleId: 'human-companion',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
     }),
   );
 
-  // Cross-user thread read & ownership hijacking denied (Dirty Dozen Attack #6)
+  // Cross-user thread read & ownership hijacking denied
   await assertFails(getDoc(doc(dbB, 'threads', 'threadA')));
   await assertFails(
     updateDoc(doc(dbA, 'threads', 'threadA'), {
@@ -246,20 +246,24 @@ test('Firestore Emulator Rules: threads and messages enforce parent ownership, i
     setDoc(doc(dbA, 'threads', 'threadA', 'messages', 'msg1'), {
       ownerId: 'userA',
       threadId: 'threadA',
-      role: 'user',
+      sender: 'user',
       content: 'Analyze the system architecture.',
-      createdAt: now,
+      mode: 'normal',
+      outputType: 'chat',
+      createdAt: serverTimestamp(),
     }),
   );
 
-  // Invalid role enum denied (Dirty Dozen Attack #12)
+  // Invalid sender enum denied
   await assertFails(
-    setDoc(doc(dbA, 'threads', 'threadA', 'messages', 'msgInvalidRole'), {
+    setDoc(doc(dbA, 'threads', 'threadA', 'messages', 'msgInvalidSender'), {
       ownerId: 'userA',
       threadId: 'threadA',
-      role: 'system_root',
+      sender: 'system_root',
       content: 'Escalate privileges',
-      createdAt: now,
+      mode: 'normal',
+      outputType: 'chat',
+      createdAt: serverTimestamp(),
     }),
   );
 
@@ -268,13 +272,15 @@ test('Firestore Emulator Rules: threads and messages enforce parent ownership, i
     setDoc(doc(dbB, 'threads', 'threadA', 'messages', 'msgByB'), {
       ownerId: 'userB',
       threadId: 'threadA',
-      role: 'user',
+      sender: 'user',
       content: 'Injected by userB',
-      createdAt: now,
+      mode: 'normal',
+      outputType: 'chat',
+      createdAt: serverTimestamp(),
     }),
   );
 
-  // Message update (audit history rewriting) is denied (Dirty Dozen Attack #9)
+  // Message update (audit history rewriting) is denied
   await assertFails(
     updateDoc(doc(dbA, 'threads', 'threadA', 'messages', 'msg1'), {
       content: 'Rewritten history',
@@ -289,15 +295,14 @@ test('Firestore Emulator Rules: threads and messages enforce parent ownership, i
 test('Firestore Emulator Rules: customRoles and savedSkills enforce owner CRUD and field bounds', async () => {
   const dbA = verifiedUserDb('userA');
   const dbB = verifiedUserDb('userB');
-  const now = Timestamp.now();
 
   await assertSucceeds(
     setDoc(doc(dbA, 'customRoles', 'roleA'), {
       ownerId: 'userA',
       name: 'Security Auditor',
       systemPrompt: 'Focus on threat modeling and least privilege.',
-      createdAt: now,
-      updatedAt: now,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
     }),
   );
 
@@ -316,8 +321,8 @@ test('Firestore Emulator Rules: customRoles and savedSkills enforce owner CRUD a
       content: '# Skill Instructions\nReview input schemas carefully.',
       enabled: true,
       version: '1.0.0',
-      createdAt: now,
-      updatedAt: now,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
     }),
   );
 
@@ -331,7 +336,7 @@ test('Firestore Emulator Rules: customRoles and savedSkills enforce owner CRUD a
   await assertSucceeds(
     updateDoc(doc(dbA, 'savedSkills', 'skillA'), {
       enabled: false,
-      updatedAt: Timestamp.now(),
+      updatedAt: serverTimestamp(),
     }),
   );
   await assertSucceeds(deleteDoc(doc(dbA, 'savedSkills', 'skillA')));
@@ -341,9 +346,8 @@ test('Firestore Emulator Rules: publicShares enforces active/expiry gates for pu
   const dbA = verifiedUserDb('userA');
   const dbB = verifiedUserDb('userB');
   const dbAnon = unauthDb();
-  const now = Timestamp.now();
-  const futureExpiry = Timestamp.fromMillis(Date.now() + 3600_000);
-  const pastExpiry = Timestamp.fromMillis(Date.now() - 3600_000);
+  const futureExpiry = new Date(Date.now() + 3600_000);
+  const pastExpiry = new Date(Date.now() - 3600_000);
 
   // Active, non-expired share created by userA
   await assertSucceeds(
@@ -354,7 +358,7 @@ test('Firestore Emulator Rules: publicShares enforces active/expiry gates for pu
       snapshotJson: '{"messages":[]}',
       isActive: true,
       expiresAt: futureExpiry,
-      createdAt: now,
+      createdAt: serverTimestamp(),
     }),
   );
 
@@ -378,7 +382,7 @@ test('Firestore Emulator Rules: publicShares enforces active/expiry gates for pu
       snapshotJson: '{}',
       isActive: false,
       expiresAt: futureExpiry,
-      createdAt: now,
+      createdAt: serverTimestamp(),
     });
     await setDoc(doc(adminDb, 'publicShares', 'expiredShare'), {
       ownerId: 'userA',
@@ -387,11 +391,11 @@ test('Firestore Emulator Rules: publicShares enforces active/expiry gates for pu
       snapshotJson: '{}',
       isActive: true,
       expiresAt: pastExpiry,
-      createdAt: now,
+      createdAt: serverTimestamp(),
     });
   });
 
-  // Unauthenticated or non-owner cannot read revoked or expired share (Dirty Dozen Attack #10)
+  // Unauthenticated or non-owner cannot read revoked or expired share
   await assertFails(getDoc(doc(dbAnon, 'publicShares', 'revokedShare')));
   await assertFails(getDoc(doc(dbB, 'publicShares', 'revokedShare')));
   await assertFails(getDoc(doc(dbAnon, 'publicShares', 'expiredShare')));
@@ -405,7 +409,6 @@ test('Firestore Emulator Rules: publicShares enforces active/expiry gates for pu
 test('Firestore Emulator Rules: Studio collections enforce owner isolation, review/vote validation, and paperTradingAccounts liveTradingAllowed == false', async () => {
   const dbA = verifiedUserDb('userA');
   const dbB = verifiedUserDb('userB');
-  const now = Timestamp.now();
 
   // aiToolVotes: owner read/write, valid tier S/A/B/C/D
   await assertSucceeds(
@@ -413,15 +416,15 @@ test('Firestore Emulator Rules: Studio collections enforce owner isolation, revi
       ownerId: 'userA',
       toolId: 'ollama',
       tier: 'S',
-      createdAt: now,
-      updatedAt: now,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
     }),
   );
   await assertFails(getDoc(doc(dbB, 'aiToolVotes', 'vote1')));
   await assertFails(
     updateDoc(doc(dbB, 'aiToolVotes', 'vote1'), {
       tier: 'D',
-      updatedAt: now,
+      updatedAt: serverTimestamp(),
     }),
   );
   await assertFails(
@@ -429,8 +432,8 @@ test('Firestore Emulator Rules: Studio collections enforce owner isolation, revi
       ownerId: 'userA',
       toolId: 'ollama',
       tier: 'Z',
-      createdAt: now,
-      updatedAt: now,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
     }),
   );
 
@@ -441,8 +444,8 @@ test('Firestore Emulator Rules: Studio collections enforce owner isolation, revi
       title: 'SaaS Landing Page',
       studioKind: 'development',
       payloadJson: '{"html":"<h1>Hello</h1>"}',
-      createdAt: now,
-      updatedAt: now,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
     }),
   );
   await assertFails(getDoc(doc(dbB, 'creativeProjects', 'proj1')));
@@ -454,8 +457,8 @@ test('Firestore Emulator Rules: Studio collections enforce owner isolation, revi
       cashBalanceUsd: 100000,
       liveTradingAllowed: true,
       payloadJson: '{"positions":{}}',
-      createdAt: now,
-      updatedAt: now,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
     }),
   );
   await assertSucceeds(
@@ -464,8 +467,8 @@ test('Firestore Emulator Rules: Studio collections enforce owner isolation, revi
       cashBalanceUsd: 100000,
       liveTradingAllowed: false,
       payloadJson: '{"positions":{}}',
-      createdAt: now,
-      updatedAt: now,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
     }),
   );
   await assertFails(getDoc(doc(dbB, 'paperTradingAccounts', 'userA')));
@@ -480,4 +483,3 @@ test('Firestore Emulator Rules: Default-deny rejects access to undeclared collec
     }),
   );
 });
-
