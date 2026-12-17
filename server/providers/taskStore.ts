@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { loadTaskEnvelopeCloud, saveTaskEnvelopeCloud } from '../cloudStore.ts';
 
 export type StepRisk = 'safe' | 'consequential';
 
@@ -2650,4 +2651,55 @@ export function resetTaskStoreForTesting(options?: { keepDiskFiles?: boolean }):
     }
   }
   isLoadedFromDisk = true;
+}
+
+export async function hydrateTaskStoreForCallerFromCloud(callerKey: string): Promise<void> {
+  const data = await loadTaskEnvelopeCloud<{
+    tasks?: Record<string, TaskPlan>;
+    approvals?: ApprovalTicket[];
+    ledger?: ConsequentialExecutionRecord[];
+  }>(callerKey);
+  if (!data) return;
+  if (data.tasks) {
+    for (const [taskId, plan] of Object.entries(data.tasks)) {
+      if (plan && typeof plan === 'object' && plan.taskId) {
+        taskStore.set(taskId, plan as TaskPlan);
+      }
+    }
+  }
+  if (Array.isArray(data.approvals)) {
+    for (const appr of data.approvals) {
+      if (appr && appr.approvalToken) {
+        activeApprovals.set(appr.approvalToken, appr);
+      }
+    }
+  }
+  if (Array.isArray(data.ledger)) {
+    for (const entry of data.ledger) {
+      if (entry && entry.key) {
+        executionLedger.set(entry.key, entry);
+      }
+    }
+  }
+}
+
+export async function persistTaskStoreForCallerToCloud(callerKey: string): Promise<void> {
+  const tasksObj: Record<string, TaskPlan> = {};
+  for (const [taskId, plan] of taskStore.entries()) {
+    if (plan.callerKey === callerKey) {
+      tasksObj[taskId] = plan;
+    }
+  }
+  const approvalsArr = Array.from(activeApprovals.values()).filter(
+    (a) => a.callerKey === callerKey,
+  );
+  const ledgerArr = Array.from(executionLedger.values()).filter(
+    (l) => l.callerKey === callerKey,
+  );
+
+  await saveTaskEnvelopeCloud(callerKey, {
+    tasks: tasksObj,
+    approvals: approvalsArr,
+    ledger: ledgerArr,
+  });
 }

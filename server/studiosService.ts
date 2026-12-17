@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { getDefaultOrchestrator, type RawTaskStepInput, type TaskPlan } from './aiEngine.ts';
+import { loadStudioCallerStateCloud, saveStudioCallerStateCloud } from './cloudStore.ts';
 import { BoundedTtlCache } from './boundedCache.ts';
 import {
   analyzeSkillInjectionRisk,
@@ -3569,4 +3570,23 @@ export function submitPaperTradingOrder(params: {
     account,
     transaction,
   };
+}
+
+export async function hydrateStudioStateForCallerFromCloud(callerKey: string): Promise<void> {
+  const data = await loadStudioCallerStateCloud<PersistedStudioState>(callerKey);
+  if (!data) return;
+  const state = loadStudioState();
+  if (data.toolVotes) state.toolVotes = data.toolVotes;
+  if (data.toolReviews) state.toolReviews = data.toolReviews;
+  if (data.creativeProjectsByCaller) state.creativeProjectsByCaller = data.creativeProjectsByCaller;
+  if (data.memoryPalacesByCaller) state.memoryPalacesByCaller = data.memoryPalacesByCaller;
+  if (data.flashcardsByCaller) state.flashcardsByCaller = data.flashcardsByCaller;
+  if (data.skillChallengesByCaller) state.skillChallengesByCaller = data.skillChallengesByCaller;
+  if (data.habitsByCaller) state.habitsByCaller = data.habitsByCaller;
+  if (data.paperTradingByCaller) state.paperTradingByCaller = data.paperTradingByCaller;
+}
+
+export async function persistStudioStateForCallerToCloud(callerKey: string): Promise<void> {
+  const state = loadStudioState();
+  await saveStudioCallerStateCloud(callerKey, state);
 }

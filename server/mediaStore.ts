@@ -2,6 +2,12 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
+export class MediaStorageUnavailableError extends Error {
+  status = 503 as const;
+  httpStatus = 503 as const;
+  code = 'MEDIA_STORAGE_UNAVAILABLE' as const;
+}
+
 const MEDIA_CACHE_DIR = path.resolve(process.cwd(), '.ultron-media-cache');
 const MAX_SINGLE_ASSET_BYTES = 45 * 1024 * 1024; // 45 MB
 const MAX_CACHED_FILES = 120;
@@ -135,6 +141,15 @@ export async function saveMediaBuffer(
   rawMimeType: string,
   ownerKey?: string,
 ): Promise<StoredMediaAsset> {
+  if (
+    process.env.VERCEL === '1' ||
+    process.env.VERCEL === 'true' ||
+    Boolean(process.env.VERCEL_URL)
+  ) {
+    throw new MediaStorageUnavailableError(
+      'Media binary storage cache is unavailable on serverless Vercel runtime.',
+    );
+  }
   if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
     throw new Error('Generated media buffer was empty.');
   }

@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
+import { loadEngineeringEnvelopeCloud, saveEngineeringEnvelopeCloud } from './cloudStore.ts';
 import {
   getDefaultModelRouter,
   getDefaultOrchestrator,
@@ -5269,4 +5270,15 @@ export async function runEndToEndSampleRepositoryDemonstration(params: {
     },
     recordedLimitations: reimplementation.deliverables.verificationReport.limitationsRecorded,
   };
+}
+
+export async function hydrateEngineeringCallerFromCloud(callerKey: string): Promise<void> {
+  const data = await loadEngineeringEnvelopeCloud<CallerPersistedEngineeringEnvelope>(callerKey);
+  if (!data) return;
+  callerEnvelopesCache.set(callerKey, data);
+}
+
+export async function persistEngineeringCallerToCloud(callerKey: string): Promise<void> {
+  const env = loadCallerEnvelope(callerKey);
+  await saveEngineeringEnvelopeCloud(callerKey, env);
 }

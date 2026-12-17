@@ -2562,6 +2562,14 @@ class EphemeralAttachmentStore {
     return rec.normalized;
   }
 
+  async putAsync(callerKey: string, normalized: NormalizedAttachment, byteSize: number): Promise<string> {
+    return this.put(callerKey, normalized, byteSize);
+  }
+
+  async hydrateReferencesForCaller(_raws: RawAttachmentInput[], _callerKey: string): Promise<void> {
+    // no-op ephemeral hydration
+  }
+
   clearForTesting(): void {
     this.records.clear();
     this.totalBytes = 0;

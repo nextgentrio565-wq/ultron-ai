@@ -3,6 +3,7 @@ import path from 'node:path';
 import type { Request } from 'express';
 import { getApp, getApps, initializeApp, type App } from 'firebase-admin/app';
 import { getAuth, type DecodedIdToken } from 'firebase-admin/auth';
+import { getFirestore, type Firestore } from 'firebase-admin/firestore';
 
 const RATE_WINDOW_MS = 60_000;
 const RATE_MAX_REQUESTS = 30;
@@ -79,6 +80,18 @@ export function redactSensitiveSecrets(input: unknown): string {
     .replace(/\bgh[pousr]_[0-9A-Za-z_-]{16,}\b/g, '[REDACTED_KEY]')
     .replace(/\bxai-[0-9A-Za-z_-]{16,}\b/g, '[REDACTED_KEY]')
     .replace(/(\bBearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1[REDACTED_TOKEN]')
+    .replace(
+      /("private_key"\s*:\s*"[^"]+")/gi,
+      '"private_key":"[REDACTED_PRIVATE_KEY]"',
+    )
+    .replace(
+      /("client_email"\s*:\s*"[^"]+")/gi,
+      '"client_email":"[REDACTED_EMAIL]"',
+    )
+    .replace(
+      /-----BEGIN PRIVATE KEY-----[^-]+-----END PRIVATE KEY-----/g,
+      '[REDACTED_PRIVATE_KEY]',
+    )
     .replace(
       /(\b(?:api[_-]?key|x-api-key|x-goog-api-key|access[_-]?token|refresh[_-]?token|client[_-]?secret|key|token)\s*[=:]\s*["']?)[^\s&"',;}\])]{6,}/gi,
       '$1[REDACTED]',
@@ -426,6 +439,33 @@ export async function consumeEndpointRateLimit(
   }
 
   const now = options.nowMs ?? Date.now();
+
+  if (testingRateLimitAdapter) {
+    const res = await testingRateLimitAdapter.consume({
+      docId: caller.key,
+      maxRequests,
+      windowMs,
+    });
+    if (!res.allowed) {
+      return {
+        ok: false,
+        status: 429,
+        error: options.errorMessage || 'Too many requests in the past minute.',
+        caller,
+        rateLimitRemaining: res.remaining,
+        rateLimitMax: maxRequests,
+        retryAfterSec: res.retryAfterSec ?? Math.max(1, Math.ceil(windowMs / 1000)),
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      caller,
+      rateLimitRemaining: res.remaining,
+      rateLimitMax: maxRequests,
+    };
+  }
+
   const store = getOrCreateEndpointStore(bucketName, windowMs);
   const record = getOrCreateRecord(store, caller.key, now, maxBuckets);
   if (!record) {
@@ -486,4 +526,50 @@ export async function authorizeGenerationRequest(
     errorMessage:
       'Too many requests in the past minute. Please wait a few seconds before trying again.',
   });
+}
+
+let cachedAdminFirestore: Firestore | null = null;
+
+export function getAdminFirestore(): Firestore | null {
+  const app = getFirebaseAdminApp();
+  if (!app) return null;
+  if (cachedAdminFirestore) return cachedAdminFirestore;
+  try {
+    cachedAdminFirestore = getFirestore(app);
+    return cachedAdminFirestore;
+  } catch {
+    return null;
+  }
+}
+
+export function hasFirebaseAdminCredentials(): boolean {
+  return Boolean(
+    process.env.FIREBASE_SERVICE_ACCOUNT_JSON ||
+      process.env.GOOGLE_APPLICATION_CREDENTIALS ||
+      fs.existsSync(path.resolve(process.cwd(), 'service-account.json')),
+  );
+}
+
+export function isVercelRuntime(): boolean {
+  return (
+    process.env.VERCEL === '1' ||
+    process.env.VERCEL === 'true' ||
+    Boolean(process.env.VERCEL_URL)
+  );
+}
+
+export type RateLimitFirestoreAdapter = {
+  consume: (params: {
+    docId: string;
+    maxRequests: number;
+    windowMs?: number;
+  }) => Promise<{ allowed: boolean; remaining: number; retryAfterSec?: number }>;
+};
+
+let testingRateLimitAdapter: RateLimitFirestoreAdapter | null = null;
+
+export function setRateLimitFirestoreAdapterForTesting(
+  adapter: RateLimitFirestoreAdapter | null,
+): void {
+  testingRateLimitAdapter = adapter;
 }

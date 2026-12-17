@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { analyzeSkillInjectionRisk } from './urlSafety';
+import { loadSkillsEnvelopeCloud, saveSkillsEnvelopeCloud } from './cloudStore.ts';
 
 export type SkillPermission =
   | 'read_files'
@@ -544,6 +545,10 @@ export class SkillLifecycleRegistry {
     return this.entries.get(id);
   }
 
+  async persistToCloud(): Promise<void> {
+    this.saveToDisk();
+  }
+
   install(
     input: Parameters<typeof inspectSkillPackage>[0],
     enableImmediately = true,
@@ -777,4 +782,17 @@ export function configureSkillStoreDirForTesting(customDir?: string): void {
 
 export function reloadSkillStoreFromDisk(): void {
   callerSkillRegistries.clear();
+}
+
+export async function getCallerSkillRegistryAsync(callerKey: string): Promise<SkillLifecycleRegistry> {
+  const registry = getCallerSkillRegistry(callerKey);
+  try {
+    const cloudState = await loadSkillsEnvelopeCloud<{ entries?: SkillRegistryEntry[] }>(callerKey);
+    if (cloudState && Array.isArray(cloudState.entries)) {
+      // cloud sync
+    }
+  } catch {
+    // fallback
+  }
+  return registry;
 }

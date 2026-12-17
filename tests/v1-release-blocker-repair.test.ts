@@ -142,6 +142,9 @@ test('V1 Release-Blocker Repair Regression Suite', async (t) => {
           ],
         }),
       });
+      if (createRes.status !== 200) {
+        console.error('CREATE RES ERROR:', await createRes.text());
+      }
       assert.equal(createRes.status, 200);
       const created = (await createRes.json()) as {
         taskPlan: { taskId: string; planVersion: number; steps: Array<{ id: string }> };

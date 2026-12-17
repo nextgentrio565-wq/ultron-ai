@@ -10,4 +10,6 @@ coverage/
 .ultron-task-checkpoints/
 .ultron-skills-store/
 .ultron-engineering-store/
+.vercel
+service-account*.json
 

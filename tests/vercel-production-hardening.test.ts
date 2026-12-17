@@ -473,7 +473,7 @@ test('Vercel Production Hardening Suite', async (t) => {
       // 4d. Distributed Firestore rate-limit adapter governs quota across instances
       const sharedBuckets = new Map<string, number>();
       setRateLimitFirestoreAdapterForTesting({
-        async consume({ docId, maxRequests }) {
+        async consume({ docId, maxRequests }: { docId: string; maxRequests: number }) {
           const prev = sharedBuckets.get(docId) ?? 0;
           if (prev >= maxRequests) {
             return { allowed: false, remaining: 0, retryAfterSec: 12 };
@@ -512,16 +512,17 @@ test('Vercel Production Hardening Suite', async (t) => {
 
   await t.test('5. Vercel 4MB payload ceiling (413 JSON) & Debate softDeadlineMs partial synthesis fallback', async () => {
     process.env.VERCEL = '1';
-    const projectId = getConfiguredFirebaseProjectId() || 'test-firebase-project';
-    const app = createApiApp({
-      callerVerificationOptions: {
-        expectedProjectId: projectId,
-        verifier: buildMockVerifier(projectId),
-      },
-    });
-    const server = http.createServer(app);
-    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-    const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    try {
+      const projectId = getConfiguredFirebaseProjectId() || 'test-firebase-project';
+      const app = createApiApp({
+        callerVerificationOptions: {
+          expectedProjectId: projectId,
+          verifier: buildMockVerifier(projectId),
+        },
+      });
+      const server = http.createServer(app);
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+      const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 
     try {
       const payload5Mb = JSON.stringify({
@@ -643,5 +644,8 @@ test('Vercel Production Hardening Suite', async (t) => {
       String(doneEvent.data.fullText || ''),
       /Partial Council Synthesis \(Time Budget Safeguard\)/,
     );
+    } finally {
+      delete process.env.VERCEL;
+    }
   });
 });

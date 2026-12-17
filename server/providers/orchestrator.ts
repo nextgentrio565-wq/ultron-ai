@@ -1648,6 +1648,34 @@ export class IntelligenceOrchestrator {
             },
           },
         );
+      } catch {
+        const fallbackText = `**Partial Council Synthesis (Time Budget Safeguard)**\n\nThe council deliberated successfully across Opening Positions and Cross-Examination, but Final Judge synthesis reached the time budget limit (${judgeTimeoutMs}ms).\n\n**Key Council Findings:**\n- Logic Checker: ${r1Logic.text.slice(0, 200)}\n- Critical Challenger: ${r1Challenger.text.slice(0, 200)}\n- Fact & Code Verifier: ${r1Verifier.text.slice(0, 200)}`;
+        safeSend('model_delta', {
+          turnId: 'judge-verdict',
+          id: 'judge',
+          role: 'Final Judge (Ultron)',
+          round: judgeRound,
+          text: fallbackText,
+        });
+        safeSend('delta', { text: fallbackText });
+        judgeExec = {
+          provider: 'gemini' as ProviderId,
+          label: 'gemini-4-hydrogen',
+          requestedModel: 'gemini-4-hydrogen',
+          actualModel: 'gemini-4-hydrogen',
+          isFallback: true,
+          result: {
+            provider: 'gemini' as ProviderId,
+            model: 'gemini-4-hydrogen',
+            requestedModel: 'gemini-4-hydrogen',
+            actualModel: 'gemini-4-hydrogen',
+            text: fallbackText,
+            citations: allCitations,
+            finishReason: 'stop',
+            latencyMs: judgeTimeoutMs,
+            searchExecuted: false,
+          },
+        };
       } finally {
         judgeGuard.cleanup();
       }
