@@ -8,6 +8,8 @@ import {
   X,
 } from 'lucide-react';
 import type { PromptEnhancementLevel } from '../types/ultron';
+import { auth } from '../lib/firebase';
+import { buildAuthApiHeaders } from '../lib/storage';
 
 interface PromptEnhancerModalProps {
   open: boolean;
@@ -64,9 +66,10 @@ export const PromptEnhancerModal: React.FC<PromptEnhancerModalProps> = ({
     setLoading(true);
     setErrorMsg(null);
     try {
+      const authHeaders = await buildAuthApiHeaders(auth.currentUser);
       const res = await fetch('/api/polish-prompt', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: JSON.stringify({
           prompt: trimmed,
           level,
@@ -74,6 +77,9 @@ export const PromptEnhancerModal: React.FC<PromptEnhancerModalProps> = ({
           contextSummary,
         }),
       });
+      if (res.status === 401) {
+        throw new Error('Sign in with Google to use AI prompt enhancement.');
+      }
       if (!res.ok) {
         const errData = (await res.json().catch(() => ({}))) as { error?: string };
         throw new Error(errData.error || 'Unable to enhance prompt right now.');

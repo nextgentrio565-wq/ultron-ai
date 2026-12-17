@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
+import type { DecodedIdToken } from 'firebase-admin/auth';
 import { createApiApp } from '../server.ts';
 import { buildAdaptiveSystemInstruction } from '../server/aiEngine.ts';
+import { getConfiguredFirebaseProjectId } from '../server/ledger.ts';
 import {
   auditGroundedResponseUrls,
   extractGroundingDetailsFromGeminiMetadata,
@@ -123,7 +125,25 @@ function buildV1Adapters(
 }
 
 async function startTestServer(safeFetchImpl: NonNullable<Parameters<typeof createApiApp>[0]>['safeFetchText']) {
+  const projectId = getConfiguredFirebaseProjectId() || 'test-firebase-project';
+  const nowSec = Math.floor(Date.now() / 1000);
   const app = createApiApp({
+    callerVerificationOptions: {
+      expectedProjectId: projectId,
+      verifier: async (token: string) => {
+        if (token === 'valid.alice.token') {
+          return {
+            aud: projectId,
+            iss: `https://securetoken.google.com/${projectId}`,
+            sub: 'user_alice_p3',
+            uid: 'user_alice_p3',
+            iat: nowSec - 10,
+            exp: nowSec + 3600,
+          } as DecodedIdToken;
+        }
+        throw new Error('Invalid token');
+      },
+    },
     safeFetchText: safeFetchImpl,
   });
   const server = http.createServer(app);
@@ -739,10 +759,20 @@ async function main() {
     });
 
     try {
+      const guestRes = await fetch(`${srv.baseUrl}/api/fetch-url`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: 'https://docs.example.org/release' }),
+      });
+      assert.equal(guestRes.status, 401);
+
       const post = (url: string) =>
         fetch(`${srv.baseUrl}/api/fetch-url`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: 'Bearer valid.alice.token',
+          },
           body: JSON.stringify({ url }),
         });
 

@@ -4,9 +4,10 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import test from 'node:test';
+import type { DecodedIdToken } from 'firebase-admin/auth';
 
 import { createApiApp } from '../server.ts';
-import { resetRateLimitStoresForTesting } from '../server/ledger.ts';
+import { getConfiguredFirebaseProjectId, resetRateLimitStoresForTesting } from '../server/ledger.ts';
 import { V1_APPROVED_CHAT_MODELS } from '../server/providers/modelRegistry.ts';
 import { resetTaskStoreForTesting } from '../server/providers/taskStore.ts';
 import {
@@ -50,7 +51,26 @@ async function startTestServer(): Promise<RunningServer> {
   resetRateLimitStoresForTesting();
   resetTaskStoreForTesting();
   resetStudioStateForTesting();
-  const app = createApiApp();
+  const projectId = getConfiguredFirebaseProjectId() || 'test-firebase-project';
+  const nowSec = Math.floor(Date.now() / 1000);
+  const app = createApiApp({
+    callerVerificationOptions: {
+      expectedProjectId: projectId,
+      verifier: async (token: string) => {
+        if (token === 'valid.alice.token') {
+          return {
+            aud: projectId,
+            iss: `https://securetoken.google.com/${projectId}`,
+            sub: 'user_alice_studio',
+            uid: 'user_alice_studio',
+            iat: nowSec - 10,
+            exp: nowSec + 3600,
+          } as DecodedIdToken;
+        }
+        throw new Error('Invalid token');
+      },
+    },
+  });
   const server = http.createServer(app);
   await new Promise<void>((resolve) => {
     server.listen(0, '127.0.0.1', () => resolve());
@@ -390,10 +410,24 @@ test('Studio HTTP API Endpoints & Firestore Rules Static Invariants: Blocks live
     assert.equal(discoveryJson.categoriesAvailable.length, 17);
     assert.equal(discoveryJson.results.length >= 20, true);
 
-    // 2. Verify /api/studios/creative/brand-profile rejects unapproved external URL with 403
-    const unapprovedBrandRes = await fetch(`${srv.baseUrl}/api/studios/creative/brand-profile`, {
+    // 2. Verify /api/studios/creative/brand-profile rejects unauthenticated guest with 401 and unapproved external URL with 403
+    const guestBrandRes = await fetch(`${srv.baseUrl}/api/studios/creative/brand-profile`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        brandName: 'Test Brand',
+        url: 'https://example.com',
+        userApprovedExternalFetch: false,
+      }),
+    });
+    assert.equal(guestBrandRes.status, 401);
+
+    const unapprovedBrandRes = await fetch(`${srv.baseUrl}/api/studios/creative/brand-profile`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer valid.alice.token',
+      },
       body: JSON.stringify({
         brandName: 'Test Brand',
         url: 'https://example.com',
@@ -408,10 +442,20 @@ test('Studio HTTP API Endpoints & Firestore Rules Static Invariants: Blocks live
       true,
     );
 
-    // 3. Verify /api/studios/trading/paper/order rejects executionMode: "live" or brokerApiKey with 403 LIVE_TRADING_DISABLED
-    const liveTradeRes = await fetch(`${srv.baseUrl}/api/studios/trading/paper/order`, {
+    // 3. Verify /api/studios/trading/paper/order rejects guest with 401 and live trading with 403 LIVE_TRADING_DISABLED
+    const guestTradeRes = await fetch(`${srv.baseUrl}/api/studios/trading/paper/order`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ symbol: 'BTC-USD-HIST', side: 'buy', quantity: 1 }),
+    });
+    assert.equal(guestTradeRes.status, 401);
+
+    const liveTradeRes = await fetch(`${srv.baseUrl}/api/studios/trading/paper/order`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer valid.alice.token',
+      },
       body: JSON.stringify({
         symbol: 'BTC-USD-HIST',
         side: 'buy',

@@ -52,9 +52,16 @@ import type { AttachmentPayload } from './server/contextBudget.ts';
 import {
   type CallerVerificationOptions,
   consumeEndpointRateLimit,
+  hasFirebaseAdminCredentials,
+  isVercelRuntime,
   type RateCheckResult,
   redactSensitiveSecrets,
 } from './server/ledger.ts';
+import {
+  assertPersistentStorageAvailable,
+  CloudStorageUnavailableError,
+  getCloudStorageStatus,
+} from './server/cloudStore.ts';
 import {
   detectLocationIntent,
   executePlacesSearchWithFallback,
@@ -64,6 +71,7 @@ import {
   resolveConversationalMapPayload,
 } from './server/mapsService.ts';
 import {
+  MediaStorageUnavailableError,
   type ResolvedMediaAsset,
   resolveMediaAssetPath,
 } from './server/mediaStore.ts';
@@ -73,8 +81,13 @@ import type {
   ModelVerificationProbeSummary,
 } from './server/providers/types.ts';
 import {
+  hydrateTaskStoreForCallerFromCloud,
+  persistTaskStoreForCallerToCloud,
+  TaskPersistenceError,
+} from './server/providers/taskStore.ts';
+import {
   discoverApprovedSkills,
-  getCallerSkillRegistry,
+  getCallerSkillRegistryAsync,
   inspectSkillPackage,
   type SkillPermission,
   SkillValidationError,
@@ -95,8 +108,10 @@ import {
   getLearningStudioSnapshot,
   getPaperTradingAccount,
   getToolCommunityRanking,
+  hydrateStudioStateForCallerFromCloud,
   listCreativeProjects,
   OPEN_SOURCE_TRADING_ENGINES,
+  persistStudioStateForCallerToCloud,
   recordHabitCheckIn,
   resetPaperTradingAccount,
   reviewSpacedRepetitionCard,
@@ -116,11 +131,13 @@ import {
   generateProductIntelligenceComparison,
   getCallerQuotaUsage,
   getCapabilityHonestyMatrix,
+  hydrateEngineeringCallerFromCloud,
   listContinuousImprovementProposals,
   listEngineeringAuditTrail,
   listIsolatedWorkspaces,
   listReverseEngineeringAnalyses,
   PERMITTED_SAMPLE_REPOSITORIES,
+  persistEngineeringCallerToCloud,
   type ReverseEngineeringMaterialType,
   reviewIsolatedWorkspacePatch,
   rollbackContinuousImprovementProposal,
@@ -300,10 +317,32 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
     createReadStream: fs.createReadStream,
     ...customDeps,
   };
-  const timeouts: ApiRouteTimeouts = {
+  const vercelRuntime = isVercelRuntime();
+  const rawTimeouts: ApiRouteTimeouts = {
     ...DEFAULT_ROUTE_TIMEOUTS,
     ...(customDeps.timeouts || {}),
   };
+  const clampVercelTimeout = (ms: number) =>
+    vercelRuntime && !customDeps.timeouts ? Math.min(ms, 55_000) : ms;
+  const timeouts: ApiRouteTimeouts =
+    vercelRuntime && !customDeps.timeouts
+      ? {
+          chatNormalMs: clampVercelTimeout(rawTimeouts.chatNormalMs),
+          chatDebateMs: clampVercelTimeout(rawTimeouts.chatDebateMs),
+          studyPackMs: clampVercelTimeout(rawTimeouts.studyPackMs),
+          transcribeMs: clampVercelTimeout(rawTimeouts.transcribeMs),
+          polishMs: clampVercelTimeout(rawTimeouts.polishMs),
+          trainMs: clampVercelTimeout(rawTimeouts.trainMs),
+          evolveMs: clampVercelTimeout(rawTimeouts.evolveMs),
+          ttsMs: clampVercelTimeout(rawTimeouts.ttsMs),
+          fetchSkillMs: clampVercelTimeout(rawTimeouts.fetchSkillMs),
+          fetchUrlMs: clampVercelTimeout(rawTimeouts.fetchUrlMs),
+          mediaImageMs: clampVercelTimeout(rawTimeouts.mediaImageMs),
+          mediaVideoMs: clampVercelTimeout(rawTimeouts.mediaVideoMs),
+          healthVerifyMs: clampVercelTimeout(rawTimeouts.healthVerifyMs),
+          attachmentExtractMs: clampVercelTimeout(rawTimeouts.attachmentExtractMs),
+        }
+      : rawTimeouts;
 
   const app = express();
   app.set('trust proxy', 1);
@@ -317,11 +356,11 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
     next();
   });
 
-  // Per-route JSON body size limits (preserving strict 1MB /api/chat cap; 8MB dedicated /api/attachments/extract)
+  // Per-route JSON body size limits (respecting Vercel 4.5 MB serverless ceiling when deployed on Vercel)
   const jsonSmall = express.json({ limit: '128kb' });
   const jsonChat = express.json({ limit: '1mb' });
-  const jsonAudio = express.json({ limit: '7mb' });
-  const jsonAttachment = express.json({ limit: '8mb' });
+  const jsonAudio = express.json({ limit: vercelRuntime ? '4mb' : '7mb' });
+  const jsonAttachment = express.json({ limit: vercelRuntime ? '4mb' : '8mb' });
 
   // Express 4 async route wrapper so pre-try awaits (e.g. enforceEndpointGate) and unhandled promise rejections reach central error middleware
   const asyncHandler = (
@@ -338,9 +377,11 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
     bucketName: string,
     maxRequests: number,
     errorMessage: string,
+    options?: { allowGuest?: boolean },
   ): Promise<RateCheckResult | null> {
     const check = await consumeEndpointRateLimit(bucketName, req, {
       ...deps.callerVerificationOptions,
+      allowGuest: options?.allowGuest ?? false,
       maxRequests,
       windowMs: RATE_WINDOW_MS,
       errorMessage,
@@ -360,6 +401,7 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
     const registry = getDefaultModelRegistry();
     const providers = getProvidersHealthMap();
     const providerSnapshots = router.getHealthSnapshots();
+    const cloudStorage = getCloudStorageStatus();
     const approvedModels = deps.getApprovedModelsHealth
       ? deps.getApprovedModelsHealth()
       : router.getApprovedModelsHealth();
@@ -394,6 +436,8 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
 
     res.json({
       ok: true,
+      adminCredentialsConfigured: hasFirebaseAdminCredentials(),
+      storageMode: cloudStorage.mode,
       v1Scope: {
         enforced: router.getAllowedChatModelKeys() !== null,
         approvedModelCount: approvedModels.length,
@@ -491,16 +535,29 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
 
   // Streaming Chat & 4-AI Strong Debate Endpoint (SSE)
   app.post('/api/chat', jsonChat, asyncHandler(async (req, res) => {
-    const gate = await enforceEndpointGate(
-      req,
-      res,
-      'generation',
-      30,
-      'Too many requests in the past minute. Please wait a few seconds before trying again.',
-    );
+    const body = (req.body || {}) as Partial<ChatRequestPayload>;
+    const hasAuthHeader = Boolean(req.header('authorization')?.trim());
+    const isDebateRequested = body.mode === 'debate';
+    const gate =
+      isDebateRequested || hasAuthHeader
+        ? await enforceEndpointGate(
+            req,
+            res,
+            'generation',
+            30,
+            'Too many requests in the past minute. Please wait a few seconds before trying again.',
+            { allowGuest: false },
+          )
+        : await enforceEndpointGate(
+            req,
+            res,
+            'guest_chat',
+            6,
+            'Guest chat rate limit reached (6 requests/minute). Sign in with Google for higher limits.',
+            { allowGuest: true },
+          );
     if (!gate) return;
 
-    const body = (req.body || {}) as Partial<ChatRequestPayload>;
     const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
 
     if (!prompt || prompt.length > 50_000) {
@@ -546,11 +603,19 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
         };
       });
       try {
+        await ephemeralAttachmentStore.hydrateReferencesForCaller(
+          rawAttachments,
+          gate.caller.key,
+        );
         const ingested = ingestChatAttachments(rawAttachments, {
           callerKey: gate.caller.key,
         });
         attachments = ingested.attachments;
       } catch (err) {
+        if (err instanceof CloudStorageUnavailableError) {
+          res.status(err.httpStatus).json({ error: err.message, code: err.code });
+          return;
+        }
         if (err instanceof AttachmentIngestionError) {
           res.status(err.httpStatus).json({
             error: err.message,
@@ -763,10 +828,28 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
         }
       }
 
+      if ((payload.enableTaskPlanning || payload.taskId) && gate.caller.isAuthenticated) {
+        try {
+          await hydrateTaskStoreForCallerFromCloud(gate.caller.key);
+        } catch (err) {
+          if (err instanceof CloudStorageUnavailableError || err instanceof TaskPersistenceError) {
+            writer.send('error', { message: err.message, code: err.code });
+            return;
+          }
+        }
+      }
+
       if (mode === 'debate') {
-        await deps.runStrongDebateMode(payload, writer, undefined, guard.signal);
+        const debatePayload = vercelRuntime
+          ? ({ ...payload, softDeadlineMs: 50_000 } as ChatRequestPayload)
+          : payload;
+        await deps.runStrongDebateMode(debatePayload, writer, undefined, guard.signal);
       } else {
         await deps.runNormalMode(payload, writer, undefined, guard.signal);
+      }
+
+      if ((payload.enableTaskPlanning || payload.taskId) && gate.caller.isAuthenticated) {
+        await persistTaskStoreForCallerToCloud(gate.caller.key).catch(() => undefined);
       }
     } catch (err) {
       if (!sseWriteFailed && !guard.clientAborted() && !res.writableEnded && !res.destroyed) {
@@ -829,7 +912,11 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
         normalized.validatedImage?.byteSize ??
         normalized.originalBytes ??
         Buffer.byteLength(normalized.content, 'utf8');
-      const attachmentId = ephemeralAttachmentStore.put(gate.caller.key, normalized, storedBytes);
+      const attachmentId = await ephemeralAttachmentStore.putAsync(
+        gate.caller.key,
+        normalized,
+        storedBytes,
+      );
 
       res.json({
         ok: true,
@@ -861,6 +948,10 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
       if (guard.clientAborted() || res.headersSent) return;
       if (guard.timedOut()) {
         res.status(504).json({ error: 'Attachment processing timed out. Please try a smaller file.' });
+        return;
+      }
+      if (err instanceof CloudStorageUnavailableError) {
+        res.status(err.httpStatus).json({ error: err.message, code: err.code });
         return;
       }
       if (err instanceof AttachmentIngestionError) {
@@ -1276,6 +1367,15 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
         'Too many media asset requests. Please wait a moment.',
       );
       if (!gate) return;
+
+      if (vercelRuntime) {
+        res.status(503).json({
+          error:
+            'Hosted binary media asset storage is unavailable in Vercel serverless deployments without external object storage.',
+          code: 'MEDIA_STORAGE_UNAVAILABLE',
+        });
+        return;
+      }
 
       const resolved = await deps.resolveMediaAssetPath(req.params.assetId);
       if (!resolved) {
@@ -1832,6 +1932,20 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
 
   function handleTaskApiError(res: express.Response, err: unknown): void {
     if (res.headersSent) return;
+    if (err instanceof CloudStorageUnavailableError) {
+      res.status(err.httpStatus).json({
+        error: err.message,
+        code: err.code,
+      });
+      return;
+    }
+    if (err instanceof TaskPersistenceError) {
+      res.status(err.httpStatus).json({
+        error: err.message,
+        code: err.code,
+      });
+      return;
+    }
     if (err instanceof TaskValidationError) {
       res.status(err.httpStatus).json({
         error: err.message,
@@ -1873,6 +1987,7 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
 
     const guard = createRequestAbortGuard(res, timeouts.chatNormalMs);
     try {
+      await hydrateTaskStoreForCallerFromCloud(gate.caller.key);
       const orchestrator = getDefaultOrchestrator();
       let plan = orchestrator.planTask({
         threadId,
@@ -1889,6 +2004,8 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
           parentSignal: guard.signal,
         });
       }
+
+      await persistTaskStoreForCallerToCloud(gate.caller.key);
 
       if (!guard.clientAborted() && !res.headersSent) {
         res.json({ ok: true, plan, taskPlan: plan });
@@ -1912,12 +2029,17 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
     );
     if (!gate) return;
 
-    const threadId =
-      typeof req.query.threadId === 'string' && req.query.threadId.trim()
-        ? req.query.threadId.trim().slice(0, 128)
-        : 'default_thread';
-    const plans = listThreadTaskPlans(threadId, gate.caller.key);
-    res.json({ ok: true, plans, tasks: plans });
+    try {
+      await hydrateTaskStoreForCallerFromCloud(gate.caller.key);
+      const threadId =
+        typeof req.query.threadId === 'string' && req.query.threadId.trim()
+          ? req.query.threadId.trim().slice(0, 128)
+          : 'default_thread';
+      const plans = listThreadTaskPlans(threadId, gate.caller.key);
+      res.json({ ok: true, plans, tasks: plans });
+    } catch (err) {
+      handleTaskApiError(res, err);
+    }
   }));
 
   // Retrieve a specific caller-scoped task plan
@@ -1931,19 +2053,24 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
     );
     if (!gate) return;
 
-    const threadId =
-      typeof req.query.threadId === 'string' && req.query.threadId.trim()
-        ? req.query.threadId.trim().slice(0, 128)
-        : undefined;
-    const plan = getTaskPlan(req.params.taskId, threadId, gate.caller.key);
-    if (!plan) {
-      res.status(403).json({
-        error: 'Access denied: task does not belong to this caller or thread.',
-        code: 'TASK_ACCESS_DENIED',
-      });
-      return;
+    try {
+      await hydrateTaskStoreForCallerFromCloud(gate.caller.key);
+      const threadId =
+        typeof req.query.threadId === 'string' && req.query.threadId.trim()
+          ? req.query.threadId.trim().slice(0, 128)
+          : undefined;
+      const plan = getTaskPlan(req.params.taskId, threadId, gate.caller.key);
+      if (!plan) {
+        res.status(403).json({
+          error: 'Access denied: task does not belong to this caller or thread.',
+          code: 'TASK_ACCESS_DENIED',
+        });
+        return;
+      }
+      res.json({ ok: true, plan, taskPlan: plan });
+    } catch (err) {
+      handleTaskApiError(res, err);
     }
-    res.json({ ok: true, plan, taskPlan: plan });
   }));
 
   // Execute or continue a task plan batch
@@ -1964,12 +2091,14 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
 
     const guard = createRequestAbortGuard(res, timeouts.chatNormalMs);
     try {
+      await hydrateTaskStoreForCallerFromCloud(gate.caller.key);
       const plan = await getDefaultOrchestrator().executeTaskPlanBatch({
         taskId: req.params.taskId,
         threadId,
         callerKey: gate.caller.key,
         parentSignal: guard.signal,
       });
+      await persistTaskStoreForCallerToCloud(gate.caller.key);
       if (!guard.clientAborted() && !res.headersSent) {
         res.json({ ok: true, plan, taskPlan: plan });
       }
@@ -2009,6 +2138,7 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
 
     const guard = createRequestAbortGuard(res, timeouts.chatNormalMs);
     try {
+      await hydrateTaskStoreForCallerFromCloud(gate.caller.key);
       const plan = await getDefaultOrchestrator().approveAndExecuteTaskStep({
         taskId: req.params.taskId,
         stepId,
@@ -2020,6 +2150,7 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
         parentSignal: guard.signal,
         continueBatch,
       });
+      await persistTaskStoreForCallerToCloud(gate.caller.key);
       if (!guard.clientAborted() && !res.headersSent) {
         res.json({ ok: true, plan, taskPlan: plan });
       }
@@ -2062,6 +2193,7 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
         : undefined;
 
     try {
+      await hydrateTaskStoreForCallerFromCloud(gate.caller.key);
       const result = getDefaultOrchestrator().renewStepApproval({
         taskId: req.params.taskId,
         stepId,
@@ -2071,6 +2203,7 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
         callerKey: gate.caller.key,
         requireExecutableCapability: true,
       });
+      await persistTaskStoreForCallerToCloud(gate.caller.key);
       res.json({ ok: true, ...result, taskPlan: result.plan });
     } catch (err) {
       handleTaskApiError(res, err);
@@ -2118,6 +2251,7 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
     }
 
     try {
+      await hydrateTaskStoreForCallerFromCloud(gate.caller.key);
       const plan = getDefaultOrchestrator().modifyPlan({
         taskId: req.params.taskId,
         threadId,
@@ -2125,6 +2259,7 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
         goal: typeof goal === 'string' ? goal.trim() : undefined,
         stepUpdates,
       });
+      await persistTaskStoreForCallerToCloud(gate.caller.key);
       res.json({ ok: true, plan, taskPlan: plan });
     } catch (err) {
       handleTaskApiError(res, err);
@@ -2148,10 +2283,12 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
         : 'default_thread';
 
     try {
+      await hydrateTaskStoreForCallerFromCloud(gate.caller.key);
       const plan = getDefaultOrchestrator().pauseTask(req.params.taskId, {
         threadId,
         callerKey: gate.caller.key,
       });
+      await persistTaskStoreForCallerToCloud(gate.caller.key);
       res.json({ ok: true, plan, taskPlan: plan });
     } catch (err) {
       handleTaskApiError(res, err);
@@ -2176,12 +2313,14 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
 
     const guard = createRequestAbortGuard(res, timeouts.chatNormalMs);
     try {
+      await hydrateTaskStoreForCallerFromCloud(gate.caller.key);
       const plan = await getDefaultOrchestrator().resumeTask({
         taskId: req.params.taskId,
         threadId,
         callerKey: gate.caller.key,
         parentSignal: guard.signal,
       });
+      await persistTaskStoreForCallerToCloud(gate.caller.key);
       if (!guard.clientAborted() && !res.headersSent) {
         res.json({ ok: true, plan, taskPlan: plan });
       }
@@ -2210,10 +2349,12 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
         : 'default_thread';
 
     try {
+      await hydrateTaskStoreForCallerFromCloud(gate.caller.key);
       const plan = getDefaultOrchestrator().cancelTask(req.params.taskId, {
         threadId,
         callerKey: gate.caller.key,
       });
+      await persistTaskStoreForCallerToCloud(gate.caller.key);
       res.json({ ok: true, plan, taskPlan: plan });
     } catch (err) {
       handleTaskApiError(res, err);
@@ -2268,6 +2409,7 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
         : undefined;
 
     try {
+      await hydrateTaskStoreForCallerFromCloud(gate.caller.key);
       const plan = getDefaultOrchestrator().reconcileTaskStep({
         taskId: req.params.taskId,
         stepId,
@@ -2277,6 +2419,7 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
         threadId,
         callerKey: gate.caller.key,
       });
+      await persistTaskStoreForCallerToCloud(gate.caller.key);
       res.json({ ok: true, plan, taskPlan: plan });
     } catch (err) {
       handleTaskApiError(res, err);
@@ -2294,6 +2437,7 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
       'maps-config',
       60,
       'Maps configuration rate limit reached. Please wait a moment.',
+      { allowGuest: true },
     );
     if (!gate) return;
     res.json({
@@ -2477,6 +2621,7 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
       'skills-catalog',
       60,
       'Skills catalog rate limit reached. Please wait a moment.',
+      { allowGuest: true },
     );
     if (!gate) return;
 
@@ -2565,6 +2710,13 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
 
   function handleSkillApiError(res: express.Response, err: unknown): void {
     if (res.headersSent) return;
+    if (err instanceof CloudStorageUnavailableError) {
+      res.status(err.httpStatus).json({
+        error: err.message,
+        code: err.code,
+      });
+      return;
+    }
     if (err instanceof SkillValidationError) {
       res.status(err.httpStatus).json({
         error: err.message,
@@ -2589,7 +2741,7 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
     if (!gate) return;
 
     try {
-      const registry = getCallerSkillRegistry(gate.caller.key);
+      const registry = await getCallerSkillRegistryAsync(gate.caller.key);
       res.json({
         ok: true,
         ownerKey: gate.caller.key,
@@ -2612,7 +2764,7 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
 
     try {
       assertNoSpoofedSkillOwner(req, gate.caller.key);
-      const registry = getCallerSkillRegistry(gate.caller.key);
+      const registry = await getCallerSkillRegistryAsync(gate.caller.key);
       const enableImmediately = req.body?.enabled !== false;
       const entry = registry.install(
         {
@@ -2632,6 +2784,7 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
         },
         enableImmediately,
       );
+      await registry.persistToCloud();
       res.json({ ok: true, skill: entry });
     } catch (err) {
       handleSkillApiError(res, err);
@@ -2657,12 +2810,13 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
         });
         return;
       }
-      const registry = getCallerSkillRegistry(gate.caller.key);
+      const registry = await getCallerSkillRegistryAsync(gate.caller.key);
       const updated = registry.setEnabled(
         req.params.id,
         req.body.enabled,
         extractSkillConcurrencyExpectation(req),
       );
+      await registry.persistToCloud();
       res.json({ ok: true, skill: updated });
     } catch (err) {
       handleSkillApiError(res, err);
@@ -2697,7 +2851,7 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
         typeof req.body?.expectedIntegrityHash === 'string'
           ? req.body.expectedIntegrityHash
           : undefined;
-      const registry = getCallerSkillRegistry(gate.caller.key);
+      const registry = await getCallerSkillRegistryAsync(gate.caller.key);
       const updated = registry.update(
         req.params.id,
         {
@@ -2708,6 +2862,7 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
         },
         extractSkillConcurrencyExpectation(req),
       );
+      await registry.persistToCloud();
       res.json({ ok: true, skill: updated });
     } catch (err) {
       handleSkillApiError(res, err);
@@ -2726,11 +2881,12 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
 
     try {
       assertNoSpoofedSkillOwner(req, gate.caller.key);
-      const registry = getCallerSkillRegistry(gate.caller.key);
+      const registry = await getCallerSkillRegistryAsync(gate.caller.key);
       const restored = registry.rollback(
         req.params.id,
         extractSkillConcurrencyExpectation(req),
       );
+      await registry.persistToCloud();
       res.json({ ok: true, skill: restored });
     } catch (err) {
       handleSkillApiError(res, err);
@@ -2749,11 +2905,12 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
 
     try {
       assertNoSpoofedSkillOwner(req, gate.caller.key);
-      const registry = getCallerSkillRegistry(gate.caller.key);
+      const registry = await getCallerSkillRegistryAsync(gate.caller.key);
       const removed = registry.uninstall(
         req.params.id,
         extractSkillConcurrencyExpectation(req),
       );
+      await registry.persistToCloud();
       if (!removed) {
         res.status(404).json({
           error: `Skill "${req.params.id}" is not installed.`,
@@ -2773,6 +2930,27 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
 
   function handleStudioApiError(res: express.Response, err: unknown): void {
     if (res.headersSent) return;
+    if (err instanceof CloudStorageUnavailableError) {
+      res.status(err.httpStatus).json({
+        error: err.message,
+        code: err.code,
+      });
+      return;
+    }
+    if (err instanceof TaskPersistenceError) {
+      res.status(err.httpStatus).json({
+        error: err.message,
+        code: err.code,
+      });
+      return;
+    }
+    if (err instanceof MediaStorageUnavailableError) {
+      res.status(err.status).json({
+        error: err.message,
+        code: err.code,
+      });
+      return;
+    }
     if (err instanceof StudioValidationError) {
       res.status(err.httpStatus).json({
         error: err.message,
@@ -2808,6 +2986,7 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
       'studios-discovery',
       60,
       'Discovery Studio rate limit reached. Please wait a moment.',
+      { allowGuest: true },
     );
     if (!gate) return;
 
@@ -2838,6 +3017,7 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
       'studios-discovery',
       60,
       'Discovery Studio rate limit reached. Please wait a moment.',
+      { allowGuest: true },
     );
     if (!gate) return;
 
@@ -2856,12 +3036,14 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
     if (!gate) return;
 
     try {
+      await hydrateStudioStateForCallerFromCloud(gate.caller.key);
       const ranking = submitToolTierVote({
         callerKey: gate.caller.key,
         toolId: req.params.toolId,
         tier: typeof req.body?.tier === 'string' ? req.body.tier : '',
         rationale: typeof req.body?.rationale === 'string' ? req.body.rationale : undefined,
       });
+      await persistStudioStateForCallerToCloud(gate.caller.key);
       res.json({ ok: true, ranking });
     } catch (err) {
       handleStudioApiError(res, err);
@@ -2879,6 +3061,7 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
     if (!gate) return;
 
     try {
+      await hydrateStudioStateForCallerFromCloud(gate.caller.key);
       const outcome = submitToolReview({
         callerKey: gate.caller.key,
         toolId: req.params.toolId,
@@ -2888,6 +3071,7 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
         useCase: typeof req.body?.useCase === 'string' ? req.body.useCase : undefined,
         body: typeof req.body?.body === 'string' ? req.body.body : '',
       });
+      await persistStudioStateForCallerToCloud(gate.caller.key);
       res.json({ ok: true, ...outcome });
     } catch (err) {
       handleStudioApiError(res, err);
@@ -2901,6 +3085,7 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
       'studios-github',
       20,
       'GitHub intelligence rate limit reached. Please wait a moment.',
+      { allowGuest: true },
     );
     if (!gate) return;
 
@@ -2998,8 +3183,13 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
     );
     if (!gate) return;
 
-    const projects = listCreativeProjects(gate.caller.key);
-    res.json({ ok: true, projects });
+    try {
+      await hydrateStudioStateForCallerFromCloud(gate.caller.key);
+      const projects = listCreativeProjects(gate.caller.key);
+      res.json({ ok: true, projects });
+    } catch (err) {
+      handleStudioApiError(res, err);
+    }
   }));
 
   app.post('/api/studios/creative/projects', jsonSmall, asyncHandler(async (req, res) => {
@@ -3013,6 +3203,7 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
     if (!gate) return;
 
     try {
+      await hydrateStudioStateForCallerFromCloud(gate.caller.key);
       const project = generateAndSaveDevelopmentProject({
         callerKey: gate.caller.key,
         projectId: typeof req.body?.projectId === 'string' ? req.body.projectId : undefined,
@@ -3024,6 +3215,7 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
         customCss: typeof req.body?.customCss === 'string' ? req.body.customCss : undefined,
         customJs: typeof req.body?.customJs === 'string' ? req.body.customJs : undefined,
       });
+      await persistStudioStateForCallerToCloud(gate.caller.key);
       res.json({ ok: true, project });
     } catch (err) {
       handleStudioApiError(res, err);
@@ -3067,6 +3259,7 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
 
     const guard = createRequestAbortGuard(res, timeouts.chatNormalMs);
     try {
+      await hydrateTaskStoreForCallerFromCloud(gate.caller.key);
       const workflow = await compileAndPlanAutomationWorkflow({
         callerKey: gate.caller.key,
         threadId: typeof req.body?.threadId === 'string' ? req.body.threadId : undefined,
@@ -3075,6 +3268,7 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
         autoExecuteSafeSteps: req.body?.autoExecuteSafeSteps !== false,
         parentSignal: guard.signal,
       });
+      await persistTaskStoreForCallerToCloud(gate.caller.key);
       if (!guard.clientAborted() && !res.headersSent) {
         res.json({ ok: true, workflow });
       }
@@ -3096,20 +3290,25 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
     );
     if (!gate) return;
 
-    const threadId =
-      typeof req.query.threadId === 'string' && req.query.threadId.trim()
-        ? req.query.threadId.trim().slice(0, 128)
-        : undefined;
-    const plan = getTaskPlan(req.params.taskId, threadId, gate.caller.key);
-    if (!plan) {
-      res.status(403).json({
-        error: 'Access denied: workflow does not belong to this caller.',
-        code: 'WORKFLOW_ACCESS_DENIED',
-      });
-      return;
+    try {
+      await hydrateTaskStoreForCallerFromCloud(gate.caller.key);
+      const threadId =
+        typeof req.query.threadId === 'string' && req.query.threadId.trim()
+          ? req.query.threadId.trim().slice(0, 128)
+          : undefined;
+      const plan = getTaskPlan(req.params.taskId, threadId, gate.caller.key);
+      if (!plan) {
+        res.status(403).json({
+          error: 'Access denied: workflow does not belong to this caller.',
+          code: 'WORKFLOW_ACCESS_DENIED',
+        });
+        return;
+      }
+      const workflow = buildWorkflowBlueprintFromTaskPlan(plan);
+      res.json({ ok: true, workflow });
+    } catch (err) {
+      handleStudioApiError(res, err);
     }
-    const workflow = buildWorkflowBlueprintFromTaskPlan(plan);
-    res.json({ ok: true, workflow });
   }));
 
   // 4. Learning Studio (Memory Palace, SM-2 Flashcards, Skill Challenges, Habits, Box Breathing)
@@ -3123,8 +3322,13 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
     );
     if (!gate) return;
 
-    const snapshot = getLearningStudioSnapshot(gate.caller.key);
-    res.json({ ok: true, ...snapshot });
+    try {
+      await hydrateStudioStateForCallerFromCloud(gate.caller.key);
+      const snapshot = getLearningStudioSnapshot(gate.caller.key);
+      res.json({ ok: true, ...snapshot });
+    } catch (err) {
+      handleStudioApiError(res, err);
+    }
   }));
 
   app.post('/api/studios/learning/memory-palace', jsonSmall, asyncHandler(async (req, res) => {
@@ -3138,12 +3342,14 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
     if (!gate) return;
 
     try {
+      await hydrateStudioStateForCallerFromCloud(gate.caller.key);
       const palace = createMemoryPalaceExercise({
         callerKey: gate.caller.key,
         title: typeof req.body?.title === 'string' ? req.body.title : undefined,
         topic: typeof req.body?.topic === 'string' ? req.body.topic : '',
         concepts: Array.isArray(req.body?.concepts) ? req.body.concepts : undefined,
       });
+      await persistStudioStateForCallerToCloud(gate.caller.key);
       res.json({ ok: true, palace });
     } catch (err) {
       handleStudioApiError(res, err);
@@ -3161,6 +3367,7 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
     if (!gate) return;
 
     try {
+      await hydrateStudioStateForCallerFromCloud(gate.caller.key);
       const evaluation = evaluateMemoryPalaceRecall({
         callerKey: gate.caller.key,
         palaceId: req.params.palaceId,
@@ -3169,6 +3376,7 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
             ? (req.body.answersByLocusId as Record<string, string>)
             : {},
       });
+      await persistStudioStateForCallerToCloud(gate.caller.key);
       res.json({ ok: true, ...evaluation });
     } catch (err) {
       handleStudioApiError(res, err);
@@ -3186,12 +3394,14 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
     if (!gate) return;
 
     try {
+      await hydrateStudioStateForCallerFromCloud(gate.caller.key);
       const card = createSpacedRepetitionCard({
         callerKey: gate.caller.key,
         deckTopic: typeof req.body?.deckTopic === 'string' ? req.body.deckTopic : '',
         frontPrompt: typeof req.body?.frontPrompt === 'string' ? req.body.frontPrompt : '',
         backAnswer: typeof req.body?.backAnswer === 'string' ? req.body.backAnswer : '',
       });
+      await persistStudioStateForCallerToCloud(gate.caller.key);
       res.json({ ok: true, card });
     } catch (err) {
       handleStudioApiError(res, err);
@@ -3209,11 +3419,13 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
     if (!gate) return;
 
     try {
+      await hydrateStudioStateForCallerFromCloud(gate.caller.key);
       const card = reviewSpacedRepetitionCard({
         callerKey: gate.caller.key,
         cardId: req.params.cardId,
         quality: Number(req.body?.quality),
       });
+      await persistStudioStateForCallerToCloud(gate.caller.key);
       res.json({ ok: true, card });
     } catch (err) {
       handleStudioApiError(res, err);
@@ -3231,6 +3443,7 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
     if (!gate) return;
 
     try {
+      await hydrateStudioStateForCallerFromCloud(gate.caller.key);
       const challenge = generateSkillLearningChallenge({
         callerKey: gate.caller.key,
         skillName: typeof req.body?.skillName === 'string' ? req.body.skillName : '',
@@ -3238,6 +3451,7 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
         weeklyHoursAvailable: Number(req.body?.weeklyHoursAvailable),
         learningGoal: typeof req.body?.learningGoal === 'string' ? req.body.learningGoal : undefined,
       });
+      await persistStudioStateForCallerToCloud(gate.caller.key);
       res.json({ ok: true, challenge });
     } catch (err) {
       handleStudioApiError(res, err);
@@ -3255,6 +3469,7 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
     if (!gate) return;
 
     try {
+      await hydrateStudioStateForCallerFromCloud(gate.caller.key);
       const habit = recordHabitCheckIn({
         callerKey: gate.caller.key,
         habitId: typeof req.body?.habitId === 'string' ? req.body.habitId : undefined,
@@ -3263,6 +3478,7 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
         targetFrequency: req.body?.targetFrequency,
         dateIso: typeof req.body?.dateIso === 'string' ? req.body.dateIso : undefined,
       });
+      await persistStudioStateForCallerToCloud(gate.caller.key);
       res.json({ ok: true, habit });
     } catch (err) {
       handleStudioApiError(res, err);
@@ -3277,32 +3493,55 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
       'studios-trading',
       60,
       'Trading Studio rate limit reached. Please wait a moment.',
+      { allowGuest: true },
     );
     if (!gate) return;
 
-    const datasets = Object.values(VERIFIED_HISTORICAL_DATASETS).map((d) => ({
-      symbol: d.symbol,
-      name: d.name,
-      assetClass: d.assetClass,
-      timeframe: d.timeframe,
-      datasetSource: d.datasetSource,
-      periodStart: d.periodStart,
-      periodEnd: d.periodEnd,
-      isLiveFeed: d.isLiveFeed,
-      provenanceNotice: d.provenanceNotice,
-      candleCount: d.candles.length,
-      latestClose: d.candles[d.candles.length - 1]?.close ?? null,
-    }));
+    try {
+      const storageStatus = getCloudStorageStatus();
+      if (gate.caller.isAuthenticated && storageStatus.persistentAvailable) {
+        await hydrateStudioStateForCallerFromCloud(gate.caller.key);
+      }
 
-    const account = getPaperTradingAccount(gate.caller.key);
-    res.json({
-      ok: true,
-      simulationModeOnly: true,
-      liveTradingAllowed: false,
-      openSourceEnginesAudit: OPEN_SOURCE_TRADING_ENGINES,
-      datasets,
-      paperAccount: account,
-    });
+      const datasets = Object.values(VERIFIED_HISTORICAL_DATASETS).map((d) => ({
+        symbol: d.symbol,
+        name: d.name,
+        assetClass: d.assetClass,
+        timeframe: d.timeframe,
+        datasetSource: d.datasetSource,
+        periodStart: d.periodStart,
+        periodEnd: d.periodEnd,
+        isLiveFeed: d.isLiveFeed,
+        provenanceNotice: d.provenanceNotice,
+        candleCount: d.candles.length,
+        latestClose: d.candles[d.candles.length - 1]?.close ?? null,
+      }));
+
+      const account =
+        gate.caller.isAuthenticated && storageStatus.persistentAvailable
+          ? getPaperTradingAccount(gate.caller.key)
+          : {
+              callerKey: 'guest',
+              initialCashUsd: 100_000,
+              cashBalanceUsd: 100_000,
+              equityUsd: 100_000,
+              realizedPnlUsd: 0,
+              unrealizedPnlUsd: 0,
+              positions: {},
+              trades: [],
+              updatedAt: Date.now(),
+            };
+      res.json({
+        ok: true,
+        simulationModeOnly: true,
+        liveTradingAllowed: false,
+        openSourceEnginesAudit: OPEN_SOURCE_TRADING_ENGINES,
+        datasets,
+        paperAccount: account,
+      });
+    } catch (err) {
+      handleStudioApiError(res, err);
+    }
   }));
 
   app.post('/api/studios/trading/indicators', jsonSmall, asyncHandler(async (req, res) => {
@@ -3364,6 +3603,7 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
     if (!gate) return;
 
     try {
+      await hydrateStudioStateForCallerFromCloud(gate.caller.key);
       const outcome = submitPaperTradingOrder({
         callerKey: gate.caller.key,
         symbol: typeof req.body?.symbol === 'string' ? req.body.symbol : '',
@@ -3379,6 +3619,7 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
         exchangeSecret:
           typeof req.body?.exchangeSecret === 'string' ? req.body.exchangeSecret : undefined,
       });
+      await persistStudioStateForCallerToCloud(gate.caller.key);
       res.json({ ok: true, ...outcome });
     } catch (err) {
       handleStudioApiError(res, err);
@@ -3395,8 +3636,14 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
     );
     if (!gate) return;
 
-    const account = resetPaperTradingAccount(gate.caller.key);
-    res.json({ ok: true, account });
+    try {
+      await hydrateStudioStateForCallerFromCloud(gate.caller.key);
+      const account = resetPaperTradingAccount(gate.caller.key);
+      await persistStudioStateForCallerToCloud(gate.caller.key);
+      res.json({ ok: true, account });
+    } catch (err) {
+      handleStudioApiError(res, err);
+    }
   }));
 
   // ==========================================================================
@@ -3410,15 +3657,21 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
       'studios-engineering',
       60,
       'Engineering Studio rate limit reached. Please wait a moment.',
+      { allowGuest: true },
     );
     if (!gate) return;
 
     const matrix = getCapabilityHonestyMatrix();
+    const canReadCallerState =
+      gate.caller.isAuthenticated && matrix.storageHealth.status !== 'unavailable';
+    if (canReadCallerState) {
+      await hydrateEngineeringCallerFromCloud(gate.caller.key);
+    }
     res.json({
       ok: true,
       ...matrix,
-      quotaUsage: getCallerQuotaUsage(gate.caller.key),
-      auditTrail: listEngineeringAuditTrail(gate.caller.key),
+      quotaUsage: canReadCallerState ? getCallerQuotaUsage(gate.caller.key) : null,
+      auditTrail: canReadCallerState ? listEngineeringAuditTrail(gate.caller.key) : [],
       sampleRepositories: PERMITTED_SAMPLE_REPOSITORIES.map((r) => ({
         repoId: r.repoId,
         name: r.name,
@@ -3427,9 +3680,11 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
         description: r.description,
         fileCount: r.files.length,
       })),
-      recentAnalyses: listReverseEngineeringAnalyses(gate.caller.key),
-      isolatedWorkspaces: listIsolatedWorkspaces(gate.caller.key),
-      improvementProposals: listContinuousImprovementProposals(gate.caller.key),
+      recentAnalyses: canReadCallerState ? listReverseEngineeringAnalyses(gate.caller.key) : [],
+      isolatedWorkspaces: canReadCallerState ? listIsolatedWorkspaces(gate.caller.key) : [],
+      improvementProposals: canReadCallerState
+        ? listContinuousImprovementProposals(gate.caller.key)
+        : [],
     });
   }));
 
@@ -3445,6 +3700,7 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
 
     const guard = createRequestAbortGuard(res, timeouts.fetchUrlMs);
     try {
+      await hydrateEngineeringCallerFromCloud(gate.caller.key);
       const rawType =
         typeof req.body?.materialType === 'string' ? req.body.materialType.trim() : 'source_repository';
       const allowedMaterialTypes = new Set<ReverseEngineeringMaterialType>([
@@ -3498,6 +3754,7 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
         signal: guard.signal,
       });
 
+      await persistEngineeringCallerToCloud(gate.caller.key);
       if (!guard.clientAborted() && !res.headersSent) {
         res.json({ ok: true, report });
       }
@@ -3520,6 +3777,7 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
     if (!gate) return;
 
     try {
+      await hydrateEngineeringCallerFromCloud(gate.caller.key);
       const analysisId =
         typeof req.body?.analysisId === 'string' ? req.body.analysisId.trim() : '';
       if (!analysisId) {
@@ -3533,6 +3791,7 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
         callerKey: gate.caller.key,
         analysisId,
       });
+      await persistEngineeringCallerToCloud(gate.caller.key);
       res.json({ ok: true, ...outcome });
     } catch (err) {
       handleStudioApiError(res, err);
@@ -3553,6 +3812,7 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
       if (!gate) return;
 
       try {
+        await hydrateEngineeringCallerFromCloud(gate.caller.key);
         const decision: 'approved' | 'rejected' =
           req.body?.decision === 'rejected' ? 'rejected' : 'approved';
         const workspace = reviewIsolatedWorkspacePatch({
@@ -3561,6 +3821,7 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
           patchId: req.params.patchId,
           decision,
         });
+        await persistEngineeringCallerToCloud(gate.caller.key);
         res.json({ ok: true, workspace });
       } catch (err) {
         handleStudioApiError(res, err);
@@ -3579,6 +3840,7 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
     if (!gate) return;
 
     try {
+      assertPersistentStorageAvailable();
       const matrix = generateProductIntelligenceComparison({
         productIds: Array.isArray(req.body?.productIds) ? req.body.productIds : undefined,
         observationDateIso:
@@ -3604,6 +3866,8 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
 
     const guard = createRequestAbortGuard(res, timeouts.chatNormalMs);
     try {
+      await hydrateEngineeringCallerFromCloud(gate.caller.key);
+      await hydrateTaskStoreForCallerFromCloud(gate.caller.key);
       const selection = await runDynamicCapabilitySelection({
         callerKey: gate.caller.key,
         threadId: typeof req.body?.threadId === 'string' ? req.body.threadId : undefined,
@@ -3611,6 +3875,8 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
         executePermittedSafeSteps: req.body?.executePermittedSafeSteps !== false,
         signal: guard.signal,
       });
+      await persistTaskStoreForCallerToCloud(gate.caller.key);
+      await persistEngineeringCallerToCloud(gate.caller.key);
       if (!guard.clientAborted() && !res.headersSent) {
         res.json({ ok: true, selection });
       }
@@ -3633,6 +3899,7 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
     if (!gate) return;
 
     try {
+      await hydrateEngineeringCallerFromCloud(gate.caller.key);
       const rawFocus = typeof req.body?.focusArea === 'string' ? req.body.focusArea : undefined;
       const focusArea =
         rawFocus === 'context_budget_and_routing' ||
@@ -3649,6 +3916,7 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
         workspaceId,
         focusArea,
       });
+      await persistEngineeringCallerToCloud(gate.caller.key);
       res.json({ ok: true, proposal });
     } catch (err) {
       handleStudioApiError(res, err);
@@ -3669,6 +3937,7 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
       if (!gate) return;
 
       try {
+        await hydrateEngineeringCallerFromCloud(gate.caller.key);
         const decision: 'approve' | 'reject' =
           req.body?.decision === 'reject' ? 'reject' : 'approve';
         const proposal = await approveOrRejectContinuousImprovement({
@@ -3680,6 +3949,7 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
           reviewerNotes:
             typeof req.body?.reviewerNotes === 'string' ? req.body.reviewerNotes : undefined,
         });
+        await persistEngineeringCallerToCloud(gate.caller.key);
         res.json({ ok: true, proposal });
       } catch (err) {
         handleStudioApiError(res, err);
@@ -3701,10 +3971,12 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
       if (!gate) return;
 
       try {
+        await hydrateEngineeringCallerFromCloud(gate.caller.key);
         const proposal = rollbackContinuousImprovementProposal({
           callerKey: gate.caller.key,
           proposalId: req.params.proposalId,
         });
+        await persistEngineeringCallerToCloud(gate.caller.key);
         res.json({ ok: true, proposal });
       } catch (err) {
         handleStudioApiError(res, err);
@@ -3723,11 +3995,13 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
     if (!gate) return;
 
     try {
+      await hydrateEngineeringCallerFromCloud(gate.caller.key);
       const workflowReport = await runEndToEndSampleRepositoryDemonstration({
         callerKey: gate.caller.key,
         sampleRepoId:
           typeof req.body?.sampleRepoId === 'string' ? req.body.sampleRepoId : undefined,
       });
+      await persistEngineeringCallerToCloud(gate.caller.key);
       res.json({ ok: true, workflowReport });
     } catch (err) {
       handleStudioApiError(res, err);
@@ -3743,7 +4017,7 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
   // Clean JSON error middleware for body-parser 413 (Payload Too Large), 400 (Malformed JSON), and async route rejections
   app.use(
     (
-      err: Error & { status?: number; statusCode?: number; type?: string },
+      err: Error & { status?: number; statusCode?: number; type?: string; code?: string },
       _req: express.Request,
       res: express.Response,
       next: express.NextFunction,
@@ -3754,6 +4028,14 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
       }
       if (res.headersSent) {
         next(err);
+        return;
+      }
+      if (err instanceof CloudStorageUnavailableError) {
+        res.status(err.httpStatus).json({ error: err.message, code: err.code });
+        return;
+      }
+      if (err instanceof MediaStorageUnavailableError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
         return;
       }
       if (err.type === 'entity.too.large' || err.status === 413 || err.statusCode === 413) {

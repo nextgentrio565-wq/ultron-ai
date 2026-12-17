@@ -100,6 +100,10 @@ export const StudyPackModal: React.FC<StudyPackModalProps> = ({
         }),
       });
 
+      if (res.status === 401) {
+        throw new Error('Sign in with Google to generate Study Packs.');
+      }
+
       const data = await res.json();
       if (!res.ok) {
         throw new Error(data?.error || 'Could not generate Study Pack right now.');

@@ -8,7 +8,7 @@ import {
   ephemeralAttachmentStore,
   ingestSingleAttachment,
 } from '../server/attachmentIngestion.ts';
-import { resetRateLimitStoresForTesting } from '../server/ledger.ts';
+import { getConfiguredFirebaseProjectId, resetRateLimitStoresForTesting } from '../server/ledger.ts';
 import {
   ModelRegistry,
   V1_APPROVED_CHAT_MODEL_KEYS,
@@ -317,6 +317,27 @@ function createMemoryWriter() {
       });
     },
     isClosed: () => false,
+  };
+}
+
+function buildTestCallerVerificationOptions() {
+  const projectId = getConfiguredFirebaseProjectId() || 'test-firebase-project';
+  const nowSec = Math.floor(Date.now() / 1000);
+  return {
+    expectedProjectId: projectId,
+    verifier: async (token: string) => {
+      if (token === 'valid.alice.token') {
+        return {
+          aud: projectId,
+          iss: `https://securetoken.google.com/${projectId}`,
+          sub: 'user_alice_p7',
+          uid: 'user_alice_p7',
+          iat: nowSec - 10,
+          exp: nowSec + 3600,
+        } as DecodedIdToken;
+      }
+      throw new Error('Invalid token');
+    },
   };
 }
 
@@ -851,6 +872,7 @@ test('Multimodal Attachments', 'real PNG upload extracts attachmentId, preserves
   const { orchestrator } = buildTestOrchestrator(buildTestAdapters({ gemini, groq }));
 
   const app = createApiApp({
+    callerVerificationOptions: buildTestCallerVerificationOptions(),
     runNormalMode: async (payload, writer, onSuccess, signal) => {
       capturedChatRequests.push({
         prompt: payload.prompt,
@@ -870,10 +892,21 @@ test('Multimodal Attachments', 'real PNG upload extracts attachmentId, preserves
     const pngBuf = createValidPng(8, 6);
     const pngFile = new File([new Uint8Array(pngBuf)], 'diagram.png', { type: 'image/png' });
 
+    const guestPng = await fetch(`${srv.baseUrl}/api/attachments/extract`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'diagram.png',
+        content: `data:image/png;base64,${pngBuf.toString('base64')}`,
+        isImage: true,
+      }),
+    });
+    assert.equal(guestPng.status, 401);
+
     const item = await processAndExtractAttachmentFile(pngFile, {
       modeHint: 'image',
       endpointUrl: `${srv.baseUrl}/api/attachments/extract`,
-      headersProvider: async () => ({ 'X-Ultron-Session': 'test_session_image_1' }),
+      headersProvider: async () => ({ Authorization: 'Bearer valid.alice.token' }),
     });
 
     assert.ok(item.attachmentId, 'Expected caller-scoped attachmentId from /api/attachments/extract');
@@ -903,7 +936,7 @@ test('Multimodal Attachments', 'real PNG upload extracts attachmentId, preserves
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'X-Ultron-Session': 'test_session_image_1',
+        Authorization: 'Bearer valid.alice.token',
       },
       body: JSON.stringify({
         prompt: 'Describe the colors in this diagram',
@@ -949,6 +982,7 @@ test('Multimodal Attachments', 'PDF and DOCX files upload via binary base64 extr
   const { orchestrator } = buildTestOrchestrator(buildTestAdapters({ gemini }));
 
   const app = createApiApp({
+    callerVerificationOptions: buildTestCallerVerificationOptions(),
     runNormalMode: async (payload, writer, onSuccess, signal) => {
       capturedAttachmentContents = (payload.attachments || []).map((a) => a.content);
       await orchestrator.runNormalMode(payload, writer, onSuccess, signal);
@@ -970,11 +1004,11 @@ test('Multimodal Attachments', 'PDF and DOCX files upload via binary base64 extr
 
     const pdfItem = await processAndExtractAttachmentFile(pdfFile, {
       endpointUrl: `${srv.baseUrl}/api/attachments/extract`,
-      headersProvider: async () => ({}),
+      headersProvider: async () => ({ Authorization: 'Bearer valid.alice.token' }),
     });
     const docxItem = await processAndExtractAttachmentFile(docxFile, {
       endpointUrl: `${srv.baseUrl}/api/attachments/extract`,
-      headersProvider: async () => ({}),
+      headersProvider: async () => ({ Authorization: 'Bearer valid.alice.token' }),
     });
 
     assert.equal(pdfItem.kind, 'pdf');
@@ -990,7 +1024,10 @@ test('Multimodal Attachments', 'PDF and DOCX files upload via binary base64 extr
     const serialized = serializeAttachmentsForChatRequest([pdfItem, docxItem]);
     const chatRes = await fetch(`${srv.baseUrl}/api/chat`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer valid.alice.token',
+      },
       body: JSON.stringify({
         prompt: 'Summarize both attached documents',
         mode: 'normal',
@@ -1104,6 +1141,7 @@ test('Attachment Security', 'rejects invalid files, oversized files, SVG uploads
         processAndExtractAttachmentFile(fakePng, {
           modeHint: 'image',
           endpointUrl: `${srv.baseUrl}/api/attachments/extract`,
+          headersProvider: async () => ({ Authorization: `Bearer ${tokenA}` }),
         }),
       /valid|supported image|signature|corrupt/i,
     );

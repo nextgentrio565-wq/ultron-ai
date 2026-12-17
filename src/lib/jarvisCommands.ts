@@ -1,5 +1,5 @@
 import type { ChatMode, WebSearchPreference } from '../types/ultron';
-import type { UltronCommandSection } from '../components/UnifiedStudiosView';
+import type { UltronCommandSection } from './commandSections';
 
 export type JarvisSlashCommandResult =
   | { type: 'none' }

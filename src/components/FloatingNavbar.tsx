@@ -15,11 +15,10 @@ import {
   Settings,
   Sun,
 } from 'lucide-react';
-import { ChatMessage, ChatThread, DrawerType } from '../types/ultron';
+import { ChatMessage, ChatThread, DrawerType, type SettingsTab } from '../types/ultron';
 import type { AppearanceMode } from '../lib/theme';
 import { UltronLogo } from './UltronLogo';
 import { ExportThreadMenu } from './ExportThreadMenu';
-import type { SettingsTab } from './SettingsModal';
 import {
   EASE_OUT_EXPO,
   TACTILE_TAP,
@@ -28,7 +27,7 @@ import {
 import {
   ULTRON_COMMAND_SECTIONS,
   type UltronCommandSection,
-} from './UnifiedStudiosView';
+} from '../lib/commandSections';
 
 interface FloatingNavbarProps {
   showWelcome: boolean;

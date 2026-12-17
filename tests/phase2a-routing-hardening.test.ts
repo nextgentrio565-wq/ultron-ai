@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import type { DecodedIdToken } from 'firebase-admin/auth';
 import {
   distillTrainingRule,
   enhanceMediaPrompt,
@@ -10,6 +11,7 @@ import {
   polishUserPrompt,
   reflectAndEvolveMemory,
 } from '../server/aiEngine.ts';
+import { getConfiguredFirebaseProjectId } from '../server/ledger.ts';
 import { createApiApp } from '../server.ts';
 import {
   ModelRegistry,
@@ -659,7 +661,25 @@ async function main(): Promise<void> {
       assert.equal(probeCallCount, 4);
 
       // HTTP endpoint verification via createApiApp (GET /api/health + POST /api/health/verify)
+      const projectId = getConfiguredFirebaseProjectId() || 'test-firebase-project';
+      const nowSec = Math.floor(Date.now() / 1000);
       const app = createApiApp({
+        callerVerificationOptions: {
+          expectedProjectId: projectId,
+          verifier: async (token: string) => {
+            if (token === 'valid.alice.token') {
+              return {
+                aud: projectId,
+                iss: `https://securetoken.google.com/${projectId}`,
+                sub: 'user_alice_2a',
+                uid: 'user_alice_2a',
+                iat: nowSec - 10,
+                exp: nowSec + 3600,
+              } as DecodedIdToken;
+            }
+            throw new Error('Invalid token');
+          },
+        },
         getApprovedModelsHealth: () => router.getApprovedModelsHealth(),
         verifyApprovedModels: (opts) => router.verifyApprovedModels(opts),
       });
@@ -675,9 +695,19 @@ async function main(): Promise<void> {
         assert.equal(healthJson.v1Scope.enforced, true);
         assert.equal(healthJson.v1Scope.approvedModelCount, 4);
 
-        const verifyRes = await fetch(`${baseUrl}/api/health/verify`, {
+        const guestVerifyRes = await fetch(`${baseUrl}/api/health/verify`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ force: false }),
+        });
+        assert.equal(guestVerifyRes.status, 401);
+
+        const verifyRes = await fetch(`${baseUrl}/api/health/verify`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: 'Bearer valid.alice.token',
+          },
           body: JSON.stringify({ force: false }),
         });
         assert.equal(verifyRes.status, 200);
@@ -696,7 +726,10 @@ async function main(): Promise<void> {
         clock += 61_000;
         const freshRes = await fetch(`${baseUrl}/api/health/verify`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: 'Bearer valid.alice.token',
+          },
           body: JSON.stringify({ force: false }),
         });
         assert.equal(freshRes.status, 200);

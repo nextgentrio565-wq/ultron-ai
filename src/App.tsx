@@ -160,18 +160,15 @@ import { serializeAttachmentsForChatRequest } from './lib/attachments';
 import { Sidebar } from './components/Sidebar';
 import { CommandDock, STUDIO_MODEL_PILLS, StudioModelId } from './components/CommandDock';
 import { TaskExecutionPanel } from './components/TaskExecutionPanel';
-import { Drawers } from './components/Drawers';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { UltronLogo } from './components/UltronLogo';
 import { ActiveTurnIndicator, ThinkingBar } from './components/ThinkingBar';
 import { MarkdownRenderer } from './components/MarkdownRenderer';
 import { MediaViewer } from './components/MediaViewer';
 import { MediaGenerationCard, MediaGenerationProgress } from './components/MediaGenerationCard';
 import { CouncilBadge } from './components/CouncilBadges';
-import { SettingsModal, SettingsTab } from './components/SettingsModal';
-import { LiveVoiceOrb } from './components/LiveVoiceOrb';
 import { DebateVerdictCard } from './components/DebateVerdictCard';
 import { GroundedCitationsBar } from './components/GroundedCitationsBar';
-import { StudyPackModal } from './components/StudyPackModal';
 import { ActiveTextSelection, SelectionToolbar } from './components/SelectionToolbar';
 import { ShareGuardModal } from './components/ShareGuardModal';
 import { FloatingNavbar } from './components/FloatingNavbar';
@@ -213,12 +210,29 @@ const VisualRegionSearchModal = lazy(() =>
     default: m.VisualRegionSearchModal,
   })),
 );
+const UnifiedStudiosView = lazy(() =>
+  import('./components/UnifiedStudiosView').then((m) => ({ default: m.UnifiedStudiosView })),
+);
+const SettingsModal = lazy(() =>
+  import('./components/SettingsModal').then((m) => ({ default: m.SettingsModal })),
+);
+const StudyPackModal = lazy(() =>
+  import('./components/StudyPackModal').then((m) => ({ default: m.StudyPackModal })),
+);
+const Drawers = lazy(() =>
+  import('./components/Drawers').then((m) => ({ default: m.Drawers })),
+);
+const JarvisCommandPalette = lazy(() =>
+  import('./components/JarvisCommandPalette').then((m) => ({ default: m.JarvisCommandPalette })),
+);
+const LiveVoiceOrb = lazy(() =>
+  import('./components/LiveVoiceOrb').then((m) => ({ default: m.LiveVoiceOrb })),
+);
 import {
   ULTRON_COMMAND_SECTIONS,
-  UnifiedStudiosView,
   type UltronCommandSection,
-} from './components/UnifiedStudiosView';
-import { JarvisCommandPalette } from './components/JarvisCommandPalette';
+} from './lib/commandSections';
+import type { SettingsTab } from './types/ultron';
 import {
   type JarvisCommandItem,
   parseJarvisSlashCommand,
@@ -2624,6 +2638,15 @@ export default function App() {
 
           if (!res.ok) {
             const errData = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+            if (res.status === 401) {
+              setErrorBanner(
+                typeof errData.error === 'string' && errData.error.trim()
+                  ? errData.error
+                  : 'Sign in with Google to use Media Studio generation.',
+              );
+              setStreamingMsg(null);
+              return;
+            }
             if (res.status === 429) {
               setErrorBanner(
                 typeof errData.error === 'string'
@@ -2853,6 +2876,16 @@ export default function App() {
         if (!res.ok || !res.body) {
           const errData = await res.json().catch(() => ({}));
           if (isStaleGeneration()) return;
+          if (res.status === 401) {
+            setErrorBanner(
+              errData.error ||
+                (useMode === 'debate'
+                  ? 'Sign in with Google to run Strong Debate Council mode.'
+                  : 'Sign in with Google to verify your session and continue.'),
+            );
+            setStreamingMsg(null);
+            return;
+          }
           if (res.status === 429) {
             setErrorBanner(
               errData.error || 'Rate limit reached briefly. Please wait a few seconds.',
@@ -4076,17 +4109,19 @@ export default function App() {
                     </Suspense>
                   )}
                   {effectiveMsg.taskPlan && (
-                    <TaskExecutionPanel
-                      plan={effectiveMsg.taskPlan}
-                      capabilityBadges={effectiveMsg.capabilityBadges}
-                      onApproveStep={handleApproveTaskStep}
-                      onRequestFreshApproval={handleRequestFreshTaskApproval}
-                      onReconcile={handleReconcileTaskStep}
-                      onCancelTask={handleCancelTask}
-                      onPauseTask={handlePauseTask}
-                      onResumeTask={handleResumeTask}
-                      onModifyStep={handleModifyTaskStep}
-                    />
+                    <ErrorBoundary compact scopeName="Task Execution">
+                      <TaskExecutionPanel
+                        plan={effectiveMsg.taskPlan}
+                        capabilityBadges={effectiveMsg.capabilityBadges}
+                        onApproveStep={handleApproveTaskStep}
+                        onRequestFreshApproval={handleRequestFreshTaskApproval}
+                        onReconcile={handleReconcileTaskStep}
+                        onCancelTask={handleCancelTask}
+                        onPauseTask={handlePauseTask}
+                        onResumeTask={handleResumeTask}
+                        onModifyStep={handleModifyTaskStep}
+                      />
+                    </ErrorBoundary>
                   )}
                   <GroundedCitationsBar
                     citations={effectiveMsg.citations}
@@ -5279,29 +5314,44 @@ export default function App() {
           style={{ overflowAnchor: 'none' }}
         >
           {activeCommandSection !== 'workspace' ? (
-            <UnifiedStudiosView
-              activeSection={activeCommandSection}
-              onSelectSection={setActiveCommandSection}
-              getAuthHeaders={() => buildAuthApiHeaders(user)}
-              activeThreadId={activeThreadId}
-              onSendPromptToWorkspace={(nextPrompt) => {
-                setActiveCommandSection('workspace');
-                setOutputType('chat');
-                void executePrompt(nextPrompt, { outputType: 'chat' });
-              }}
-              onPublishDocumentToWorkspace={(doc) => {
-                setExternalWorkspaceDoc(doc);
-                setRightPanelOpen(true);
-              }}
-              taskPlansById={taskPlansById}
-              onApproveTaskStep={handleApproveTaskStep}
-              onRequestFreshTaskApproval={handleRequestFreshTaskApproval}
-              onReconcileTaskStep={handleReconcileTaskStep}
-              onCancelTask={handleCancelTask}
-              onPauseTask={handlePauseTask}
-              onResumeTask={handleResumeTask}
-              onModifyTaskStep={handleModifyTaskStep}
-            />
+            <ErrorBoundary
+              compact
+              scopeName="Unified Studios"
+              onReset={() => setActiveCommandSection('workspace')}
+            >
+              <Suspense
+                fallback={
+                  <div className="max-w-4xl mx-auto px-6 py-16 flex items-center justify-center text-xs text-slate-400">
+                    Loading Studio workspace…
+                  </div>
+                }
+              >
+                <UnifiedStudiosView
+                  activeSection={activeCommandSection}
+                  onSelectSection={setActiveCommandSection}
+                  getAuthHeaders={() => buildAuthApiHeaders(user)}
+                  activeThreadId={activeThreadId}
+                  onSendPromptToWorkspace={(nextPrompt) => {
+                    setActiveCommandSection('workspace');
+                    setOutputType('chat');
+                    void executePrompt(nextPrompt, { outputType: 'chat' });
+                  }}
+                  onPublishDocumentToWorkspace={(doc) => {
+                    setExternalWorkspaceDoc(doc);
+                    setRightPanelOpen(true);
+                  }}
+                  taskPlansById={taskPlansById}
+                  onApproveTaskStep={handleApproveTaskStep}
+                  onRequestFreshTaskApproval={handleRequestFreshTaskApproval}
+                  onReconcileTaskStep={handleReconcileTaskStep}
+                  onCancelTask={handleCancelTask}
+                  onPauseTask={handlePauseTask}
+                  onResumeTask={handleResumeTask}
+                  onModifyTaskStep={handleModifyTaskStep}
+                  onSignInGoogle={() => void handleGoogleSignIn()}
+                />
+              </Suspense>
+            </ErrorBoundary>
           ) : showWelcome ? (
             <motion.div
               key="studio-empty-stage"
@@ -5485,18 +5535,19 @@ export default function App() {
                   );
                 })
                 .map((hydratedPlan) => (
-                  <TaskExecutionPanel
-                    key={`hydrated-${hydratedPlan.taskId}`}
-                    plan={hydratedPlan}
-                    capabilityBadges={hydratedPlan.capabilityBadges}
-                    onApproveStep={handleApproveTaskStep}
-                    onRequestFreshApproval={handleRequestFreshTaskApproval}
-                    onReconcile={handleReconcileTaskStep}
-                    onCancelTask={handleCancelTask}
-                    onPauseTask={handlePauseTask}
-                    onResumeTask={handleResumeTask}
-                    onModifyStep={handleModifyTaskStep}
-                  />
+                  <ErrorBoundary key={`hydrated-${hydratedPlan.taskId}`} compact scopeName="Task Execution">
+                    <TaskExecutionPanel
+                      plan={hydratedPlan}
+                      capabilityBadges={hydratedPlan.capabilityBadges}
+                      onApproveStep={handleApproveTaskStep}
+                      onRequestFreshApproval={handleRequestFreshTaskApproval}
+                      onReconcile={handleReconcileTaskStep}
+                      onCancelTask={handleCancelTask}
+                      onPauseTask={handlePauseTask}
+                      onResumeTask={handleResumeTask}
+                      onModifyStep={handleModifyTaskStep}
+                    />
+                  </ErrorBoundary>
                 ))}
 
               {/* Active Streaming Assistant Reply — Crisp Spring Entrance + Layout-Stabilized Transition */}
@@ -5736,19 +5787,21 @@ export default function App() {
                           </Suspense>
                         )}
                         {streamingMsg.taskPlan && (
-                          <TaskExecutionPanel
-                            plan={
-                              taskPlansById[streamingMsg.taskPlan.taskId] ?? streamingMsg.taskPlan
-                            }
-                            capabilityBadges={streamingMsg.capabilityBadges}
-                            onApproveStep={handleApproveTaskStep}
-                            onRequestFreshApproval={handleRequestFreshTaskApproval}
-                            onReconcile={handleReconcileTaskStep}
-                            onCancelTask={handleCancelTask}
-                            onPauseTask={handlePauseTask}
-                            onResumeTask={handleResumeTask}
-                            onModifyStep={handleModifyTaskStep}
-                          />
+                          <ErrorBoundary compact scopeName="Task Execution">
+                            <TaskExecutionPanel
+                              plan={
+                                taskPlansById[streamingMsg.taskPlan.taskId] ?? streamingMsg.taskPlan
+                              }
+                              capabilityBadges={streamingMsg.capabilityBadges}
+                              onApproveStep={handleApproveTaskStep}
+                              onRequestFreshApproval={handleRequestFreshTaskApproval}
+                              onReconcile={handleReconcileTaskStep}
+                              onCancelTask={handleCancelTask}
+                              onPauseTask={handlePauseTask}
+                              onResumeTask={handleResumeTask}
+                              onModifyStep={handleModifyTaskStep}
+                            />
+                          </ErrorBoundary>
                         )}
                         {streamingMsg.content && (
                           <>
@@ -6071,6 +6124,15 @@ export default function App() {
                 >
                   <span>{errorBanner}</span>
                   <div className="flex items-center gap-2 shrink-0">
+                    {!user && errorBanner.toLowerCase().includes('sign in') && (
+                      <button
+                        type="button"
+                        onClick={() => void handleGoogleSignIn()}
+                        className="min-h-[32px] px-3 rounded-lg bg-[#E6E9EF] text-[#0B0D10] font-semibold hover:bg-white cursor-pointer"
+                      >
+                        Sign in with Google
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => setErrorBanner('')}
@@ -6103,87 +6165,95 @@ export default function App() {
       </main>
 
       {/* Third Studio Pane: Collapsible Right File Explorer & Integrated Workspace */}
-      <RightContextPanel
-        isOpen={!showWelcome && rightPanelOpen}
-        onToggleOpen={handleToggleRightPanel}
-        attachments={attachments}
-        onAttachFolderContext={handleAttachFolderContext}
-        onRemoveAttachment={handleRemoveDockAttachment}
-        onInspectFolderFocus={handleInspectFolderFocus}
-        onAskAboutFile={handleAskAboutWorkspaceFile}
-        estimatedContextTokens={estimatedContextTokens}
-        maxContextTokens={128000}
-        activeModelLabel={activeModelLabel}
-        externalWorkspaceDoc={externalWorkspaceDoc}
-        onRefineWorkspaceDoc={(prompt) => {
-          void executePrompt(prompt, { outputType: 'chat' });
-        }}
-      />
+      <ErrorBoundary compact scopeName="Workspace Context">
+        <RightContextPanel
+          isOpen={!showWelcome && rightPanelOpen}
+          onToggleOpen={handleToggleRightPanel}
+          attachments={attachments}
+          onAttachFolderContext={handleAttachFolderContext}
+          onRemoveAttachment={handleRemoveDockAttachment}
+          onInspectFolderFocus={handleInspectFolderFocus}
+          onAskAboutFile={handleAskAboutWorkspaceFile}
+          estimatedContextTokens={estimatedContextTokens}
+          maxContextTokens={128000}
+          activeModelLabel={activeModelLabel}
+          externalWorkspaceDoc={externalWorkspaceDoc}
+          onRefineWorkspaceDoc={(prompt) => {
+            void executePrompt(prompt, { outputType: 'chat' });
+          }}
+        />
+      </ErrorBoundary>
 
       {/* Studio Slide-Over Drawers */}
-      <Drawers
-        openDrawer={openDrawer}
-        onOpenDrawer={(d) => setOpenDrawer(d)}
-        onClose={() => setOpenDrawer(null)}
-        roles={allRoles}
-        activeRoleId={activeRole.id}
-        onSelectRole={(id) => {
-          setActiveRoleId(id);
-          setOpenDrawer(null);
-        }}
-        onSaveCustomRole={handleSaveCustomRole}
-        onDeleteCustomRole={handleDeleteCustomRole}
-        skills={allSkills}
-        onToggleSkill={handleToggleSkill}
-        onAddGitHubSkill={handleAddGitHubSkill}
-        onDeleteSkill={handleDeleteSkill}
-        attachments={attachments}
-        onAddAttachment={(item) => setAttachments((prev) => [...prev.slice(-7), item])}
-        onRemoveAttachment={(id) =>
-          setAttachments((prev) => prev.filter((a) => a.id !== id))
-        }
-        user={user}
-        driveAccessToken={driveAccessToken}
-        onConnectDrive={handleConnectGoogleDrive}
-        onDriveTokenExpired={clearGoogleDriveAccessToken}
-        activeThread={activeThread}
-        activeMessages={activeMessages}
-      />
+      <Suspense fallback={null}>
+        <Drawers
+          openDrawer={openDrawer}
+          onOpenDrawer={(d) => setOpenDrawer(d)}
+          onClose={() => setOpenDrawer(null)}
+          roles={allRoles}
+          activeRoleId={activeRole.id}
+          onSelectRole={(id) => {
+            setActiveRoleId(id);
+            setOpenDrawer(null);
+          }}
+          onSaveCustomRole={handleSaveCustomRole}
+          onDeleteCustomRole={handleDeleteCustomRole}
+          skills={allSkills}
+          onToggleSkill={handleToggleSkill}
+          onAddGitHubSkill={handleAddGitHubSkill}
+          onDeleteSkill={handleDeleteSkill}
+          attachments={attachments}
+          onAddAttachment={(item) => setAttachments((prev) => [...prev.slice(-7), item])}
+          onRemoveAttachment={(id) =>
+            setAttachments((prev) => prev.filter((a) => a.id !== id))
+          }
+          user={user}
+          driveAccessToken={driveAccessToken}
+          onConnectDrive={handleConnectGoogleDrive}
+          onDriveTokenExpired={clearGoogleDriveAccessToken}
+          activeThread={activeThread}
+          activeMessages={activeMessages}
+        />
+      </Suspense>
 
       {/* Settings Modal (Light/Dark Appearance, AI Model, Avatar & Voice, Personal Intelligence, Links, Help) */}
-      <SettingsModal
-        isOpen={settingsOpen}
-        initialTab={settingsInitialTab}
-        onClose={() => setSettingsOpen(false)}
-        appearance={appearance}
-        onChangeAppearance={handleChangeAppearance}
-        selectedModelId={selectedModelId}
-        onSelectModel={handleSelectStudioModel}
-        settings={settings}
-        onUpdateSettings={handleUpdateSettings}
-        threads={threads}
-        activeThreadId={activeThreadId}
-        publicShares={publicShares}
-        onCreateOrRefreshShare={async (tid) => {
-          await handleCreateOrRefreshShare(tid);
-        }}
-        onOpenShareGuard={() => {
-          setSettingsOpen(false);
-          setShareGuardOpen(true);
-        }}
-        onToggleShareActive={handleToggleShareActive}
-        onDeleteShare={handleDeleteShare}
-      />
+      <Suspense fallback={null}>
+        <SettingsModal
+          isOpen={settingsOpen}
+          initialTab={settingsInitialTab}
+          onClose={() => setSettingsOpen(false)}
+          appearance={appearance}
+          onChangeAppearance={handleChangeAppearance}
+          selectedModelId={selectedModelId}
+          onSelectModel={handleSelectStudioModel}
+          settings={settings}
+          onUpdateSettings={handleUpdateSettings}
+          threads={threads}
+          activeThreadId={activeThreadId}
+          publicShares={publicShares}
+          onCreateOrRefreshShare={async (tid) => {
+            await handleCreateOrRefreshShare(tid);
+          }}
+          onOpenShareGuard={() => {
+            setSettingsOpen(false);
+            setShareGuardOpen(true);
+          }}
+          onToggleShareActive={handleToggleShareActive}
+          onDeleteShare={handleDeleteShare}
+        />
+      </Suspense>
 
       {/* Study Pack Generator Modal */}
-      <StudyPackModal
-        open={studyPackOpen}
-        initialTopic={studyPackInitialTopic}
-        sourceContext={studyPackSourceContext}
-        getAuthHeaders={() => buildAuthApiHeaders(user)}
-        onInsertIntoChat={(pack) => void handleInsertStudyPackIntoChat(pack)}
-        onClose={() => setStudyPackOpen(false)}
-      />
+      <Suspense fallback={null}>
+        <StudyPackModal
+          open={studyPackOpen}
+          initialTopic={studyPackInitialTopic}
+          sourceContext={studyPackSourceContext}
+          getAuthHeaders={() => buildAuthApiHeaders(user)}
+          onInsertIntoChat={(pack) => void handleInsertStudyPackIntoChat(pack)}
+          onClose={() => setStudyPackOpen(false)}
+        />
+      </Suspense>
 
       {/* Multi-Level AI Prompt Enhancer Modal */}
       <Suspense fallback={null}>
@@ -6294,9 +6364,10 @@ export default function App() {
       />
 
       {/* J.A.R.V.I.S. Global Command Palette (Cmd/Ctrl + K) */}
-      <JarvisCommandPalette
-        isOpen={commandPaletteOpen}
-        onClose={() => setCommandPaletteOpen(false)}
+      <Suspense fallback={null}>
+        <JarvisCommandPalette
+          isOpen={commandPaletteOpen}
+          onClose={() => setCommandPaletteOpen(false)}
         commands={[
           {
             id: 'cmd-voice-orb',
@@ -6472,25 +6543,28 @@ export default function App() {
             onSelect: () => handleOpenSettingsTab('themes'),
           },
         ]}
-      />
+        />
+      </Suspense>
 
       {/* Hands-Free Live Voice Orb */}
-      <LiveVoiceOrb
-        isOpen={liveOrbOpen}
-        onClose={() => setLiveOrbOpen(false)}
-        onSubmitVoicePrompt={(spokenText) => {
-          void executePrompt(spokenText, { fromVoiceOrb: true, outputType: 'chat' });
-        }}
-        onStopSpeaking={handleStopSpeaking}
-        isGenerating={isBusyGenerating}
-        isSpeaking={Boolean(speakingMessageId)}
-        latestReplyPreview={
-          streamingMsg?.content ||
-          [...activeMessages].reverse().find((m) => m.sender === 'assistant')?.content ||
-          ''
-        }
-        coreGlowColor={activeAccentHex}
-      />
+      <Suspense fallback={null}>
+        <LiveVoiceOrb
+          isOpen={liveOrbOpen}
+          onClose={() => setLiveOrbOpen(false)}
+          onSubmitVoicePrompt={(spokenText) => {
+            void executePrompt(spokenText, { fromVoiceOrb: true, outputType: 'chat' });
+          }}
+          onStopSpeaking={handleStopSpeaking}
+          isGenerating={isBusyGenerating}
+          isSpeaking={Boolean(speakingMessageId)}
+          latestReplyPreview={
+            streamingMsg?.content ||
+            [...activeMessages].reverse().find((m) => m.sender === 'assistant')?.content ||
+            ''
+          }
+          coreGlowColor={activeAccentHex}
+        />
+      </Suspense>
     </div>
     </MotionConfig>
   );

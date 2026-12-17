@@ -4,6 +4,7 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import test from 'node:test';
 import zlib from 'node:zlib';
+import type { DecodedIdToken } from 'firebase-admin/auth';
 
 import { createApiApp } from '../server.ts';
 import {
@@ -35,7 +36,7 @@ import {
   runEndToEndSampleRepositoryDemonstration,
   runGranularStaticVerification,
 } from '../server/engineeringIntelligence.ts';
-import { resetRateLimitStoresForTesting } from '../server/ledger.ts';
+import { getConfiguredFirebaseProjectId, resetRateLimitStoresForTesting } from '../server/ledger.ts';
 import { V1_APPROVED_CHAT_MODELS } from '../server/providers/modelRegistry.ts';
 import { resetTaskStoreForTesting } from '../server/providers/taskStore.ts';
 import { resetStudioStateForTesting } from '../server/studiosService.ts';
@@ -50,7 +51,26 @@ async function startTestServer(): Promise<RunningServer> {
   resetTaskStoreForTesting();
   resetStudioStateForTesting();
   resetEngineeringIntelligenceForTesting();
-  const app = createApiApp();
+  const projectId = getConfiguredFirebaseProjectId() || 'test-firebase-project';
+  const nowSec = Math.floor(Date.now() / 1000);
+  const app = createApiApp({
+    callerVerificationOptions: {
+      expectedProjectId: projectId,
+      verifier: async (token: string) => {
+        if (token === 'valid.alice.token') {
+          return {
+            aud: projectId,
+            iss: `https://securetoken.google.com/${projectId}`,
+            sub: 'user_alice_eng',
+            uid: 'user_alice_eng',
+            iat: nowSec - 10,
+            exp: nowSec + 3600,
+          } as DecodedIdToken;
+        }
+        throw new Error('Invalid token');
+      },
+    },
+  });
   const server = http.createServer(app);
   await new Promise<void>((resolve) => {
     server.listen(0, '127.0.0.1', () => resolve());
@@ -756,9 +776,26 @@ test('Requirement 4, 5, 7 & HTTP API: Product Intelligence, Dynamic Capability S
         content: 'export function calc(a: number, b: number) { return Math.round((a + b) * 100) / 100; }\n',
       },
     ]).toString('base64');
-    const reRes = await fetch(`${srv.baseUrl}/api/studios/engineering/reverse-engineer`, {
+
+    const guestReRes = await fetch(`${srv.baseUrl}/api/studios/engineering/reverse-engineer`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        targetName: 'http-zip-project',
+        materialType: 'source_repository',
+        authorizationConfirmed: true,
+        zipArchiveBase64: zipBase64,
+        zipArchiveName: 'http-zip-project.zip',
+      }),
+    });
+    assert.equal(guestReRes.status, 401);
+
+    const reRes = await fetch(`${srv.baseUrl}/api/studios/engineering/reverse-engineer`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer valid.alice.token',
+      },
       body: JSON.stringify({
         targetName: 'http-zip-project',
         materialType: 'source_repository',
@@ -782,7 +819,10 @@ test('Requirement 4, 5, 7 & HTTP API: Product Intelligence, Dynamic Capability S
     // Verify HTTP reimplement endpoint preserves exact sourceManifestHash from analysisId
     const reimpRes = await fetch(`${srv.baseUrl}/api/studios/engineering/reimplement`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer valid.alice.token',
+      },
       body: JSON.stringify({
         analysisId: reBody.report.analysisId,
       }),

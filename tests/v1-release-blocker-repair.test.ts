@@ -1127,7 +1127,25 @@ test('V1 Release-Blocker Repair Regression Suite', async (t) => {
       metadataStatus?: 'valid' | 'missing' | 'corrupted';
     } | null = null;
 
+    const projectId = getConfiguredFirebaseProjectId() || 'test-firebase-project';
+    const nowSec = Math.floor(Date.now() / 1000);
     const app = createApiApp({
+      callerVerificationOptions: {
+        expectedProjectId: projectId,
+        verifier: async (token: string) => {
+          if (token === 'valid.alice.token') {
+            return {
+              aud: projectId,
+              iss: `https://securetoken.google.com/${projectId}`,
+              sub: 'user_alice_v1',
+              uid: 'user_alice_v1',
+              iat: nowSec - 10,
+              exp: nowSec + 3600,
+            } as DecodedIdToken;
+          }
+          throw new Error('Invalid token');
+        },
+      },
       resolveMediaAssetPath: async () => simulatedAsset,
     });
     const server = http.createServer(app);
@@ -1136,6 +1154,12 @@ test('V1 Release-Blocker Repair Regression Suite', async (t) => {
     const baseUrl = `http://127.0.0.1:${port}`;
 
     try {
+      const aliceAuthHeaders = { Authorization: 'Bearer valid.alice.token' };
+
+      // 11.0 Unauthenticated guest must fail closed with 401
+      const guestMediaRes = await fetch(`${baseUrl}/api/media/assets/a1b2c3d4e5f6a1b2.png`);
+      assert.equal(guestMediaRes.status, 401);
+
       // 11a. metadataStatus: 'valid' but ownerKey: undefined -> must fail closed with 403
       simulatedAsset = {
         assetId: 'a1b2c3d4e5f6a1b2.png',
@@ -1146,7 +1170,9 @@ test('V1 Release-Blocker Repair Regression Suite', async (t) => {
         metadataStatus: 'valid',
         ownerKey: undefined,
       };
-      const undefinedOwnerRes = await fetch(`${baseUrl}/api/media/assets/a1b2c3d4e5f6a1b2.png`);
+      const undefinedOwnerRes = await fetch(`${baseUrl}/api/media/assets/a1b2c3d4e5f6a1b2.png`, {
+        headers: aliceAuthHeaders,
+      });
       assert.equal(undefinedOwnerRes.status, 403);
 
       // 11b. metadataStatus: 'valid' but ownerKey: '   ' (whitespace) -> must fail closed with 403
@@ -1154,16 +1180,20 @@ test('V1 Release-Blocker Repair Regression Suite', async (t) => {
         ...simulatedAsset,
         ownerKey: '   ',
       };
-      const emptyOwnerRes = await fetch(`${baseUrl}/api/media/assets/a1b2c3d4e5f6a1b2.png`);
+      const emptyOwnerRes = await fetch(`${baseUrl}/api/media/assets/a1b2c3d4e5f6a1b2.png`, {
+        headers: aliceAuthHeaders,
+      });
       assert.equal(emptyOwnerRes.status, 403);
 
       // 11c. metadataStatus: undefined even when ownerKey matches -> must fail closed with 403
       simulatedAsset = {
         ...simulatedAsset,
         metadataStatus: undefined,
-        ownerKey: 'ip:127.0.0.1',
+        ownerKey: 'uid:user_alice_v1',
       };
-      const missingStatusRes = await fetch(`${baseUrl}/api/media/assets/a1b2c3d4e5f6a1b2.png`);
+      const missingStatusRes = await fetch(`${baseUrl}/api/media/assets/a1b2c3d4e5f6a1b2.png`, {
+        headers: aliceAuthHeaders,
+      });
       assert.equal(missingStatusRes.status, 403);
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));

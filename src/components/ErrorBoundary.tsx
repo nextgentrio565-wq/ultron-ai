@@ -6,11 +6,15 @@ interface State {
   errorMessage: string;
 }
 
-export class ErrorBoundary extends React.Component<
-  { children: React.ReactNode },
-  State
-> {
-  constructor(props: { children: React.ReactNode }) {
+interface ErrorBoundaryProps {
+  children: React.ReactNode;
+  scopeName?: string;
+  compact?: boolean;
+  onReset?: () => void;
+}
+
+export class ErrorBoundary extends React.Component<ErrorBoundaryProps, State> {
+  constructor(props: ErrorBoundaryProps) {
     super(props);
     this.state = { hasError: false, errorMessage: '' };
   }
@@ -23,7 +27,7 @@ export class ErrorBoundary extends React.Component<
   }
 
   componentDidCatch(error: Error, info: React.ErrorInfo): void {
-    console.error('Ultron AI boundary caught error:', error, info);
+    console.error(`Ultron AI boundary (${this.props.scopeName || 'root'}) caught error:`, error, info);
   }
 
   render() {
@@ -36,6 +40,32 @@ export class ErrorBoundary extends React.Component<
         }
       } catch {
         // Keep plain message
+      }
+
+      if (this.props.compact) {
+        return (
+          <div
+            role="alert"
+            className="w-full rounded-xl border border-amber-500/35 bg-amber-500/10 p-4 space-y-2.5 text-xs text-[#E6E9EF]"
+          >
+            <div className="flex items-center gap-2 text-amber-300 font-semibold">
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              <span>{this.props.scopeName ? `${this.props.scopeName} encountered an issue` : 'Panel Recovery'}</span>
+            </div>
+            <p className="text-[#B8C0D0] leading-relaxed break-words">{friendlyText}</p>
+            <button
+              type="button"
+              onClick={() => {
+                this.setState({ hasError: false, errorMessage: '' });
+                this.props.onReset?.();
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#E6E9EF] text-[#0B0D10] text-xs font-medium hover:bg-white transition-colors cursor-pointer"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              Retry Panel
+            </button>
+          </div>
+        );
       }
 
       return (

@@ -3,7 +3,9 @@ import http from 'node:http';
 import zlib from 'node:zlib';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
+import type { DecodedIdToken } from 'firebase-admin/auth';
 import { createApiApp } from '../server.ts';
+import { getConfiguredFirebaseProjectId } from '../server/ledger.ts';
 import {
   buildAdaptiveSystemInstruction,
   type ChatRequestPayload,
@@ -1151,7 +1153,25 @@ test('Phase 8.1', 'HTTP /api/attachments/extract and /api/chat return readable e
       citations: [],
     };
   });
+  const projectId = getConfiguredFirebaseProjectId() || 'test-firebase-project';
+  const nowSec = Math.floor(Date.now() / 1000);
   const app = createApiApp({
+    callerVerificationOptions: {
+      expectedProjectId: projectId,
+      verifier: async (token: string) => {
+        if (token === 'valid.alice.token') {
+          return {
+            aud: projectId,
+            iss: `https://securetoken.google.com/${projectId}`,
+            sub: 'user_alice_p8',
+            uid: 'user_alice_p8',
+            iat: nowSec - 10,
+            exp: nowSec + 3600,
+          } as DecodedIdToken;
+        }
+        throw new Error('Invalid token');
+      },
+    },
     runNormalMode: (p, w, ok, sig) => orchestrator.runNormalMode(p, w, ok, sig),
     runStrongDebateMode: (p, w, ok, sig) => orchestrator.runStrongDebateMode(p, w, ok, sig),
   });
@@ -1161,9 +1181,25 @@ test('Phase 8.1', 'HTTP /api/attachments/extract and /api/chat return readable e
   const baseUrl = `http://127.0.0.1:${addr.port}`;
 
   try {
-    const badPdfRes = await fetch(`${baseUrl}/api/attachments/extract`, {
+    const guestExtractRes = await fetch(`${baseUrl}/api/attachments/extract`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'corrupted.pdf',
+        type: 'file',
+        encoding: 'base64',
+        mimeType: 'application/pdf',
+        data: Buffer.from('not-a-valid-pdf-stream').toString('base64'),
+      }),
+    });
+    assert.equal(guestExtractRes.status, 401);
+
+    const badPdfRes = await fetch(`${baseUrl}/api/attachments/extract`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer valid.alice.token',
+      },
       body: JSON.stringify({
         name: 'corrupted.pdf',
         type: 'file',
@@ -1179,7 +1215,10 @@ test('Phase 8.1', 'HTTP /api/attachments/extract and /api/chat return readable e
 
     const emptyPdfRes = await fetch(`${baseUrl}/api/attachments/extract`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer valid.alice.token',
+      },
       body: JSON.stringify({
         name: 'scanned-only.pdf',
         type: 'file',
@@ -1194,7 +1233,10 @@ test('Phase 8.1', 'HTTP /api/attachments/extract and /api/chat return readable e
 
     const expiredRes = await fetch(`${baseUrl}/api/chat`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer valid.alice.token',
+      },
       body: JSON.stringify({
         prompt: 'Analyze attached document',
         history: [],

@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import type http from 'node:http';
 import type { AddressInfo } from 'node:net';
+import type { DecodedIdToken } from 'firebase-admin/auth';
 import {
   buildAdaptiveSystemInstruction,
   reflectAndEvolveMemory,
 } from '../server/aiEngine.ts';
+import { getConfiguredFirebaseProjectId } from '../server/ledger.ts';
 import {
   IntelligenceOrchestrator,
   shouldRunDebateCrossExamination,
@@ -113,7 +115,27 @@ function buildV1Adapters(overrides: Partial<Record<ProviderId, LLMProviderAdapte
 async function startTestServer(
   customDeps: Parameters<typeof createApiApp>[0] = {},
 ): Promise<{ server: http.Server; baseUrl: string }> {
-  const app = createApiApp(customDeps);
+  const projectId = getConfiguredFirebaseProjectId() || 'test-firebase-project';
+  const nowSec = Math.floor(Date.now() / 1000);
+  const app = createApiApp({
+    callerVerificationOptions: {
+      expectedProjectId: projectId,
+      verifier: async (token: string) => {
+        if (token === 'valid.alice.token') {
+          return {
+            aud: projectId,
+            iss: `https://securetoken.google.com/${projectId}`,
+            sub: 'user_alice_2b',
+            uid: 'user_alice_2b',
+            iat: nowSec - 10,
+            exp: nowSec + 3600,
+          } as DecodedIdToken;
+        }
+        throw new Error('Invalid token');
+      },
+    },
+    ...customDeps,
+  });
   const server = await new Promise<http.Server>((resolve) => {
     const srv = app.listen(0, '127.0.0.1', () => resolve(srv));
   });
@@ -641,9 +663,23 @@ async function runTests() {
       });
       assert.equal(badAuthRes.status, 401, 'Invalid auth must still fail closed with 401 before Debate skip');
 
-      const debateRes = await fetch(`${srv.baseUrl}/api/evolve-memory`, {
+      const guestRes = await fetch(`${srv.baseUrl}/api/evolve-memory`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mode: 'debate',
+          recentTurns: [{ sender: 'user', content: 'Compare A vs B' }],
+          existingMemories: ['Memory 1'],
+        }),
+      });
+      assert.equal(guestRes.status, 401, 'Unauthenticated guest must fail closed with 401');
+
+      const debateRes = await fetch(`${srv.baseUrl}/api/evolve-memory`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer valid.alice.token',
+        },
         body: JSON.stringify({
           mode: 'debate',
           recentTurns: [{ sender: 'user', content: 'Compare A vs B' }],
@@ -661,7 +697,10 @@ async function runTests() {
       const manyMemories = Array.from({ length: 32 }, (_, i) => `User preference note #${i + 1}`);
       const consolidateRes = await fetch(`${srv.baseUrl}/api/evolve-memory`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer valid.alice.token',
+        },
         body: JSON.stringify({
           mode: 'debate',
           recentTurns: [{ sender: 'user', content: 'Compare A vs B' }],

@@ -60,7 +60,7 @@ import {
 import {
   ULTRON_COMMAND_SECTIONS,
   type UltronCommandSection,
-} from './UnifiedStudiosView';
+} from '../lib/commandSections';
 
 interface SidebarProps {
   isOpen: boolean;

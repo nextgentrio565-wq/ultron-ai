@@ -314,6 +314,13 @@ export async function processAndExtractAttachmentFile(
     };
   }
 
+  const serializedPayload = JSON.stringify(extractRequestBody);
+  if (serializedPayload.length > 3_900_000) {
+    throw new Error(
+      `"${fileName}" exceeds the 4 MB cloud upload limit once encoded. Please compress or use a smaller file.`,
+    );
+  }
+
   const fetchFn = options?.fetchImpl ?? fetch;
   const endpointUrl = options?.endpointUrl ?? '/api/attachments/extract';
   const authHeaders = options?.headersProvider
@@ -326,8 +333,17 @@ export async function processAndExtractAttachmentFile(
       'Content-Type': 'application/json',
       ...authHeaders,
     },
-    body: JSON.stringify(extractRequestBody),
+    body: serializedPayload,
   });
+
+  if (response.status === 413) {
+    throw new Error(
+      `"${fileName}" exceeds the cloud upload payload limit. Please compress or use a smaller file.`,
+    );
+  }
+  if (response.status === 401) {
+    throw new Error('Sign in with Google to upload images or documents.');
+  }
 
   const payload = (await response.json().catch(() => ({}))) as AttachmentExtractResponsePayload;
   if (!response.ok || !payload.attachmentId) {

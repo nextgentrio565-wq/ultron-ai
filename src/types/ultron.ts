@@ -1095,6 +1095,8 @@ export function redactPiiText(text: string): string {
     );
 }
 
+export type SettingsTab = 'themes' | 'avatar-voice' | 'intelligence' | 'links' | 'help';
+
 export function computeShareExpiryTimestamp(option: ShareExpiryOption): number | undefined {
   const now = Date.now();
   if (option === '24h') return now + 24 * 60 * 60 * 1000;

@@ -3,6 +3,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import type { DecodedIdToken } from 'firebase-admin/auth';
+import { getConfiguredFirebaseProjectId } from '../server/ledger.ts';
 
 import {
   classifyStepRisk,
@@ -765,19 +767,61 @@ test('Phase 11 & 11.1: Capability Intelligence & Adaptive Task Execution Suite',
     setupCleanTempStore(tempDir);
 
     const { createApiApp } = await import('../server.ts');
-    const app = createApiApp();
+    const projectId = getConfiguredFirebaseProjectId() || 'test-firebase-project';
+    const nowSec = Math.floor(Date.now() / 1000);
+    const app = createApiApp({
+      callerVerificationOptions: {
+        expectedProjectId: projectId,
+        verifier: async (token: string) => {
+          if (token === 'valid.alice.token') {
+            return {
+              aud: projectId,
+              iss: `https://securetoken.google.com/${projectId}`,
+              sub: 'user_alice_p11',
+              uid: 'user_alice_p11',
+              iat: nowSec - 10,
+              exp: nowSec + 3600,
+            } as DecodedIdToken;
+          }
+          if (token === 'valid.bob.token') {
+            return {
+              aud: projectId,
+              iss: `https://securetoken.google.com/${projectId}`,
+              sub: 'user_bob_p11',
+              uid: 'user_bob_p11',
+              iat: nowSec - 10,
+              exp: nowSec + 3600,
+            } as DecodedIdToken;
+          }
+          throw new Error('Invalid token');
+        },
+      },
+    });
     const server = app.listen(0);
     const address = server.address();
     const port = typeof address === 'object' && address ? address.port : 0;
     const baseUrl = `http://127.0.0.1:${port}`;
 
     try {
+      // 0. Unauthenticated guest cannot create a task plan (401)
+      const guestCreateRes = await fetch(`${baseUrl}/api/tasks/plan`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          threadId: 'thread_http_1',
+          goal: 'Unauthenticated attempt',
+          autoExecute: false,
+          steps: [{ title: 'Inspect', description: 'Read', actionType: 'read' }],
+        }),
+      });
+      assert.equal(guestCreateRes.status, 401);
+
       // 1. Create a task plan with 1 safe step + 1 consequential step
       const createRes = await fetch(`${baseUrl}/api/tasks/plan`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'X-Forwarded-For': '10.11.12.1',
+          Authorization: 'Bearer valid.alice.token',
         },
         body: JSON.stringify({
           threadId: 'thread_http_1',
@@ -796,9 +840,9 @@ test('Phase 11 & 11.1: Capability Intelligence & Adaptive Task Execution Suite',
       assert.equal(createdBody.taskPlan.steps[0]!.risk, 'safe');
       assert.equal(createdBody.taskPlan.steps[1]!.risk, 'consequential');
 
-      // 2. Cross-caller isolation: different client IP cannot read or cancel the task
+      // 2. Cross-caller isolation: different verified user cannot read or cancel the task
       const intruderGet = await fetch(`${baseUrl}/api/tasks/${encodeURIComponent(taskId)}?threadId=thread_http_1`, {
-        headers: { 'X-Forwarded-For': '10.11.12.99' },
+        headers: { Authorization: 'Bearer valid.bob.token' },
       });
       assert.equal(intruderGet.status, 403);
 
@@ -806,7 +850,7 @@ test('Phase 11 & 11.1: Capability Intelligence & Adaptive Task Execution Suite',
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'X-Forwarded-For': '10.11.12.99',
+          Authorization: 'Bearer valid.bob.token',
         },
         body: JSON.stringify({ threadId: 'thread_http_1' }),
       });
@@ -818,7 +862,7 @@ test('Phase 11 & 11.1: Capability Intelligence & Adaptive Task Execution Suite',
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'X-Forwarded-For': '10.11.12.1',
+          Authorization: 'Bearer valid.alice.token',
         },
         body: JSON.stringify({
           threadId: 'thread_http_1',
@@ -833,7 +877,7 @@ test('Phase 11 & 11.1: Capability Intelligence & Adaptive Task Execution Suite',
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'X-Forwarded-For': '10.11.12.1',
+          Authorization: 'Bearer valid.alice.token',
         },
         body: JSON.stringify({ threadId: 'thread_http_1' }),
       });
@@ -845,7 +889,7 @@ test('Phase 11 & 11.1: Capability Intelligence & Adaptive Task Execution Suite',
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'X-Forwarded-For': '10.11.12.1',
+          Authorization: 'Bearer valid.alice.token',
         },
         body: JSON.stringify({
           threadId: 'thread_http_1',
@@ -860,7 +904,7 @@ test('Phase 11 & 11.1: Capability Intelligence & Adaptive Task Execution Suite',
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'X-Forwarded-For': '10.11.12.1',
+          Authorization: 'Bearer valid.alice.token',
         },
         body: JSON.stringify({ threadId: 'thread_http_1' }),
       });

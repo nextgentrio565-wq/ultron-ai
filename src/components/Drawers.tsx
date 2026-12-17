@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -28,7 +28,10 @@ import type {
 import { auth } from '../lib/firebase';
 import { buildAuthApiHeaders } from '../lib/storage';
 import { processAndExtractAttachmentFile } from '../lib/attachments';
-import { GoogleDrivePanel } from './GoogleDrivePanel';
+
+const GoogleDrivePanel = lazy(() =>
+  import('./GoogleDrivePanel').then((m) => ({ default: m.GoogleDrivePanel })),
+);
 
 interface DrawersProps {
   openDrawer: DrawerType;
@@ -130,10 +133,11 @@ export const Drawers: React.FC<DrawersProps> = ({
     let cancelled = false;
     (async () => {
       try {
-        const headers = await buildAuthApiHeaders(user ?? auth.currentUser);
+        const activeUser = user ?? auth.currentUser;
+        const headers = await buildAuthApiHeaders(activeUser);
         const [catRes, instRes] = await Promise.all([
           fetch('/api/skills/catalog', { headers }),
-          fetch('/api/skills/installed', { headers }),
+          activeUser ? fetch('/api/skills/installed', { headers }) : Promise.resolve(null),
         ]);
         if (catRes.ok) {
           const data = (await catRes.json()) as {
@@ -153,7 +157,7 @@ export const Drawers: React.FC<DrawersProps> = ({
             setCatalogSkills(data.skills);
           }
         }
-        if (instRes.ok) {
+        if (instRes && instRes.ok) {
           await instRes.json().catch(() => null);
         }
       } catch {
@@ -234,6 +238,9 @@ export const Drawers: React.FC<DrawersProps> = ({
         headers,
         body: JSON.stringify({ url: skillUrl.trim() }),
       });
+      if (res.status === 401) {
+        throw new Error('Sign in with Google to import custom skills from GitHub.');
+      }
       const data = await res.json();
       if (!res.ok) {
         throw new Error(data.error || 'Could not load GitHub skill.');
@@ -268,6 +275,9 @@ export const Drawers: React.FC<DrawersProps> = ({
           enabled: true,
         }),
       });
+      if (installRes.status === 401) {
+        throw new Error('Sign in with Google to install verified skills.');
+      }
       const installData = await installRes.json().catch(() => ({}));
       if (!installRes.ok) {
         throw new Error(installData.error || 'Skill package failed backend security verification.');
@@ -294,6 +304,9 @@ export const Drawers: React.FC<DrawersProps> = ({
         headers,
         body: JSON.stringify({ url: webUrl.trim() }),
       });
+      if (res.status === 401) {
+        throw new Error('Sign in with Google to read live webpages into context.');
+      }
       const data = await res.json();
       if (!res.ok) {
         throw new Error(data.error || 'Failed to read webpage.');
@@ -987,6 +1000,9 @@ export const Drawers: React.FC<DrawersProps> = ({
                                           enabled: true,
                                         }),
                                       });
+                                      if (installRes.status === 401) {
+                                        throw new Error('Sign in with Google to install skills.');
+                                      }
                                       const installData = await installRes.json().catch(() => ({}));
                                       if (!installRes.ok) {
                                         throw new Error(
@@ -1289,16 +1305,24 @@ export const Drawers: React.FC<DrawersProps> = ({
 
               {/* GOOGLE DRIVE DRAWER */}
               {openDrawer === 'drive' && (
-                <GoogleDrivePanel
-                  user={user}
-                  accessToken={driveAccessToken}
-                  onConnectDrive={onConnectDrive || (async () => null)}
-                  onTokenExpired={onDriveTokenExpired || (() => {})}
-                  attachments={attachments}
-                  onAddAttachment={onAddAttachment}
-                  activeThread={activeThread}
-                  activeMessages={activeMessages}
-                />
+                <Suspense
+                  fallback={
+                    <div className="py-12 flex items-center justify-center text-xs text-slate-400">
+                      Loading Google Drive…
+                    </div>
+                  }
+                >
+                  <GoogleDrivePanel
+                    user={user}
+                    accessToken={driveAccessToken}
+                    onConnectDrive={onConnectDrive || (async () => null)}
+                    onTokenExpired={onDriveTokenExpired || (() => {})}
+                    attachments={attachments}
+                    onAddAttachment={onAddAttachment}
+                    activeThread={activeThread}
+                    activeMessages={activeMessages}
+                  />
+                </Suspense>
               )}
             </div>
           </motion.aside>

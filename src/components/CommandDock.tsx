@@ -1179,6 +1179,10 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
           if (sessionId !== micSessionIdRef.current || abortController.signal.aborted) {
             return;
           }
+          if (base64.length > 3_800_000) {
+            setVoiceStatus('Audio clip exceeds the cloud 4 MB payload limit. Please record a shorter clip.');
+            return;
+          }
 
           const headers = await buildAuthApiHeaders(auth.currentUser);
           const res = await fetch('/api/transcribe', {
@@ -1187,6 +1191,12 @@ export const CommandDock: React.FC<CommandDockProps> = React.memo(({
             signal: abortController.signal,
             body: JSON.stringify({ audioBase64: base64, mimeType: resolvedMime }),
           });
+          if (res.status === 401) {
+            throw new Error('Sign in with Google to use voice transcription.');
+          }
+          if (res.status === 413) {
+            throw new Error('Audio clip exceeds the cloud upload limit. Please record a shorter clip.');
+          }
           const data = await res.json().catch(() => ({}));
           if (!res.ok) throw new Error(data.error || `Transcription failed (HTTP ${res.status}).`);
           if (sessionId !== micSessionIdRef.current) return;

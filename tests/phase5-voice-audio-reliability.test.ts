@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import type { DecodedIdToken } from 'firebase-admin/auth';
+import { getConfiguredFirebaseProjectId } from '../server/ledger.ts';
 import {
   ALLOWED_AUDIO_MIMES,
   AudioValidationError,
@@ -670,7 +672,26 @@ async function run() {
   console.log('7. Testing real createApiApp /api/transcribe and /api/tts validation, timeouts & credential safety...');
   {
     const { createApiApp } = await import('../server.ts');
+    const projectId = getConfiguredFirebaseProjectId() || 'test-firebase-project';
+    const nowSec = Math.floor(Date.now() / 1000);
+    const callerVerificationOptions = {
+      expectedProjectId: projectId,
+      verifier: async (token: string) => {
+        if (token === 'valid.alice.token') {
+          return {
+            aud: projectId,
+            iss: `https://securetoken.google.com/${projectId}`,
+            sub: 'user_alice_p5',
+            uid: 'user_alice_p5',
+            iat: nowSec - 10,
+            exp: nowSec + 3600,
+          } as DecodedIdToken;
+        }
+        throw new Error('Invalid token');
+      },
+    };
     const app = createApiApp({
+      callerVerificationOptions,
       timeouts: {
         transcribeMs: 80,
         ttsMs: 80,
@@ -683,10 +704,23 @@ async function run() {
     const baseUrl = `http://127.0.0.1:${addr.port}`;
 
     try {
+      const guestTranscribeRes = await fetch(`${baseUrl}/api/transcribe`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          audioBase64: buildValidWebmBuffer(256).toString('base64'),
+          mimeType: 'audio/webm',
+        }),
+      });
+      assert.equal(guestTranscribeRes.status, 401);
+
       // 7a. Malformed / disguised audio rejected by real /api/transcribe + transcribeAudioBuffer with HTTP 400
       const badRes = await fetch(`${baseUrl}/api/transcribe`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer valid.alice.token',
+        },
         body: JSON.stringify({
           audioBase64: Buffer.from('not-an-audio-container'.repeat(10)).toString('base64'),
           mimeType: 'audio/webm',
@@ -700,7 +734,10 @@ async function run() {
       // 7b. Unsupported MIME rejected with HTTP 400
       const badMimeRes = await fetch(`${baseUrl}/api/transcribe`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer valid.alice.token',
+        },
         body: JSON.stringify({
           audioBase64: buildValidWebmBuffer(256).toString('base64'),
           mimeType: 'text/html',
@@ -711,7 +748,10 @@ async function run() {
       // 7c. Non-speakable / punctuation-only text rejected on /api/tts with HTTP 400
       const emptyTtsRes = await fetch(`${baseUrl}/api/tts`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer valid.alice.token',
+        },
         body: JSON.stringify({
           text: '... --- !!! ???',
           voiceName: 'Zephyr',
@@ -721,6 +761,7 @@ async function run() {
 
       // 7d. Malformed upstream WAV buffer rejected on /api/tts with HTTP 503 (never returns broken 0-byte audio as 200)
       const brokenTtsApp = createApiApp({
+        callerVerificationOptions,
         synthesizeHumanSpeech: async () => ({
           wavBuffer: Buffer.alloc(12), // invalid < 44 byte WAV header
           mimeType: 'audio/wav',
@@ -734,7 +775,10 @@ async function run() {
       try {
         const brokenRes = await fetch(`http://127.0.0.1:${brokenPort}/api/tts`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: 'Bearer valid.alice.token',
+          },
           body: JSON.stringify({ text: 'Hello world', voiceName: 'Zephyr' }),
         });
         assert.equal(brokenRes.status, 503);

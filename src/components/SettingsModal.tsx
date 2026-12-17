@@ -71,8 +71,9 @@ import {
 import { buildAuthApiHeaders } from '../lib/storage';
 import { auth } from '../lib/firebase';
 import { TAB_SPRING } from '../lib/motionPresets';
+import type { SettingsTab } from '../types/ultron';
 
-export type SettingsTab = 'themes' | 'avatar-voice' | 'intelligence' | 'links' | 'help';
+export type { SettingsTab };
 
 interface SettingsModalProps {
   isOpen: boolean;

@@ -65,7 +65,7 @@ export function useTaskPlans({
     const cleanThreadId = (activeThreadId || '').trim();
     const generation = ++hydrationGenRef.current;
 
-    if (!cleanThreadId) {
+    if (!cleanThreadId || !user) {
       setIsHydratingTaskPlans(false);
       return;
     }
@@ -153,7 +153,13 @@ export function useTaskPlans({
       const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
       if (!res.ok) {
         if (data.taskPlan) syncUpdatedTaskPlan(data.taskPlan);
-        throw new Error(typeof data.error === 'string' ? data.error : 'Approval failed.');
+        throw new Error(
+          res.status === 401
+            ? 'Sign in with Google to manage task plans.'
+            : typeof data.error === 'string'
+              ? data.error
+              : 'Approval failed.',
+        );
       }
       if (data.taskPlan) syncUpdatedTaskPlan(data.taskPlan);
     },
@@ -182,7 +188,11 @@ export function useTaskPlans({
       const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
       if (!res.ok) {
         throw new Error(
-          typeof data.error === 'string' ? data.error : 'Could not refresh approval token.',
+          res.status === 401
+            ? 'Sign in with Google to manage task plans.'
+            : typeof data.error === 'string'
+              ? data.error
+              : 'Could not refresh approval token.',
         );
       }
       if (data.taskPlan) syncUpdatedTaskPlan(data.taskPlan);
@@ -214,7 +224,11 @@ export function useTaskPlans({
       const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
       if (!res.ok) {
         throw new Error(
-          typeof data.error === 'string' ? data.error : 'Outcome reconciliation rejected.',
+          res.status === 401
+            ? 'Sign in with Google to manage task plans.'
+            : typeof data.error === 'string'
+              ? data.error
+              : 'Outcome reconciliation rejected.',
         );
       }
       if (data.taskPlan) syncUpdatedTaskPlan(data.taskPlan);
@@ -233,7 +247,13 @@ export function useTaskPlans({
       });
       const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
       if (!res.ok) {
-        throw new Error(typeof data.error === 'string' ? data.error : 'Could not cancel task.');
+        throw new Error(
+          res.status === 401
+            ? 'Sign in with Google to manage task plans.'
+            : typeof data.error === 'string'
+              ? data.error
+              : 'Could not cancel task.',
+        );
       }
       if (data.taskPlan) syncUpdatedTaskPlan(data.taskPlan);
     },
@@ -251,7 +271,13 @@ export function useTaskPlans({
       });
       const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
       if (!res.ok) {
-        throw new Error(typeof data.error === 'string' ? data.error : 'Could not pause task.');
+        throw new Error(
+          res.status === 401
+            ? 'Sign in with Google to manage task plans.'
+            : typeof data.error === 'string'
+              ? data.error
+              : 'Could not pause task.',
+        );
       }
       if (data.taskPlan) syncUpdatedTaskPlan(data.taskPlan);
     },
@@ -269,7 +295,13 @@ export function useTaskPlans({
       });
       const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
       if (!res.ok) {
-        throw new Error(typeof data.error === 'string' ? data.error : 'Could not resume task.');
+        throw new Error(
+          res.status === 401
+            ? 'Sign in with Google to manage task plans.'
+            : typeof data.error === 'string'
+              ? data.error
+              : 'Could not resume task.',
+        );
       }
       if (data.taskPlan) syncUpdatedTaskPlan(data.taskPlan);
     },
@@ -305,7 +337,13 @@ export function useTaskPlans({
       });
       const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
       if (!res.ok) {
-        throw new Error(typeof data.error === 'string' ? data.error : 'Could not modify step.');
+        throw new Error(
+          res.status === 401
+            ? 'Sign in with Google to manage task plans.'
+            : typeof data.error === 'string'
+              ? data.error
+              : 'Could not modify step.',
+        );
       }
       if (data.taskPlan) syncUpdatedTaskPlan(data.taskPlan);
     },

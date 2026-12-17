@@ -545,6 +545,11 @@ export const LiveVoiceOrb: React.FC<LiveVoiceOrbProps> = ({
           if (!isOpenRef.current || mySessionId !== orbSessionIdRef.current || controller.signal.aborted) {
             return;
           }
+          if (base64.length > 3_800_000) {
+            setPhase('idle');
+            setStatusMessage('Audio clip exceeds the 4 MB cloud limit. Tap the orb for a shorter turn.');
+            return;
+          }
 
           const headers = await buildAuthApiHeaders(auth.currentUser);
           const res = await fetch('/api/transcribe', {
@@ -553,6 +558,12 @@ export const LiveVoiceOrb: React.FC<LiveVoiceOrbProps> = ({
             signal: controller.signal,
             body: JSON.stringify({ audioBase64: base64, mimeType: resolvedMime }),
           });
+          if (res.status === 401) {
+            throw new Error('Sign in with Google to use Live Voice transcription.');
+          }
+          if (res.status === 413) {
+            throw new Error('Audio clip exceeds the 4 MB cloud limit. Tap the orb for a shorter turn.');
+          }
           const data = (await res.json().catch(() => ({}))) as {
             transcript?: string;
             error?: string;
