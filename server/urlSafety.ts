@@ -3,8 +3,8 @@ import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
 
-const MAX_RESPONSE_BYTES = 512 * 1024; // 512KB limit
-const FETCH_TIMEOUT_MS = 10_000;
+const MAX_RESPONSE_BYTES = 1024 * 1024; // 1MB limit
+const FETCH_TIMEOUT_MS = 5_000; // 5s timeout
 const DNS_TIMEOUT_MS = 4_000;
 const MAX_REDIRECTS = 3;
 
@@ -433,11 +433,8 @@ export async function resolveAndValidatePublicUrl(
     throw new UrlFetchError('validation_error', 'Please enter a valid http(s) URL.');
   }
 
-  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-    throw new UrlFetchError('validation_error', 'Only http and https URLs are supported.');
-  }
-  if (githubOnly && parsed.protocol !== 'https:') {
-    throw new UrlFetchError('validation_error', 'GitHub skill URLs must use https.');
+  if (parsed.protocol !== 'https:') {
+    throw new UrlFetchError('validation_error', 'Only https URLs are permitted.');
   }
   if (parsed.username || parsed.password) {
     throw new UrlFetchError('validation_error', 'URLs with embedded credentials are not permitted.');

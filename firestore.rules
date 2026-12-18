@@ -251,7 +251,7 @@ service cloud.firestore {
             'autoLearnEnabled', 'memories', 'updatedAt'
           ])
         );
-      allow delete: if isVerifiedUser() && isValidId(userId) && isOwner(userId);
+      allow delete: if false;
     }
 
     // --- Collection: /threads/{threadId} ---

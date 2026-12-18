@@ -348,11 +348,39 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
   app.set('trust proxy', 1);
   app.disable('x-powered-by');
 
-  // Baseline security response headers (preserving iframe embedding for AI Studio preview)
+  const allowedOrigins = new Set([
+    'https://ultron-ai-three.vercel.app',
+    'http://localhost:5173',
+    'http://localhost:3000',
+    ...(process.env.ALLOWED_ORIGINS ? process.env.ALLOWED_ORIGINS.split(',').map(s => s.trim()).filter(Boolean) : [])
+  ]);
+
+  app.use((req, res, next) => {
+    const origin = req.headers.origin;
+    if (origin && (allowedOrigins.has(origin) || origin.endsWith('.vercel.app') || origin.includes('localhost'))) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
+      res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With');
+    }
+    if (req.method === 'OPTIONS') {
+      res.sendStatus(204);
+      return;
+    }
+    next();
+  });
+
+  // Strict security response headers
   app.use((_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(), geolocation=(), microphone=(self)');
     res.setHeader('X-Permitted-Cross-Domain-Policies', 'none');
+    res.setHeader(
+      'Content-Security-Policy',
+      "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob: https:; connect-src 'self' https://*.googleapis.com https://*.firebaseio.com https://*.firebase.com https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://api.groq.com https://openrouter.ai;"
+    );
     next();
   });
 
@@ -397,6 +425,16 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
   }
 
   app.get('/api/health', (_req, res) => {
+    const isProd = process.env.NODE_ENV === 'production' || process.env.VERCEL === '1';
+    if (isProd) {
+      res.json({
+        ok: true,
+        status: 'healthy',
+        timestamp: new Date().toISOString(),
+      });
+      return;
+    }
+
     const router = getDefaultModelRouter();
     const registry = getDefaultModelRegistry();
     const providers = getProvidersHealthMap();
@@ -1784,7 +1822,7 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
       const { text, finalUrl } = await deps.safeFetchText(url, {
         githubOnly: true,
         signal: guard.signal,
-        timeoutMs: Math.min(10_000, timeouts.fetchSkillMs),
+        timeoutMs: Math.min(5_000, timeouts.fetchSkillMs),
       });
       if (guard.clientAborted() || res.headersSent) return;
 
@@ -1843,7 +1881,7 @@ export function createApiApp(customDeps: Partial<ApiAppDeps> = {}): express.Expr
       const { text, finalUrl, contentType } = await deps.safeFetchText(url, {
         githubOnly: false,
         signal: guard.signal,
-        timeoutMs: Math.min(10_000, timeouts.fetchUrlMs),
+        timeoutMs: Math.min(5_000, timeouts.fetchUrlMs),
       });
       if (guard.clientAborted() || res.headersSent) return;
 
